@@ -102,8 +102,11 @@ impl StdioTransport {
             .take()
             .ok_or_else(|| McpError::Transport("Failed to get stdout handle".to_string()))?;
 
+        // Set once the server answers anything, so the stderr reader knows
+        // whether an exit happened before the server ever came up.
+        let answered = Arc::new(AtomicBool::new(false));
         if let Some(stderr) = child.stderr.take() {
-            drain_stderr(stderr, config.command.clone());
+            drain_stderr(stderr, config.command.clone(), Arc::clone(&answered));
         }
 
         let pending_responses: Arc<Mutex<HashMap<u64, mpsc::Sender<JsonRpcResponse>>>> =
@@ -120,6 +123,7 @@ impl StdioTransport {
                     Ok(Some(data)) => {
                         match serde_json::from_slice::<JsonRpcResponse>(&data) {
                             Ok(response) => {
+                                answered.store(true, Ordering::SeqCst);
                                 // Route response to waiting caller
                                 if let Some(id) = extract_response_id(&response) {
                                     let mut pending = pending_clone.lock().await;
@@ -276,31 +280,71 @@ fn stdio_child_env(
     declared: &HashMap<String, String>,
     parent: impl IntoIterator<Item = (String, String)>,
 ) -> HashMap<String, String> {
+    merge_child_env(declared, parent, INHERITED_ENV_VARS, cfg!(windows))
+}
+
+/// `stdio_child_env` with the allowlist and name matching passed in, so the
+/// Windows rules can be tested on any platform.
+fn merge_child_env(
+    declared: &HashMap<String, String>,
+    parent: impl IntoIterator<Item = (String, String)>,
+    allowlist: &[&str],
+    names_ignore_case: bool,
+) -> HashMap<String, String> {
+    let same_name = |a: &str, b: &str| {
+        if names_ignore_case {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
     let mut env: HashMap<String, String> = parent
         .into_iter()
-        .filter(|(name, _)| {
-            INHERITED_ENV_VARS
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(name))
-        })
+        .filter(|(name, _)| allowlist.iter().any(|allowed| same_name(allowed, name)))
+        // Windows treats `Path` and `PATH` as one variable. Keeping both
+        // would leave the child's value up to map order, so a declared name
+        // replaces an inherited one in any case.
+        .filter(|(name, _)| !declared.keys().any(|declared| same_name(declared, name)))
         .collect();
     env.extend(declared.clone());
     env
 }
 
+/// How many of a server's last stderr lines to show when it dies early.
+const STDERR_TAIL_LINES: usize = 20;
+
 /// Read the server's stderr until it closes, logging each line at debug.
 ///
 /// Nothing else reads the pipe; once its buffer fills, a server that logs to
-/// stderr blocks on the write and stops answering requests.
-fn drain_stderr(stderr: tokio::process::ChildStderr, command: String) {
+/// stderr blocks on the write and stops answering requests. If the server
+/// closes stderr (usually by exiting) before it ever answered, its last lines
+/// are logged at warn: that is where a missing variable or a bad argument
+/// shows up, and debug logs are off by default.
+fn drain_stderr(stderr: tokio::process::ChildStderr, command: String, answered: Arc<AtomicBool>) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
+        let mut tail = std::collections::VecDeque::with_capacity(STDERR_TAIL_LINES);
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {
-                    tracing::debug!(target: "agnt5::mcp", command = %command, "MCP server stderr: {}", line)
+                    tracing::debug!(target: "agnt5::mcp", command = %command, "MCP server stderr: {}", line);
+                    if tail.len() == STDERR_TAIL_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line);
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    if !answered.load(Ordering::SeqCst) {
+                        let tail: Vec<String> = tail.into_iter().collect();
+                        tracing::warn!(
+                            target: "agnt5::mcp",
+                            command = %command,
+                            "MCP server exited before answering. Last stderr lines:\n{}",
+                            tail.join("\n")
+                        );
+                    }
+                    break;
+                }
                 Err(e) => {
                     tracing::debug!(target: "agnt5::mcp", command = %command, "Stopped reading MCP server stderr: {}", e);
                     break;
@@ -933,6 +977,91 @@ printf '{"jsonrpc":"2.0","id":1,"result":{"secret":"%s","declared":"%s","path":"
         assert_eq!(env.get("HOME").map(String::as_str), Some("/srv/mcp"));
         assert!(!env.contains_key("AGNT5_API_KEY"));
         assert!(!env.contains_key("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn declared_env_wins_over_inherited_name_in_another_case_on_windows() {
+        let parent = [("PATH".to_string(), r"C:\Windows".to_string())];
+        let declared = HashMap::from([("Path".to_string(), r"C:\Tools".to_string())]);
+
+        let env = merge_child_env(&declared, parent, &["PATH"], true);
+
+        assert_eq!(
+            env,
+            HashMap::from([("Path".to_string(), r"C:\Tools".to_string())])
+        );
+    }
+
+    #[test]
+    fn unix_env_names_are_case_sensitive() {
+        let parent = [
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("path".to_string(), "/tmp".to_string()),
+        ];
+
+        let env = merge_child_env(&HashMap::new(), parent, &["PATH"], false);
+
+        assert_eq!(
+            env,
+            HashMap::from([("PATH".to_string(), "/usr/bin".to_string())])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn server_that_exits_before_answering_logs_its_stderr_at_warn() {
+        use std::io::Write;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<StdMutex<Vec<u8>>>);
+        impl Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // A current-thread runtime runs the transport's tasks on this thread,
+        // so the thread-local subscriber sees their events.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let transport = StdioTransport::new(sh(
+            "echo 'early line' >&2; echo 'error: GITHUB_TOKEN is not set' >&2; exit 1",
+        ))
+        .await
+        .unwrap();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.request(JsonRpcRequest::new("initialize", None, 0)),
+        )
+        .await;
+
+        let mut logged = String::new();
+        for _ in 0..50 {
+            logged = String::from_utf8_lossy(&captured.0.lock().unwrap()).to_string();
+            if logged.contains("GITHUB_TOKEN") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            logged.contains("WARN") && logged.contains("error: GITHUB_TOKEN is not set"),
+            "stderr of an MCP server that exited was not logged at warn: {logged:?}"
+        );
+        assert!(
+            logged.contains("early line"),
+            "earlier lines missing: {logged:?}"
+        );
     }
 
     #[tokio::test]

@@ -75,7 +75,7 @@ pub struct SandboxCapabilities {
 // ── Request types ───────────────────────────────────────────────
 
 /// Request to execute code in a sandbox.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ExecuteCodeRequest {
     /// Source code to execute.
     pub code: String,
@@ -92,8 +92,10 @@ pub struct ExecuteCodeRequest {
     pub work_dir: Option<String>,
 }
 
+crate::redact::redacted_debug!(ExecuteCodeRequest { code, language, timeout_ms, work_dir } secret { env });
+
 /// Request to run a shell command in a sandbox (RemoteSandbox only).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RunCommandRequest {
     /// Command to run.
     pub command: String,
@@ -110,6 +112,8 @@ pub struct RunCommandRequest {
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
 }
+
+crate::redact::redacted_debug!(RunCommandRequest { command, args, working_dir, timeout_ms } secret { env });
 
 /// Request to write a file in the sandbox workspace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,7 +367,7 @@ pub struct SandboxInfo {
 /// All fields are optional; providers apply their own defaults and ignore
 /// options they don't support (e.g., E2B sizes sandboxes via the template,
 /// so `cpu_cores`/`memory_mib` are ignored there).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CreateSandboxOptions {
     /// Template, snapshot, or container image identifier. Provider-specific:
     /// E2B template ID, Daytona snapshot name, Modal/Northflank image, etc.
@@ -385,6 +389,8 @@ pub struct CreateSandboxOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u64>,
 }
+
+crate::redact::redacted_debug!(CreateSandboxOptions { template, timeout_secs, metadata, cpu_cores, memory_mib } secret { env });
 
 // ── Defaults ────────────────────────────────────────────────────
 

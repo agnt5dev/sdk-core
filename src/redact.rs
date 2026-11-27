@@ -196,4 +196,58 @@ mod tests {
         .unwrap();
         assert_hidden("git push", format!("{push:?}"));
     }
+
+    #[test]
+    fn sandbox_env_maps_hide_values() {
+        let env = serde_json::json!({ "OPENAI_API_KEY": SECRET });
+        let code: crate::sandbox::ExecuteCodeRequest = serde_json::from_value(
+            serde_json::json!({ "code": "1", "language": "python", "env": env }),
+        )
+        .unwrap();
+        let shown = format!("{code:?}");
+        assert_hidden("execute code", shown.clone());
+        assert!(shown.contains("OPENAI_API_KEY"), "env name hidden: {shown}");
+
+        let command: crate::sandbox::RunCommandRequest =
+            serde_json::from_value(serde_json::json!({ "command": "ls", "env": env })).unwrap();
+        assert_hidden("run command", format!("{command:?}"));
+
+        let options: crate::sandbox::CreateSandboxOptions =
+            serde_json::from_value(serde_json::json!({ "env": env })).unwrap();
+        assert_hidden("create sandbox", format!("{options:?}"));
+    }
+
+    #[test]
+    fn remote_sandbox_auth_hides_credentials() {
+        use crate::sandbox::{RemoteSandboxConfig, SandboxAuth};
+        for auth in [
+            SandboxAuth::ApiKey(SECRET.to_string()),
+            SandboxAuth::BearerToken(SECRET.to_string()),
+            SandboxAuth::CustomHeader {
+                name: "X-Token".to_string(),
+                value: SECRET.to_string(),
+            },
+        ] {
+            assert_hidden("sandbox auth", format!("{auth:?}"));
+            let config = RemoteSandboxConfig {
+                endpoint: "http://sandbox".to_string(),
+                sandbox_id: "sb".to_string(),
+                auth,
+                timeout: std::time::Duration::from_secs(1),
+                api_prefix: String::new(),
+            };
+            assert_hidden("remote sandbox config", format!("{config:?}"));
+        }
+    }
+
+    #[test]
+    fn chat_platform_requests_hide_header_values() {
+        let request = crate::chat::request_builder::slack_post_message(SECRET, "C1", "hi", None);
+        let shown = format!("{request:?}");
+        assert_hidden("Slack request", shown.clone());
+        assert!(
+            shown.contains("Authorization"),
+            "header name hidden: {shown}"
+        );
+    }
 }

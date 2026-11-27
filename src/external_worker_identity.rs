@@ -775,9 +775,13 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 fn bearer_metadata(token: &str) -> Result<MetadataValue<tonic::metadata::Ascii>> {
-    format!("Bearer {token}")
-        .parse()
-        .map_err(|_| connection_error("worker token cannot be encoded as authorization metadata"))
+    let mut value: MetadataValue<tonic::metadata::Ascii> =
+        format!("Bearer {token}").parse().map_err(|_| {
+            connection_error("worker token cannot be encoded as authorization metadata")
+        })?;
+    // A sensitive value prints as `Sensitive` in Debug output.
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 pub(crate) fn validate_identity_endpoint(value: &str) -> Result<()> {
@@ -838,7 +842,12 @@ mod tests {
             private_key_pem: secret.to_string(),
             csr_der_base64: "csr".to_string(),
         };
-        for shown in [format!("{token:?}"), format!("{renewal:?}")] {
+        let metadata = bearer_metadata(secret).unwrap();
+        for shown in [
+            format!("{token:?}"),
+            format!("{renewal:?}"),
+            format!("{metadata:?}"),
+        ] {
             assert!(!shown.contains(secret), "secret printed: {shown}");
         }
     }

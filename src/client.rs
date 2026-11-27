@@ -501,13 +501,17 @@ async fn exchange_external_worker_token(
 }
 
 pub(crate) fn bearer_metadata(token: &str) -> Result<MetadataValue<tonic::metadata::Ascii>> {
-    format!("Bearer {}", token)
+    let mut value: MetadataValue<tonic::metadata::Ascii> = format!("Bearer {}", token)
         .parse()
         .map_err(|error| SdkError::Connection {
             message: format!("invalid external worker token metadata: {}", error),
             code: crate::error::ErrorCode::ConnectionFailed,
             source: None,
-        })
+        })?;
+    // A sensitive value prints as `Sensitive` in Debug, which keeps the token
+    // out of the clients and interceptors that hold it.
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// A runtime token and when it stops working.
@@ -2071,6 +2075,23 @@ pub fn build_engine_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bearer_token_is_hidden_from_debug_output() {
+        let secret = "runtime-jwt-SECRET";
+        let token: SharedBearer = Arc::new(RwLock::new(Some(bearer_metadata(secret).unwrap())));
+        let interceptor = BearerInterceptor {
+            token: token.clone(),
+        };
+        let shown = format!("{interceptor:?} {token:?}");
+        assert!(!shown.contains(secret), "bearer token printed: {shown}");
+        // The header still carries the token.
+        let request = authorize_request_for_test(&token);
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            &format!("Bearer {secret}")
+        );
+    }
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         move |name| {
