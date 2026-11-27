@@ -71,6 +71,15 @@ checkpoint RPC when the Engine endpoint is absent. A configuration that cannot
 produce a non-empty current Engine endpoint fails worker startup with an
 actionable error.
 
+## Telemetry export
+
+Workers export logs, traces and metrics over OTLP gRPC only when
+`OTEL_EXPORTER_OTLP_ENDPOINT` names a collector. With it unset, nothing leaves
+the worker. Workers that AGNT5 runs and `agnt5 dev` set it for you. An
+`https://` endpoint is reached over TLS, verified against the Mozilla root
+certificates. Set `OTEL_SDK_DISABLED=true` to turn export off even when an
+endpoint is set.
+
 ## Repository boundaries
 
 This repository owns the language-neutral SDK runtime contracts and their Rust
