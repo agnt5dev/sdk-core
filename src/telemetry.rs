@@ -149,21 +149,48 @@ pub fn init_telemetry(service_name: &str, service_version: &str) -> Result<(), S
     }
 }
 
-/// The OTLP collector to export logs, traces and metrics to, if any.
+#[cfg(test)]
+fn otlp_endpoint(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    otlp_export(env).ok()
+}
+
+/// Why telemetry is not exported.
+#[derive(Debug, PartialEq, Eq)]
+enum ExportOff {
+    NoEndpoint,
+    Disabled,
+}
+
+impl ExportOff {
+    /// Logged once at startup, so a self-hosted user can see why their
+    /// telemetry does not arrive.
+    fn notice(&self) -> &'static str {
+        match self {
+            ExportOff::NoEndpoint => {
+                "OTLP export is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set, so logs, traces and \
+                 metrics stay in this process. Set it to your collector's URL to export them."
+            }
+            ExportOff::Disabled => "OTLP export is off: OTEL_SDK_DISABLED is true.",
+        }
+    }
+}
+
+/// The OTLP collector to export logs, traces and metrics to, or why there is none.
 ///
 /// Telemetry carries prompts, tool arguments and application logs, so it
 /// leaves the worker only when `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector.
 /// Workers that AGNT5 runs, and `agnt5 dev`, always set it. The standard
 /// `OTEL_SDK_DISABLED=true` turns export off even when an endpoint is set.
-fn otlp_endpoint(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+fn otlp_export(env: impl Fn(&str) -> Option<String>) -> Result<String, ExportOff> {
     let disabled =
         env("OTEL_SDK_DISABLED").is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
     if disabled {
-        return None;
+        return Err(ExportOff::Disabled);
     }
     env("OTEL_EXPORTER_OTLP_ENDPOINT")
         .map(|endpoint| endpoint.trim().to_string())
         .filter(|endpoint| !endpoint.is_empty())
+        .ok_or(ExportOff::NoEndpoint)
 }
 
 struct OtlpExporters {
@@ -217,7 +244,8 @@ fn build_otlp_exporters(otel_endpoint: &str) -> Result<OtlpExporters, SdkError> 
 }
 
 fn init_telemetry_inner(service_name: &str, service_version: &str) -> Result<(), SdkError> {
-    let otel_endpoint = otlp_endpoint(|name| std::env::var(name).ok());
+    let export = otlp_export(|name| std::env::var(name).ok());
+    let otel_endpoint = export.as_ref().ok().cloned();
 
     tracing::debug!(
         "Initializing OpenTelemetry: endpoint={:?}, service={}",
@@ -424,6 +452,16 @@ fn init_telemetry_inner(service_name: &str, service_version: &str) -> Result<(),
     // Initialize LogTracer to bridge log crate to tracing
     // This allows log::info!() calls to be forwarded to tracing (and thus OpenTelemetry)
     let _ = tracing_log::LogTracer::init();
+
+    // Now that the subscriber exists, say once why nothing is exported. An
+    // unset endpoint is a warning because the console shows only warnings by
+    // default, and a self-hosted user who lost their telemetry needs to see it;
+    // turning export off on purpose is only informational.
+    match export {
+        Err(ExportOff::NoEndpoint) => tracing::warn!("{}", ExportOff::NoEndpoint.notice()),
+        Err(ExportOff::Disabled) => tracing::info!("{}", ExportOff::Disabled.notice()),
+        Ok(_) => {}
+    }
     Ok(())
 }
 
@@ -1271,6 +1309,22 @@ mod tests {
             otlp_endpoint(env_of(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "  ")])),
             None
         );
+    }
+
+    #[test]
+    fn export_off_says_why() {
+        assert_eq!(otlp_export(env_of(&[])), Err(ExportOff::NoEndpoint));
+        assert_eq!(
+            otlp_export(env_of(&[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317"),
+                ("OTEL_SDK_DISABLED", "true"),
+            ])),
+            Err(ExportOff::Disabled)
+        );
+        assert!(ExportOff::NoEndpoint
+            .notice()
+            .contains("OTEL_EXPORTER_OTLP_ENDPOINT is not set"));
+        assert!(ExportOff::Disabled.notice().contains("OTEL_SDK_DISABLED"));
     }
 
     #[test]
