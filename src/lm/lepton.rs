@@ -11,11 +11,13 @@ use super::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 
 const MODEL_PREFIX: &str = "lepton";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LeptonConfig {
     pub api_key: String,
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(LeptonConfig { base_url } secret { api_key });
 
 impl LeptonConfig {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {

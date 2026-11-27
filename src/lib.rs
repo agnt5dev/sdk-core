@@ -15,6 +15,7 @@ pub mod lm;
 pub mod logging;
 pub mod mcp;
 pub mod memory_service;
+mod redact;
 mod resource_usage;
 pub mod runtime_adapter;
 pub mod sandbox;

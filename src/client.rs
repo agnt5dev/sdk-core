@@ -130,18 +130,22 @@ impl<'a> From<&'a ExternalWorkerAuthority> for ExternalWorkerTokenRequest<'a> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct ExternalWorkerTokenResponse {
     workload_token: String,
     expires_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Clone, Debug)]
+crate::redact::redacted_debug!(ExternalWorkerTokenResponse { expires_at } secret { workload_token });
+
+#[derive(Clone)]
 struct ExternalWorkerBootstrap {
     control_plane_url: String,
     credential: String,
     authority: ExternalWorkerAuthority,
 }
+
+crate::redact::redacted_debug!(ExternalWorkerBootstrap { control_plane_url, authority } secret { credential });
 
 /// Where a self-hosted worker's service key comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

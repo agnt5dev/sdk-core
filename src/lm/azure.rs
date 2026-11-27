@@ -20,7 +20,7 @@ const DEFAULT_API_VERSION: &str = "2024-02-01";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600); // 10 minutes to match official OpenAI SDK (Azure uses OpenAI API)
 const MODEL_PREFIX: &str = "azure";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AzureOpenAiConfig {
     pub api_key: String,
     pub endpoint: String,
@@ -28,6 +28,8 @@ pub struct AzureOpenAiConfig {
     pub timeout: Duration,
     pub retry_config: http::RetryConfig,
 }
+
+crate::redact::redacted_debug!(AzureOpenAiConfig { endpoint, api_version, timeout, retry_config } secret { api_key });
 
 impl AzureOpenAiConfig {
     pub fn new(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {

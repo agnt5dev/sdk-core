@@ -62,10 +62,15 @@ impl StdioTransport {
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args);
 
-        // Set environment variables
-        for (key, value) in &config.env {
-            cmd.env(key, value);
-        }
+        // `vars_os`, because `vars` panics on a variable that is not UTF-8.
+        let parent_env = std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        });
+        cmd.env_clear()
+            .envs(stdio_child_env(&config.env, parent_env));
+
+        // A transport dropped without `close()` must not leave the server running.
+        cmd.kill_on_drop(true);
 
         // Set working directory if specified
         if let Some(cwd) = &config.cwd {
@@ -96,6 +101,10 @@ impl StdioTransport {
             .stdout
             .take()
             .ok_or_else(|| McpError::Transport("Failed to get stdout handle".to_string()))?;
+
+        if let Some(stderr) = child.stderr.take() {
+            drain_stderr(stderr, config.command.clone());
+        }
 
         let pending_responses: Arc<Mutex<HashMap<u64, mpsc::Sender<JsonRpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -235,6 +244,70 @@ impl Transport for StdioTransport {
     fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
     }
+}
+
+/// Worker variables an MCP stdio server inherits: enough to find and run
+/// programs, and nothing that holds a credential. It is the list the official
+/// MCP SDKs use, so a server config that works with them works here.
+#[cfg(not(windows))]
+const INHERITED_ENV_VARS: &[&str] = &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"];
+#[cfg(windows)]
+const INHERITED_ENV_VARS: &[&str] = &[
+    "APPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PATH",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMFILES",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "USERNAME",
+    "USERPROFILE",
+];
+
+/// The environment for an MCP stdio server.
+///
+/// MCP servers are often third-party programs, and the worker's environment
+/// holds AGNT5 and model provider keys, so the server gets only the
+/// allowlisted variables plus what its config declares. Declared values win.
+fn stdio_child_env(
+    declared: &HashMap<String, String>,
+    parent: impl IntoIterator<Item = (String, String)>,
+) -> HashMap<String, String> {
+    let mut env: HashMap<String, String> = parent
+        .into_iter()
+        .filter(|(name, _)| {
+            INHERITED_ENV_VARS
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    env.extend(declared.clone());
+    env
+}
+
+/// Read the server's stderr until it closes, logging each line at debug.
+///
+/// Nothing else reads the pipe; once its buffer fills, a server that logs to
+/// stderr blocks on the write and stops answering requests.
+fn drain_stderr(stderr: tokio::process::ChildStderr, command: String) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    tracing::debug!(target: "agnt5::mcp", command = %command, "MCP server stderr: {}", line)
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::debug!(target: "agnt5::mcp", command = %command, "Stopped reading MCP server stderr: {}", e);
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// Read a newline-delimited JSON-RPC message.
@@ -796,6 +869,124 @@ done"#;
         let result = response.into_result().unwrap();
         assert_eq!(result["ok"], true);
         transport.close().await.unwrap();
+    }
+
+    /// Start `sh -c script` as an MCP server and send it one request.
+    async fn ask(config: StdioConfig) -> (StdioTransport, serde_json::Value) {
+        let transport = StdioTransport::new(config).await.unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.request(JsonRpcRequest::new("ping", None, 0)),
+        )
+        .await
+        .expect("MCP server did not answer")
+        .unwrap();
+        (transport, response.into_result().unwrap())
+    }
+
+    fn sh(script: &str) -> StdioConfig {
+        StdioConfig::new("sh", vec!["-c".to_string(), script.to_string()])
+    }
+
+    #[tokio::test]
+    async fn stdio_server_gets_only_allowlisted_and_declared_env() {
+        // A variable only the worker has, standing in for AGNT5 and provider keys.
+        std::env::set_var("AGNT5_MCP_TEST_WORKER_SECRET", "worker-secret");
+        let script = r#"read -r line
+printf '{"jsonrpc":"2.0","id":1,"result":{"secret":"%s","declared":"%s","path":"%s"}}\n' "$AGNT5_MCP_TEST_WORKER_SECRET" "$DECLARED" "$PATH"
+"#;
+        let (transport, result) = ask(sh(script).with_env("DECLARED", "from-config")).await;
+        transport.close().await.unwrap();
+
+        assert_eq!(
+            result["secret"], "",
+            "worker-only variable reached the MCP server"
+        );
+        assert_eq!(result["declared"], "from-config");
+        assert_eq!(result["path"], std::env::var("PATH").unwrap());
+    }
+
+    #[test]
+    fn child_env_keeps_only_the_allowlist_plus_declared_values() {
+        let parent = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/worker"),
+            ("AGNT5_API_KEY", "agnt5-secret"),
+            ("OPENAI_API_KEY", "provider-secret"),
+            ("TERM", "xterm"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let declared = HashMap::from([
+            ("GITHUB_TOKEN".to_string(), "declared".to_string()),
+            ("HOME".to_string(), "/srv/mcp".to_string()),
+        ]);
+
+        let env = stdio_child_env(&declared, parent);
+
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(env.get("TERM").map(String::as_str), Some("xterm"));
+        assert_eq!(
+            env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("declared")
+        );
+        // A declared value wins over the inherited one.
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/srv/mcp"));
+        assert!(!env.contains_key("AGNT5_API_KEY"));
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+    }
+
+    #[tokio::test]
+    async fn stdio_server_that_floods_stderr_still_answers() {
+        // More than a pipe buffer of stderr before the reply: if nobody reads
+        // stderr, the server blocks on the write and never answers.
+        let script = r#"read -r line
+i=0; while [ $i -lt 2000 ]; do echo "log line $i padded to make the pipe fill up quickly" >&2; i=$((i+1)); done
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+"#;
+        let (transport, result) = ask(sh(script)).await;
+        transport.close().await.unwrap();
+        assert_eq!(result["ok"], true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropping_the_transport_kills_the_server() {
+        // The server ignores stdin closing, as a misbehaving server might.
+        let script = r#"read -r line
+printf '{"jsonrpc":"2.0","id":1,"result":{"pid":%s}}\n' $$
+trap '' HUP
+while true; do sleep 1; done
+"#;
+        let (transport, result) = ask(sh(script)).await;
+        let pid = result["pid"].as_u64().unwrap();
+        drop(transport);
+
+        let alive = |pid: u64| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| {
+                    // State is the field after the parenthesised command name.
+                    let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+                    !state.starts_with('Z') && !state.starts_with('X')
+                })
+                .unwrap_or(false)
+        };
+        let mut gone = false;
+        for _ in 0..50 {
+            if !alive(pid) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !gone {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        assert!(
+            gone,
+            "MCP server {pid} kept running after its transport was dropped"
+        );
     }
 
     #[test]

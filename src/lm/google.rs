@@ -33,7 +33,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 ///
 /// Google's Gemini models offer strong multimodal capabilities,
 /// long context windows, and excellent cost-efficiency with Flash models.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GoogleConfig {
     pub api_key: String,
     pub base_url: String,
@@ -41,6 +41,8 @@ pub struct GoogleConfig {
     pub timeout: Duration,
     pub retry_config: http::RetryConfig,
 }
+
+crate::redact::redacted_debug!(GoogleConfig { base_url, version, timeout, retry_config } secret { api_key });
 
 impl GoogleConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

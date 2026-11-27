@@ -32,7 +32,7 @@ const DEFAULT_VERSION: &str = "2023-06-01";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Configuration for the Anthropic provider.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AnthropicConfig {
     pub api_key: String,
     pub base_url: String,
@@ -40,6 +40,8 @@ pub struct AnthropicConfig {
     pub timeout: Duration,
     pub retry_config: http::RetryConfig,
 }
+
+crate::redact::redacted_debug!(AnthropicConfig { base_url, version, timeout, retry_config } secret { api_key });
 
 impl AnthropicConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

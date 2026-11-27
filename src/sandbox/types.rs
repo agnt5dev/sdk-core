@@ -125,7 +125,7 @@ pub struct WriteFileRequest {
 }
 
 /// Request to clone a git repository (RemoteSandbox only).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GitCloneRequest {
     /// Repository URL.
     pub url: String,
@@ -149,6 +149,8 @@ pub struct GitCloneRequest {
     pub ssh_key: Option<String>,
 }
 
+crate::redact::redacted_debug!(GitCloneRequest { url, branch, target_dir, depth, username } secret { password, ssh_key });
+
 /// Request to create a git commit (RemoteSandbox only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitCommitRequest {
@@ -169,7 +171,7 @@ pub struct GitCommitRequest {
 }
 
 /// Request to push commits to remote (RemoteSandbox only).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GitPushRequest {
     /// Repository path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +195,8 @@ pub struct GitPushRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_key: Option<String>,
 }
+
+crate::redact::redacted_debug!(GitPushRequest { path, remote, branch, force, username } secret { password, ssh_key });
 
 // ── Result types ────────────────────────────────────────────────
 
