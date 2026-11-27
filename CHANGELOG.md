@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Send the Google Gemini API key in the `x-goog-api-key` header instead of the request URL. Connection and timeout errors used to print the URL, key included, into error messages, run events, spans and logs. Transport errors from every LM provider now also redact credential query parameters such as `key=`.
+- Export telemetry only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Workers without it used to send logs, traces and metrics in plaintext to `grpc.agnt5.com:3418`; now they keep them in the process and log one warning at startup saying export is off. The per-signal `OTEL_EXPORTER_OTLP_*_ENDPOINT` variables don't turn export on. `OTEL_SDK_DISABLED=true` turns export off. An `https://` endpoint now uses TLS, verified against the bundled Mozilla roots; before, the exporter sent plaintext gRPC even to an https URL. Workers that AGNT5 runs and `agnt5 dev` set the endpoint and are unchanged.
+- MCP stdio servers no longer inherit the worker's environment. They get only `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` (the Windows equivalents on Windows) plus the variables in their config's `env`. Proxy and certificate settings (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`), `TMPDIR`, `LANG`, `LC_*` and keys a server picked up implicitly, such as `GITHUB_TOKEN`, no longer reach it. Pass what a server needs in `env`, or pass the whole environment on purpose with `env={**os.environ, ...}` in Python or `env: { ...process.env, ... }` in TypeScript. A server that exits before answering has its last stderr lines logged at warn.
+- `Debug` output of LM provider configs, AWS credentials, MCP configs, sandbox requests and auth, chat platform requests and worker tokens shows credentials, environment values and header values as `<redacted>` (or `Sensitive` for gRPC authorization metadata).
+
+### Fixed
+
+- MCP stdio servers are killed when their transport is dropped, and their stderr is read continuously, so a server that logs heavily no longer stops answering once the pipe fills.
+
+### Upgrade
+
+- Python and TypeScript native bindings must adopt this core in their own patch releases. MCP stdio servers that relied on inherited environment variables need those variables passed in `env`.
+
 ## 0.5.0 - 2026-12-04
 
 ### Added
