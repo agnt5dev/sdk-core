@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.15 - 2026-11-30
 
 ### Added
 
@@ -13,7 +13,7 @@
 
 ### Upgrade
 
-- Python and TypeScript native bindings must adopt this core release in their own patch releases to report usage, and must expose `citations` before SDK users see it.
+- Python and TypeScript native bindings must adopt core 0.3.15 in their own patch releases to report usage, and must expose `citations` before SDK users see it.
 
 ## 0.3.14 - 2026-11-20
 
