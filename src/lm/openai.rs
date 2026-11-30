@@ -754,6 +754,7 @@ impl ResponsesApiResponse {
                 Some(tool_calls)
             },
             object,
+            citations: Vec::new(),
             raw: None,
             metadata: None,
         })
@@ -1037,6 +1038,7 @@ impl StreamingState {
                 Some(self.tool_calls)
             },
             object,
+            citations: Vec::new(),
             raw: None,
             metadata: None,
         })

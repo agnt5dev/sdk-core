@@ -898,6 +898,7 @@ impl BedrockAnthropicResponse {
                 Some(tool_calls)
             },
             object,
+            citations: Vec::new(),
             raw: None,
             metadata: None,
         })
@@ -1142,6 +1143,7 @@ fn generic_generate_response(
         finish_reason,
         tool_calls: None,
         object,
+        citations: Vec::new(),
         raw: None,
         metadata: None,
     })
@@ -1645,6 +1647,7 @@ impl BedrockPartialResponse {
                 Some(tool_calls)
             },
             object,
+            citations: Vec::new(),
             raw: None,
             metadata: None,
         })

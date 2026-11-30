@@ -15,9 +15,9 @@ use crate::error::{Result as SdkResult, SdkError};
 
 use super::http;
 use super::interface::{
-    generate as generate_via_model, stream as stream_via_model, BuiltInTool, ContentBlockType,
-    GenerateRequest, GenerateResponse, GenerationConfig, LanguageModel, Message, MessageRole,
-    ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolChoice,
+    generate as generate_via_model, stream as stream_via_model, BuiltInTool, Citation,
+    ContentBlockType, GenerateRequest, GenerateResponse, GenerationConfig, LanguageModel, Message,
+    MessageRole, ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolChoice,
     ToolDefinition,
 };
 use super::model_caps;
@@ -188,12 +188,12 @@ impl LanguageModel for AnthropicProvider {
             .await?;
 
             let metadata = http::extract_metadata(&response);
-            let parsed: MessagesResponse = response.json().await.map_err(|err| {
+            let body: JsonValue = response.json().await.map_err(|err| {
                 SdkError::Other(anyhow!("failed to parse Anthropic response: {err}"))
             })?;
 
             let mut result =
-                parsed.into_generate_response(request.config.response_format.clone())?;
+                generate_response_from_body(body, request.config.response_format.clone())?;
             result.metadata = Some(metadata);
             Ok(result)
         }
@@ -448,6 +448,13 @@ fn build_stream(
                                     index,
                                     block_type: ContentBlockType::Thinking,
                                 };
+                            }
+                        } else if let Some(citation) = delta.citation {
+                            // Citations arrive as their own deltas, beside
+                            // the text they support, and only reach the
+                            // caller on the completed response.
+                            if let Some(citation) = citation.into_citation() {
+                                Citation::push_unique(&mut partial.citations, citation);
                             }
                         } else if let Some(input) = delta.input {
                             let tool_delta = json!({
@@ -727,7 +734,19 @@ struct AnthropicTool {
     input_schema: JsonValue,
 }
 
-#[derive(Deserialize, Serialize)]
+/// Builds the response from Anthropic's JSON body. The body itself becomes
+/// `raw`, so fields this parser doesn't read, such as web search results,
+/// stay available to callers.
+fn generate_response_from_body(
+    body: JsonValue,
+    response_format: ResponseFormat,
+) -> SdkResult<GenerateResponse> {
+    let parsed = MessagesResponse::deserialize(&body)
+        .map_err(|err| SdkError::Other(anyhow!("failed to parse Anthropic response: {err}")))?;
+    parsed.into_generate_response(body, response_format)
+}
+
+#[derive(Deserialize)]
 struct MessagesResponse {
     id: String,
     model: String,
@@ -740,9 +759,9 @@ struct MessagesResponse {
 impl MessagesResponse {
     fn into_generate_response(
         self,
+        raw: JsonValue,
         response_format: ResponseFormat,
     ) -> SdkResult<GenerateResponse> {
-        let raw = serde_json::to_value(&self).unwrap_or(JsonValue::Null);
         let MessagesResponse {
             id,
             model,
@@ -753,12 +772,18 @@ impl MessagesResponse {
 
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut citations = Vec::new();
 
         for block in content {
             match block.block_type.as_str() {
                 "text" => {
                     if let Some(text) = &block.text {
                         text_parts.push(text.clone());
+                    }
+                    for citation in block.citations.into_iter().flatten() {
+                        if let Some(citation) = citation.into_citation() {
+                            Citation::push_unique(&mut citations, citation);
+                        }
                     }
                 }
                 "tool_use" | "server_tool_use" => {
@@ -799,13 +824,14 @@ impl MessagesResponse {
                 Some(tool_calls)
             },
             object,
+            citations,
             raw: Some(raw),
             metadata: None,
         })
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct TextBlockResponse {
     #[serde(rename = "type")]
     block_type: String,
@@ -817,6 +843,32 @@ struct TextBlockResponse {
     name: Option<String>,
     #[serde(default)]
     input: Option<JsonValue>,
+    /// Sources a text block cites, sent when a built-in tool such as web
+    /// search grounded the answer.
+    #[serde(default)]
+    citations: Option<Vec<AnthropicCitation>>,
+}
+
+/// One entry of a text block's `citations`. Web search citations carry a
+/// URL; document citations don't, and are left out of `citations`.
+#[derive(Deserialize)]
+struct AnthropicCitation {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    cited_text: Option<String>,
+}
+
+impl AnthropicCitation {
+    fn into_citation(self) -> Option<Citation> {
+        Some(Citation {
+            url: self.url?,
+            title: self.title,
+            cited_text: self.cited_text,
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -1128,6 +1180,9 @@ struct StreamContentDelta {
     thinking: Option<String>,
     #[serde(default)]
     input: Option<JsonValue>,
+    /// One source, sent as a `citations_delta` while a text block streams.
+    #[serde(default)]
+    citation: Option<AnthropicCitation>,
 }
 
 #[derive(Deserialize)]
@@ -1141,6 +1196,7 @@ struct PartialResponse {
     model: Option<String>,
     usage: Option<Usage>,
     stop_reason: Option<String>,
+    citations: Vec<Citation>,
 }
 
 impl PartialResponse {
@@ -1170,6 +1226,7 @@ impl PartialResponse {
                 Some(tool_calls)
             },
             object,
+            citations: self.citations,
             raw: None,
             metadata: None,
         })
@@ -1267,10 +1324,8 @@ mod tests {
             "usage": {"input_tokens": 10, "output_tokens": 5}
         }"#;
 
-        let response: MessagesResponse = serde_json::from_str(json).unwrap();
-        let generated = response
-            .into_generate_response(ResponseFormat::Text)
-            .unwrap();
+        let body: JsonValue = serde_json::from_str(json).unwrap();
+        let generated = generate_response_from_body(body, ResponseFormat::Text).unwrap();
 
         assert_eq!(generated.text, "Search complete.");
         let tool_calls = generated.tool_calls.unwrap();
@@ -1405,6 +1460,159 @@ mod tests {
         assert_eq!(normalized.total_tokens, Some(15));
         assert_eq!(normalized.cached_tokens, None);
         assert_eq!(normalized.cache_creation_tokens, None);
+    }
+
+    fn web_search_response_body() -> JsonValue {
+        json!({
+            "id": "msg_ws",
+            "model": "claude-sonnet-5-5",
+            "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ws",
+                    "name": "web_search",
+                    "input": {"query": "best CRM for accountants"}
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_ws",
+                    "content": [{
+                        "type": "web_search_result",
+                        "url": "https://example.com/crm",
+                        "title": "CRM guide",
+                        "encrypted_content": "opaque",
+                        "page_age": "2 days ago"
+                    }]
+                },
+                {
+                    "type": "text",
+                    "text": "Firms like it for billing.",
+                    "citations": [
+                        {
+                            "type": "web_search_result_location",
+                            "url": "https://example.com/crm",
+                            "title": "CRM guide",
+                            "encrypted_index": "opaque",
+                            "cited_text": "Built for accounting firms."
+                        },
+                        {
+                            "type": "web_search_result_location",
+                            "url": "https://example.org/review",
+                            "title": "Review",
+                            "encrypted_index": "opaque",
+                            "cited_text": "Billing is the standout."
+                        }
+                    ]
+                },
+                {
+                    "type": "text",
+                    "text": " It also syncs mail.",
+                    "citations": [{
+                        "type": "web_search_result_location",
+                        "url": "https://example.com/crm",
+                        "title": "CRM guide",
+                        "encrypted_index": "opaque",
+                        "cited_text": "Built for accounting firms."
+                    }]
+                }
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })
+    }
+
+    #[test]
+    fn web_search_response_surfaces_cited_sources() {
+        let generated =
+            generate_response_from_body(web_search_response_body(), ResponseFormat::Text).unwrap();
+
+        assert_eq!(
+            generated.text,
+            "Firms like it for billing. It also syncs mail."
+        );
+        assert_eq!(
+            generated.citations,
+            vec![
+                Citation {
+                    url: "https://example.com/crm".to_string(),
+                    title: Some("CRM guide".to_string()),
+                    cited_text: Some("Built for accounting firms.".to_string()),
+                },
+                Citation {
+                    url: "https://example.org/review".to_string(),
+                    title: Some("Review".to_string()),
+                    cited_text: Some("Billing is the standout.".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_is_the_provider_body_unchanged() {
+        let body = web_search_response_body();
+        let generated = generate_response_from_body(body.clone(), ResponseFormat::Text).unwrap();
+
+        assert_eq!(generated.raw, Some(body));
+    }
+
+    #[tokio::test]
+    async fn streaming_web_search_response_surfaces_cited_sources() {
+        let events = [
+            json!({"type": "message_start", "message": {
+                "id": "msg_ws", "model": "claude-sonnet-5-5",
+                "usage": {"input_tokens": 10, "output_tokens": 1}
+            }}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {
+                "type": "text", "text": "", "citations": []
+            }}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {
+                "type": "citations_delta",
+                "citation": {
+                    "type": "web_search_result_location",
+                    "url": "https://example.com/crm",
+                    "title": "CRM guide",
+                    "encrypted_index": "opaque",
+                    "cited_text": "Built for accounting firms."
+                }
+            }}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {
+                "type": "text_delta", "text": "Firms like it."
+            }}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 5}}),
+            json!({"type": "message_stop"}),
+        ];
+        let body: String = events
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {}\n\n",
+                    event["type"].as_str().unwrap(),
+                    event
+                )
+            })
+            .collect();
+        let response = reqwest::Response::from(::http::Response::new(body));
+
+        let mut stream = build_stream(response, ResponseFormat::Text);
+        let mut completed = None;
+        while let Some(chunk) = stream.next().await {
+            if let StreamChunk::Completed(response) = chunk.unwrap() {
+                completed = Some(response);
+            }
+        }
+        let completed = completed.expect("stream should complete");
+
+        assert_eq!(completed.text, "Firms like it.");
+        assert_eq!(
+            completed.citations,
+            vec![Citation {
+                url: "https://example.com/crm".to_string(),
+                title: Some("CRM guide".to_string()),
+                cited_text: Some("Built for accounting firms.".to_string()),
+            }]
+        );
     }
 
     #[test]

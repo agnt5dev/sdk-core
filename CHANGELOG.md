@@ -2,13 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- `GenerateResponse.citations` lists the sources a provider cited, as `Citation { url, title, cited_text }`, and is empty when it cited none. Anthropic fills it from the `citations` on text blocks, including `citations_delta` events while streaming, and Gemini from `groundingMetadata.groundingChunks`, which arrives on the last chunk of a stream. Gemini's `url` is a `vertexaisearch.cloud.google.com` redirect, with the source's domain as `title`. Other providers return an empty list for now.
+
 ### Fixed
 
 - Report the worker's CPU and memory use to the runtime. Capacity reports always sent 0 for both, so the runtime's check that stops adding slots to a worker at its CPU or memory target never fired, and a worker close to its memory limit kept taking more runs, any one of which could get the worker, and every run on it, killed. Each report now carries the container's memory working set (usage less reclaimable page cache) over its memory limit and its CPU time since the last report over its CPU quota, both read from the container's cgroup (v2, then v1). Without a cgroup or a limit, as on macOS or in an unlimited container, they stay 0, which the runtime treats as unknown.
+- Claude and Gemini answers that use built-in web search keep their sources. Before, the Anthropic and Gemini parsers dropped citations, web search results and grounding metadata, and `raw` was rebuilt from what they kept, so no source URL reached the caller. `raw` is now the provider's response body unchanged for non-streaming Anthropic and Gemini calls, so it also holds the web search results and Gemini's `webSearchQueries`.
 
 ### Upgrade
 
-- Python and TypeScript native bindings must adopt this core release in their own patch releases to report usage.
+- Python and TypeScript native bindings must adopt this core release in their own patch releases to report usage, and must expose `citations` before SDK users see it.
 
 ## 0.3.14 - 2026-11-20
 

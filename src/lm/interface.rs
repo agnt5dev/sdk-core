@@ -594,8 +594,31 @@ pub struct GenerateResponse {
     pub finish_reason: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
     pub object: Option<Value>,
+    /// Sources the provider cited for this answer, such as the pages a
+    /// built-in web search used. Empty when the provider cited nothing.
+    pub citations: Vec<Citation>,
     pub raw: Option<Value>,
     pub metadata: Option<ResponseMetadata>,
+}
+
+/// One source the provider tied to an answer, in the same shape for every
+/// provider so callers don't parse provider bodies or Markdown links.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Citation {
+    pub url: String,
+    pub title: Option<String>,
+    /// The passage the provider quoted from the source, when it sends one.
+    pub cited_text: Option<String>,
+}
+
+impl Citation {
+    /// Appends `citation` unless an identical one is already listed. A model
+    /// often cites the same passage more than once in one answer.
+    pub(crate) fn push_unique(citations: &mut Vec<Citation>, citation: Citation) {
+        if !citations.contains(&citation) {
+            citations.push(citation);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
