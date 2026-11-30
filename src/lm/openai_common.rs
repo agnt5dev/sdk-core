@@ -355,6 +355,7 @@ impl ChatCompletionResponse {
             finish_reason,
             tool_calls,
             object,
+            citations: Vec::new(),
             raw: Some(raw),
             metadata: None,
         })
@@ -602,6 +603,7 @@ impl PartialResponse {
             text,
             tool_calls,
             object,
+            citations: Vec::new(),
             raw: None,
             metadata: None,
         })

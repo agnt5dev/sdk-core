@@ -39,7 +39,7 @@ pub use groq::{GroqConfig, GroqProvider};
 pub use http::RetryConfig;
 pub use huggingface::{HuggingFaceConfig, HuggingFaceProvider};
 pub use interface::{
-    generate, stream, BuiltInTool, ContentBlockType, GenerateRequest, GenerateResponse,
+    generate, stream, BuiltInTool, Citation, ContentBlockType, GenerateRequest, GenerateResponse,
     GenerationConfig, JsonSchemaFormat, LanguageModel, Message, MessageRole, Modality,
     PromptCacheConfig, PromptRef, ReasoningEffort, ResponseFormat, ResponseMetadata, StreamChunk,
     StreamHandle, StreamRequest, TokenUsage, ToolCall, ToolChoice, ToolDefinition,

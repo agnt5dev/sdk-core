@@ -17,10 +17,10 @@ use crate::error::{Result as SdkResult, SdkError};
 use super::http;
 
 use super::interface::{
-    generate as generate_via_model, stream as stream_via_model, BuiltInTool, ContentBlockType,
-    GenerateRequest, GenerateResponse, GenerationConfig, LanguageModel, Message, MessageRole,
-    ReasoningEffort, ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TokenUsage,
-    ToolCall, ToolChoice, ToolDefinition,
+    generate as generate_via_model, stream as stream_via_model, BuiltInTool, Citation,
+    ContentBlockType, GenerateRequest, GenerateResponse, GenerationConfig, LanguageModel, Message,
+    MessageRole, ReasoningEffort, ResponseFormat, StreamChunk, StreamHandle, StreamRequest,
+    TokenUsage, ToolCall, ToolChoice, ToolDefinition,
 };
 use super::telemetry;
 
@@ -295,12 +295,12 @@ impl LanguageModel for GoogleProvider {
             .await?;
 
             let metadata = http::extract_metadata(&response);
-            let parsed: GeminiResponse = response.json().await.map_err(|err| {
+            let body: JsonValue = response.json().await.map_err(|err| {
                 SdkError::Other(anyhow!("failed to parse Google response: {err}"))
             })?;
 
             let mut result =
-                parsed.into_generate_response(&model, request.config.response_format.clone())?;
+                generate_response_from_body(body, &model, request.config.response_format.clone())?;
             result.metadata = Some(metadata);
             Ok(result)
         }
@@ -992,7 +992,23 @@ fn convert_tool_choice(choice: Option<&ToolChoice>) -> Option<GeminiToolConfig> 
 }
 
 // Response structures
-#[derive(Deserialize, Serialize)]
+
+/// Builds the response from Gemini's JSON body. The body itself becomes
+/// `raw`, so fields this parser doesn't read, such as the search queries
+/// grounding ran, stay available to callers.
+fn generate_response_from_body(
+    body: JsonValue,
+    model: &str,
+    response_format: ResponseFormat,
+) -> SdkResult<GenerateResponse> {
+    let parsed = GeminiResponse::deserialize(&body)
+        .map_err(|err| SdkError::Other(anyhow!("failed to parse Google response: {err}")))?;
+    let mut response = parsed.into_generate_response(model, response_format)?;
+    response.raw = Some(body);
+    Ok(response)
+}
+
+#[derive(Deserialize)]
 struct GeminiResponse {
     candidates: Option<Vec<GeminiCandidate>>,
     #[serde(rename = "usageMetadata")]
@@ -1006,15 +1022,15 @@ impl GeminiResponse {
         response_format: ResponseFormat,
     ) -> SdkResult<GenerateResponse> {
         let response_id = uuid::Uuid::new_v4().to_string();
-        let raw = serde_json::to_value(&self).ok();
-
         let mut text = String::new();
         let mut finish_reason = None;
         let mut tool_calls = Vec::new();
+        let mut citations = Vec::new();
 
         if let Some(candidates) = &self.candidates {
             if let Some(candidate) = candidates.first() {
                 finish_reason = candidate.finish_reason.clone();
+                candidate.collect_citations(&mut citations);
                 if let Some(content) = &candidate.content {
                     for part in &content.parts {
                         if let Some(t) = &part.text {
@@ -1054,20 +1070,73 @@ impl GeminiResponse {
                 Some(tool_calls)
             },
             object,
-            raw,
+            citations,
+            raw: None,
             metadata: None,
         })
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct GeminiCandidate {
     content: Option<GeminiContentResponse>,
     #[serde(rename = "finishReason")]
     finish_reason: Option<String>,
+    /// Present when Google Search grounding ran. In a stream it arrives on
+    /// the last chunk.
+    #[serde(rename = "groundingMetadata", default)]
+    grounding_metadata: Option<GeminiGroundingMetadata>,
 }
 
-#[derive(Deserialize, Serialize)]
+impl GeminiCandidate {
+    fn collect_citations(&self, citations: &mut Vec<Citation>) {
+        let Some(metadata) = &self.grounding_metadata else {
+            return;
+        };
+        // Gemini lists one chunk per cited passage, so a page cited twice
+        // shows up twice; keep one entry per page.
+        for web in metadata
+            .grounding_chunks
+            .iter()
+            .filter_map(|c| c.web.as_ref())
+        {
+            if let Some(uri) = &web.uri {
+                Citation::push_unique(
+                    citations,
+                    Citation {
+                        url: uri.clone(),
+                        title: web.title.clone(),
+                        cited_text: None,
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GeminiGroundingMetadata {
+    #[serde(rename = "groundingChunks", default)]
+    grounding_chunks: Vec<GeminiGroundingChunk>,
+}
+
+#[derive(Deserialize)]
+struct GeminiGroundingChunk {
+    #[serde(default)]
+    web: Option<GeminiWebSource>,
+}
+
+/// A grounding source. `uri` is a vertexaisearch.cloud.google.com redirect
+/// to the page, and `title` is usually the page's domain.
+#[derive(Deserialize)]
+struct GeminiWebSource {
+    #[serde(default)]
+    uri: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct GeminiContentResponse {
     parts: Vec<GeminiPart>,
 }
@@ -1112,6 +1181,7 @@ struct PartialResponse {
     usage: Option<GeminiUsageMetadata>,
     finish_reason: Option<String>,
     tool_calls: Vec<ToolCall>,
+    citations: Vec<Citation>,
 }
 
 impl PartialResponse {
@@ -1122,6 +1192,7 @@ impl PartialResponse {
             usage: None,
             finish_reason: None,
             tool_calls: Vec::new(),
+            citations: Vec::new(),
         }
     }
 
@@ -1133,9 +1204,10 @@ impl PartialResponse {
         let mut text_parts = Vec::new();
         if let Some(candidates) = response.candidates {
             for candidate in candidates {
-                if let Some(reason) = candidate.finish_reason {
+                if let Some(reason) = candidate.finish_reason.clone() {
                     self.finish_reason = Some(reason);
                 }
+                candidate.collect_citations(&mut self.citations);
 
                 if let Some(content) = candidate.content {
                     for part in content.parts {
@@ -1191,6 +1263,7 @@ impl PartialResponse {
                 Some(self.tool_calls)
             },
             object,
+            citations: self.citations,
             raw: None,
             metadata: None,
         })
@@ -1497,6 +1570,88 @@ mod tests {
         let tool_calls = response.tool_calls.as_ref().unwrap();
 
         assert_eq!(tool_calls[0].id, format!("call_{}_0", response.id));
+    }
+
+    fn grounded_candidate() -> JsonValue {
+        json!({
+            "content": {"parts": [{"text": "Firms like it for billing."}], "role": "model"},
+            "finishReason": "STOP",
+            "groundingMetadata": {
+                "webSearchQueries": ["best CRM for accountants"],
+                "groundingChunks": [
+                    {"web": {
+                        "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/a",
+                        "title": "example.com"
+                    }},
+                    {"web": {
+                        "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/b",
+                        "title": "example.org"
+                    }},
+                    {"web": {
+                        "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/a",
+                        "title": "example.com"
+                    }}
+                ],
+                "groundingSupports": [{
+                    "segment": {"startIndex": 0, "endIndex": 26, "text": "Firms like it for billing."},
+                    "groundingChunkIndices": [0, 1]
+                }]
+            }
+        })
+    }
+
+    fn grounded_citations() -> Vec<Citation> {
+        vec![
+            Citation {
+                url: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/a".to_string(),
+                title: Some("example.com".to_string()),
+                cited_text: None,
+            },
+            Citation {
+                url: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/b".to_string(),
+                title: Some("example.org".to_string()),
+                cited_text: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn grounded_response_surfaces_sources_and_keeps_provider_body() {
+        let body = json!({
+            "candidates": [grounded_candidate()],
+            "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4, "totalTokenCount": 16},
+            "modelVersion": "gemini-3.5-flash"
+        });
+
+        let response =
+            generate_response_from_body(body.clone(), "gemini-3.5-flash", ResponseFormat::Text)
+                .unwrap();
+
+        assert_eq!(response.text, "Firms like it for billing.");
+        assert_eq!(response.citations, grounded_citations());
+        assert_eq!(response.raw, Some(body));
+    }
+
+    #[test]
+    fn streaming_grounded_response_surfaces_sources_from_last_chunk() {
+        let mut partial = PartialResponse::new("gemini-3.5-flash".to_string());
+        let first: GeminiStreamResponse = serde_json::from_value(json!({
+            "candidates": [{"content": {"parts": [{"text": "Firms like it "}], "role": "model"}}]
+        }))
+        .unwrap();
+        let mut last_candidate = grounded_candidate();
+        last_candidate["content"] = json!({"parts": [{"text": "for billing."}], "role": "model"});
+        let last: GeminiStreamResponse =
+            serde_json::from_value(json!({"candidates": [last_candidate]})).unwrap();
+
+        let mut text = partial.absorb(first).join("");
+        text.push_str(&partial.absorb(last).join(""));
+        let response = partial
+            .into_generate_response(text, ResponseFormat::Text)
+            .unwrap();
+
+        assert_eq!(response.text, "Firms like it for billing.");
+        assert_eq!(response.citations, grounded_citations());
     }
 
     #[test]
