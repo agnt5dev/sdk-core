@@ -633,11 +633,19 @@ fn build_cache_control(
 /// 4.6. Older Anthropic models will reject these and need the older
 /// `web_search_20250305` / `web_fetch_20250910` versions; expose this as a
 /// per-tool config knob if older-model support becomes a requirement.
+///
+/// Web search is called directly (`allowed_callers: ["direct"]`), not
+/// through dynamic filtering. With dynamic filtering Claude searches from
+/// inside code execution, reads the code's output, and writes an answer
+/// with no citations, so callers can't tell which pages it relied on.
+/// Direct calls cost more input tokens, because every result enters
+/// Claude's context, but the answer cites its sources.
 fn anthropic_built_in_spec(tool: &BuiltInTool) -> Option<JsonValue> {
     match tool {
         BuiltInTool::WebSearch => Some(json!({
             "type": "web_search_20260209",
             "name": "web_search",
+            "allowed_callers": ["direct"],
         })),
         BuiltInTool::WebFetch => Some(json!({
             "type": "web_fetch_20260209",
@@ -1357,6 +1365,28 @@ mod tests {
         assert_eq!(normalized.total_tokens, Some(200));
         assert_eq!(normalized.cached_tokens, Some(50));
         assert_eq!(normalized.cache_creation_tokens, Some(30));
+    }
+
+    #[test]
+    fn web_search_runs_directly_so_answers_cite_their_sources() {
+        // With dynamic filtering, the default for web_search_20260209, Claude
+        // searches from inside code execution, reads the code's output and
+        // writes an answer with no citations. Calling web search directly
+        // puts the results in Claude's context, so the answer cites them.
+        let request = GenerateRequest::new("anthropic/claude-sonnet-5-5")
+            .user_message("Which CRM suits a small accounting firm?")
+            .configure(|c| c.built_in_tools = vec![BuiltInTool::WebSearch]);
+        let payload =
+            serde_json::to_value(MessagesPayload::from_request(&request, false).unwrap()).unwrap();
+
+        let web_search = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "web_search")
+            .expect("web_search tool is sent");
+        assert_eq!(web_search["type"], "web_search_20260209");
+        assert_eq!(web_search["allowed_callers"], json!(["direct"]));
     }
 
     #[test]
