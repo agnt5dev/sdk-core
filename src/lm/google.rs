@@ -27,7 +27,6 @@ use super::telemetry;
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 const DEFAULT_VERSION: &str = "v1beta";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const DEFAULT_MAX_TOKENS: u32 = 2048;
 
 /// Configuration for the Google Gemini provider.
 ///
@@ -584,7 +583,9 @@ impl GeminiPayload {
         let generation_config = Some(GeminiGenerationConfig {
             temperature,
             top_p,
-            max_output_tokens: Some(max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
+            // Left unset, Gemini applies the model's own output limit. Thinking
+            // counts against this limit, so a small fixed default cut answers off.
+            max_output_tokens,
             response_mime_type: response_mime_type(&response_format),
             response_json_schema: response_json_schema(&response_format),
             thinking_config: thinking_config(reasoning_effort.as_ref()),
@@ -1375,6 +1376,30 @@ mod tests {
             generation_config["thinkingConfig"]["thinkingLevel"],
             "minimal"
         );
+    }
+
+    #[test]
+    fn generate_payload_leaves_output_limit_to_gemini_when_unset() {
+        let request = GenerateRequest::new("google/gemini-3.5-flash").user_message("Hello");
+
+        let payload = GeminiPayload::from_request(&request).unwrap();
+        let value = serde_json::to_value(payload).unwrap();
+
+        assert!(value["generation_config"]
+            .get("max_output_tokens")
+            .is_none());
+    }
+
+    #[test]
+    fn generate_payload_sends_explicit_output_limit() {
+        let request = GenerateRequest::new("google/gemini-3.5-flash")
+            .user_message("Hello")
+            .configure(|config| config.max_output_tokens = Some(512));
+
+        let payload = GeminiPayload::from_request(&request).unwrap();
+        let value = serde_json::to_value(payload).unwrap();
+
+        assert_eq!(value["generation_config"]["max_output_tokens"], 512);
     }
 
     #[test]
