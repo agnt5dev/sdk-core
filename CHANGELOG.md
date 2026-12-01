@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Gemini answers no longer stop at 2,048 output tokens when the caller sets no `max_tokens`. The Google provider sent `maxOutputTokens: 2048` by default, and Gemini 3.x counts its thinking tokens against that limit, so ordinary answers ended with `finishReason: MAX_TOKENS`. The field is now left out when unset, so Gemini applies the model's own output limit (65,536 tokens on current models), as the OpenAI provider already does. An explicit `max_tokens` is still sent.
+
+### Upgrade
+
+- Python and TypeScript native bindings get this fix only by adopting the core release that ships it.
+
 ## 0.3.16 - 2026-12-01
 
 ### Fixed
