@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.17 - 2026-12-01
 
 ### Fixed
 
@@ -8,7 +8,7 @@
 
 ### Upgrade
 
-- Python and TypeScript native bindings get this fix only by adopting the core release that ships it.
+- Python and TypeScript native bindings must adopt core 0.3.17 in their own patch releases to stop Gemini answers being cut off.
 
 ## 0.3.16 - 2026-12-01
 
