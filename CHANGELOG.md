@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.16 - 2026-12-01
+
+### Fixed
+
+- Claude web search answers cite their sources. `web_search_20260209` defaults to dynamic filtering, where Claude searches from inside code execution, reads the code's output and writes an answer with no citations, so `citations` stayed empty for Claude in 0.3.15. Web search is now called directly (`allowed_callers: ["direct"]`), so the results enter Claude's context and the answer cites them. Search-heavy answers use more input tokens as a result.
+
+### Upgrade
+
+- Python and TypeScript native bindings must adopt core 0.3.16 in their own patch releases to get Claude's citations.
+
 ## 0.3.15 - 2026-11-30
 
 ### Added
