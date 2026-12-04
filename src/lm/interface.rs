@@ -468,6 +468,10 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     /// ID of the tool call this message is responding to (for tool result messages)
     pub tool_call_id: Option<String>,
+    /// Text and file parts, in order. When set, they are the message's
+    /// content and `content` stays empty; a message with only text keeps
+    /// using `content`, so text-only requests are unchanged.
+    pub parts: Vec<super::media::ContentPart>,
 }
 
 impl Message {
@@ -477,7 +481,43 @@ impl Message {
             content: content.into(),
             tool_calls: None,
             tool_call_id: None,
+            parts: Vec::new(),
         }
+    }
+
+    /// A user message whose content is an ordered list of text and file parts.
+    pub fn user_parts(parts: Vec<super::media::ContentPart>) -> Self {
+        Self::from_parts(MessageRole::User, parts)
+    }
+
+    /// A message of any role whose content is an ordered list of parts.
+    /// Providers refuse file parts outside user messages, but a system or
+    /// assistant message may carry text parts.
+    pub fn from_parts(role: MessageRole, parts: Vec<super::media::ContentPart>) -> Self {
+        Self {
+            role,
+            content: String::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            parts,
+        }
+    }
+
+    /// The message's text: `content`, or its text parts joined by newlines
+    /// when it has parts. Read this rather than `content`, which is empty
+    /// for a message built from parts.
+    pub fn text(&self) -> String {
+        if self.parts.is_empty() {
+            return self.content.clone();
+        }
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                super::media::ContentPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn system(content: impl Into<String>) -> Self {
@@ -502,6 +542,7 @@ impl Message {
             content: content.into(),
             tool_calls: Some(tool_calls),
             tool_call_id: None,
+            parts: Vec::new(),
         }
     }
 
@@ -512,6 +553,7 @@ impl Message {
             content: content.into(),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            parts: Vec::new(),
         }
     }
 }

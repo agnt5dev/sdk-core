@@ -568,18 +568,50 @@ pub fn serialize_input_messages(request: &GenerateRequest) -> Value {
 
     // Add conversation messages only (system instructions are separate)
     for msg in &request.messages {
+        let parts = if msg.parts.is_empty() {
+            vec![json!({
+                "type": "text",
+                "content": truncate_content(&msg.content, 10_000)
+            })]
+        } else {
+            msg.parts.iter().map(serialize_content_part).collect()
+        };
         messages_array.push(json!({
             "role": role_to_string(&msg.role),
-            "parts": [
-                {
-                    "type": "text",
-                    "content": truncate_content(&msg.content, 10_000)
-                }
-            ]
+            "parts": parts,
         }));
     }
 
     json!(messages_array)
+}
+
+/// One part of a message in the Gen AI format. A file is described by its
+/// media type, size and name, never its bytes: a trace attribute can't hold
+/// a 20 MiB image, and a URL is kept because it is only a reference.
+fn serialize_content_part(part: &crate::lm::ContentPart) -> Value {
+    use crate::lm::{ContentPart, FileData};
+    match part {
+        ContentPart::Text(text) => json!({
+            "type": "text",
+            "content": truncate_content(text, 10_000)
+        }),
+        ContentPart::File(file) => {
+            let media_type = file.wire_media_type();
+            let modality = media_type.split('/').next().unwrap_or_default();
+            let mut value = match &file.data {
+                FileData::Url(url) => json!({"type": "uri", "uri": url}),
+                FileData::Bytes(bytes) => json!({"type": "file", "size_bytes": bytes.len()}),
+            };
+            value["mime_type"] = json!(media_type);
+            if matches!(modality, "image" | "audio" | "video") {
+                value["modality"] = json!(modality);
+            }
+            if let Some(filename) = &file.filename {
+                value["filename"] = json!(filename);
+            }
+            value
+        }
+    }
 }
 
 /// Serialize system instructions to OpenTelemetry Gen AI format
@@ -903,5 +935,32 @@ mod tests {
         assert!(system.is_array());
         assert_eq!(system.as_array().unwrap().len(), 1);
         assert_eq!(system[0]["content"], "You are helpful");
+    }
+
+    #[test]
+    fn input_messages_with_parts_show_text_and_describe_files() {
+        use crate::lm::{ContentPart, FileData, FilePart, Message};
+        let mut request = GenerateRequest::new("gpt-5");
+        request.messages.push(Message::user_parts(vec![
+            ContentPart::text("What is in this image?"),
+            ContentPart::file(
+                FilePart::new(FileData::Bytes(vec![0; 12]), "image/jpg").with_filename("cat.jpg"),
+            ),
+        ]));
+
+        let parts = serialize_input_messages(&request)[0]["parts"].clone();
+        assert_eq!(
+            parts,
+            json!([
+                {"type": "text", "content": "What is in this image?"},
+                {
+                    "type": "file",
+                    "size_bytes": 12,
+                    "mime_type": "image/jpeg",
+                    "modality": "image",
+                    "filename": "cat.jpg"
+                }
+            ])
+        );
     }
 }

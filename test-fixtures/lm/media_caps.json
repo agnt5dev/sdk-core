@@ -1,0 +1,198 @@
+{
+  "version": 1,
+  "description": "Whether a model accepts a file of a media type in a user message: yes, no, or unknown (the call goes through and the provider decides). sdk-core's model_caps.rs, sdk-go's model_caps.go and sdk-typescript's edge model-caps.ts test against this table.",
+  "rows": [
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "mediaType": "image/png",
+      "support": "yes"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-3-opus-20240229",
+      "mediaType": "image/jpeg",
+      "support": "yes"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-3-opus-20240229",
+      "mediaType": "application/pdf",
+      "support": "no"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-3-5-sonnet-20241022",
+      "mediaType": "application/pdf",
+      "support": "yes"
+    },
+    {
+      "provider": "anthropic",
+      "model": "anthropic/claude-opus-5-5",
+      "mediaType": "application/pdf",
+      "support": "yes"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "mediaType": "audio/wav",
+      "support": "no"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-2.1",
+      "mediaType": "image/png",
+      "support": "no"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-newfamily",
+      "mediaType": "image/png",
+      "support": "unknown"
+    },
+    {
+      "provider": "google",
+      "model": "gemini-3-pro",
+      "mediaType": "audio/mpeg",
+      "support": "yes"
+    },
+    {
+      "provider": "google",
+      "model": "gemini-2.5-flash",
+      "mediaType": "application/pdf",
+      "support": "yes"
+    },
+    {
+      "provider": "google",
+      "model": "learnlm-2",
+      "mediaType": "image/png",
+      "support": "unknown"
+    },
+    {
+      "provider": "openai_responses",
+      "model": "gpt-5",
+      "mediaType": "image/png",
+      "support": "yes"
+    },
+    {
+      "provider": "openai_responses",
+      "model": "gpt-4o-mini",
+      "mediaType": "application/pdf",
+      "support": "yes"
+    },
+    {
+      "provider": "openai_responses",
+      "model": "o3",
+      "mediaType": "image/webp",
+      "support": "yes"
+    },
+    {
+      "provider": "openai_responses",
+      "model": "gpt-3.5-turbo",
+      "mediaType": "image/png",
+      "support": "no"
+    },
+    {
+      "provider": "openai_responses",
+      "model": "o3-mini",
+      "mediaType": "image/png",
+      "support": "no"
+    },
+    {
+      "provider": "openai_responses",
+      "model": "gpt-5",
+      "mediaType": "audio/wav",
+      "support": "no"
+    },
+    {
+      "provider": "openai_chat",
+      "model": "gpt-4o-audio-preview",
+      "mediaType": "audio/wav",
+      "support": "yes"
+    },
+    {
+      "provider": "openai_chat",
+      "model": "gpt-4o-audio-preview",
+      "mediaType": "image/png",
+      "support": "no"
+    },
+    {
+      "provider": "openai_chat",
+      "model": "gpt-4o",
+      "mediaType": "audio/mpeg",
+      "support": "no"
+    },
+    {
+      "provider": "openai_responses",
+      "model": "ft:custom-model",
+      "mediaType": "image/png",
+      "support": "unknown"
+    },
+    {
+      "provider": "unsupported",
+      "model": "mistral-large",
+      "mediaType": "image/png",
+      "support": "no"
+    },
+    {
+      "provider": "google",
+      "model": "gemini-3-pro",
+      "mediaType": "text/csv",
+      "support": "unknown"
+    },
+    {
+      "provider": "google",
+      "model": "gemini-2.5-flash",
+      "mediaType": "audio/ogg",
+      "support": "unknown"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "mediaType": "image/heic",
+      "support": "unknown"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "mediaType": "text/plain",
+      "support": "unknown"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-3-opus-20240229",
+      "mediaType": "text/plain",
+      "support": "no"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "mediaType": "image/jpg",
+      "support": "yes"
+    },
+    {
+      "provider": "openai_responses",
+      "model": "gpt-5",
+      "mediaType": "image/heic",
+      "support": "unknown"
+    },
+    {
+      "provider": "openai_chat",
+      "model": "gpt-4o-audio-preview",
+      "mediaType": "audio/mp3",
+      "support": "yes"
+    },
+    {
+      "provider": "openai_chat",
+      "model": "gpt-4o-audio-preview",
+      "mediaType": "audio/ogg",
+      "support": "no"
+    },
+    {
+      "provider": "unsupported",
+      "model": "mistral-large",
+      "mediaType": "text/plain",
+      "support": "no"
+    }
+  ]
+}

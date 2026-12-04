@@ -45,13 +45,15 @@ pub use journal_queue::{
 };
 pub use lm::{
     generate, stream, AnthropicConfig, AnthropicProvider, AzureOpenAiConfig, AzureOpenAiProvider,
-    BasetenConfig, BasetenProvider, BedrockConfig, BedrockProvider, BuiltInTool, Embedder,
-    EmbedderRegistry, FireworksConfig, FireworksProvider, GenerateRequest, GenerateResponse,
-    GenerationConfig, GroqConfig, GroqProvider, JsonSchemaFormat, LanguageModel, LeptonConfig,
-    LeptonProvider, Message, MessageRole, Modality, OpenAiChatConfig, OpenAiChatProvider,
-    OpenAiConfig, OpenAiEmbedder, OpenAiEmbedderConfig, OpenAiEmbeddingModel, OpenAiProvider,
-    OpenRouterConfig, OpenRouterProvider, PromptRef, ReasoningEffort, ResponseFormat, StreamChunk,
-    StreamHandle, StreamRequest, TogetherConfig, TogetherProvider, TokenUsage, ToolChoice,
+    BasetenConfig, BasetenProvider, BedrockConfig, BedrockProvider, BuiltInTool, ContentPart,
+    Embedder, EmbedderRegistry, FileData, FilePart, FileSizeLimit, FireworksConfig,
+    FireworksProvider, GenerateRequest, GenerateResponse, GenerationConfig, GroqConfig,
+    GroqProvider, JsonSchemaFormat, LanguageModel, LeptonConfig, LeptonProvider, Message,
+    MessageRole, Modality, OpenAiChatConfig, OpenAiChatProvider, OpenAiConfig, OpenAiEmbedder,
+    OpenAiEmbedderConfig, OpenAiEmbeddingModel, OpenAiProvider, OpenRouterConfig,
+    OpenRouterProvider, PromptRef, ReasoningEffort, ResponseFormat, StreamChunk, StreamHandle,
+    StreamRequest, TogetherConfig, TogetherProvider, TokenUsage, ToolChoice, MAX_FILE_BYTES,
+    MAX_REQUEST_MEDIA_BYTES,
 };
 pub use logging::{clear_error_buffer, get_error_buffer, init_logging};
 pub use runtime_adapter::{

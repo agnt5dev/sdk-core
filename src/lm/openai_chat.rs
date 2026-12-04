@@ -12,6 +12,7 @@ use super::interface::{
     generate as generate_via_model, stream as stream_via_model, GenerateRequest, GenerateResponse,
     LanguageModel, StreamHandle, StreamRequest,
 };
+use super::media::{validate_media, MediaProvider};
 use super::openai_common::{
     stream_handle_from_response, ChatCompletionPayload, ChatCompletionResponse,
 };
@@ -168,6 +169,16 @@ impl OpenAiChatProvider {
             .is_ok_and(|url| url.host_str() == Some("api.openai.com"))
     }
 
+    /// Only OpenAI's own API takes file parts here; compatible backends
+    /// differ too much to send them blind.
+    fn media_provider(&self) -> MediaProvider {
+        if self.is_openai_api() {
+            MediaProvider::OpenAiChat
+        } else {
+            MediaProvider::Unsupported
+        }
+    }
+
     fn request(&self) -> reqwest::RequestBuilder {
         let base = self.config.base_url.trim_end_matches('/');
         let path = self.config.chat_path.trim_start_matches('/');
@@ -286,6 +297,11 @@ impl LanguageModel for OpenAiChatProvider {
         // Execute the actual API call (span is already linked to parent via create_gen_ai_span)
         let result: SdkResult<GenerateResponse> = async {
             validate_request(&request)?;
+            validate_media(
+                &request,
+                self.media_provider(),
+                "this OpenAI-compatible provider",
+            )?;
             let model = self.normalize_model(&request.model)?;
             let mut payload = ChatCompletionPayload::from_request(&request, model, false);
             if self.is_openai_api() {
@@ -394,6 +410,11 @@ impl LanguageModel for OpenAiChatProvider {
         // Execute the actual streaming API call (span is already linked to parent via create_gen_ai_span)
         let result = async {
             validate_request(&request)?;
+            validate_media(
+                &request,
+                self.media_provider(),
+                "this OpenAI-compatible provider",
+            )?;
             let model = self.normalize_model(&request.model)?;
             let mut payload = ChatCompletionPayload::from_request(&request, model, true);
             if self.is_openai_api() {
@@ -455,6 +476,25 @@ fn validate_request(request: &GenerateRequest) -> SdkResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_parts_match_the_shared_fixture() {
+        for (name, request, expected) in crate::lm::media::fixtures::request_cases("openai_chat") {
+            crate::lm::media::validate_media(
+                &request,
+                crate::lm::media::MediaProvider::OpenAiChat,
+                "OpenAI",
+            )
+            .unwrap();
+            let payload = crate::lm::openai_common::ChatCompletionPayload::from_request(
+                &request,
+                request.model.clone(),
+                false,
+            );
+            let body = serde_json::to_value(payload).unwrap();
+            assert_eq!(body["messages"][0], expected, "{name}");
+        }
+    }
 
     #[test]
     fn only_openai_itself_gets_the_strict_schema_rewrite() {

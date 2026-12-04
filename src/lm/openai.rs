@@ -19,6 +19,7 @@ use super::interface::{
     GenerateRequest, GenerateResponse, LanguageModel, Modality, ReasoningEffort, ResponseFormat,
     StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolCall,
 };
+use super::media::{default_filename, validate_media, ContentPart, MediaKind, MediaProvider};
 use super::telemetry;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -261,7 +262,45 @@ pub enum InputItem {
 pub struct ApiMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<ApiMessageContent>,
+}
+
+/// A message's content: plain text, or input parts when it holds files.
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum ApiMessageContent {
+    Text(String),
+    Parts(Vec<Value>),
+}
+
+impl From<String> for ApiMessageContent {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+/// Maps parts to Responses API input parts. `validate_media` has already
+/// refused anything this can't send.
+fn input_parts(parts: &[ContentPart]) -> Vec<Value> {
+    parts
+        .iter()
+        .map(|part| match part {
+            ContentPart::Text(text) => serde_json::json!({"type": "input_text", "text": text}),
+            ContentPart::File(file) => match file.kind() {
+                MediaKind::Image => serde_json::json!({
+                    "type": "input_image",
+                    "image_url": file.url_or_data_url(),
+                }),
+                // PDFs and any other document go as files; the API decides
+                // which types it reads.
+                _ => serde_json::json!({
+                    "type": "input_file",
+                    "filename": default_filename(file),
+                    "file_data": file.url_or_data_url(),
+                }),
+            },
+        })
+        .collect()
 }
 
 /// Convert SDK Message to InputItem(s)
@@ -284,7 +323,7 @@ fn message_to_input_items(msg: &super::interface::Message) -> Vec<InputItem> {
         if !msg.content.is_empty() {
             items.push(InputItem::Message(ApiMessage {
                 role: "assistant".to_string(),
-                content: Some(msg.content.clone()),
+                content: Some(msg.content.clone().into()),
             }));
         }
 
@@ -306,9 +345,14 @@ fn message_to_input_items(msg: &super::interface::Message) -> Vec<InputItem> {
         super::interface::MessageRole::System => "system".to_string(),
     };
 
+    let content = if msg.parts.is_empty() {
+        ApiMessageContent::Text(msg.content.clone())
+    } else {
+        ApiMessageContent::Parts(input_parts(&msg.parts))
+    };
     items.push(InputItem::Message(ApiMessage {
         role,
-        content: Some(msg.content.clone()),
+        content: Some(content),
     }));
 
     items
@@ -1273,6 +1317,7 @@ impl LanguageModel for OpenAiProvider {
         // Execute the actual API call
         let result: SdkResult<GenerateResponse> = async {
             validate_request(&request)?;
+            validate_media(&request, MediaProvider::OpenAiResponses, "OpenAI")?;
             let model = self.normalize_model(&request.model)?;
             let payload = ResponsesApiRequest::from_request(&request, model);
 
@@ -1389,6 +1434,7 @@ impl LanguageModel for OpenAiProvider {
         // Execute the actual streaming API call using the Responses API
         let result = async {
             validate_request(&request)?;
+            validate_media(&request, MediaProvider::OpenAiResponses, "OpenAI")?;
             let model = self.normalize_model(&request.model)?;
 
             // Build Responses API request with streaming enabled
@@ -1443,6 +1489,26 @@ impl LanguageModel for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_parts_match_the_shared_fixture() {
+        for (name, request, expected) in
+            crate::lm::media::fixtures::request_cases("openai_responses")
+        {
+            super::super::media::validate_media(
+                &request,
+                super::super::media::MediaProvider::OpenAiResponses,
+                "OpenAI",
+            )
+            .unwrap();
+            let body = serde_json::to_value(ResponsesApiRequest::from_request(
+                &request,
+                request.model.clone(),
+            ))
+            .unwrap();
+            assert_eq!(body["input"][0], expected, "{name}");
+        }
+    }
 
     // ========================================================================
     // ResponsesSseDecoder Tests

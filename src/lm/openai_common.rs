@@ -16,6 +16,7 @@ use super::interface::{
     Message, MessageRole, ResponseFormat, StreamChunk, StreamHandle, TokenUsage, ToolCall,
     ToolChoice, ToolDefinition,
 };
+use super::media::{default_filename, ContentPart, MediaKind};
 
 /// OpenAI reasoning models (gpt-5 and later, o-series) don't support sampling
 /// parameters (`temperature`, `top_p`) and require `max_completion_tokens`
@@ -217,11 +218,51 @@ pub(crate) struct ApiToolFunction {
 pub(crate) struct ApiMessage {
     role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<ChatContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<ApiToolCall>>,
+}
+
+/// A Chat Completions message's content: plain text, or content parts when
+/// it holds files.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ChatContent {
+    Text(String),
+    Parts(Vec<JsonValue>),
+}
+
+/// Maps parts to Chat Completions content parts. `validate_media` has
+/// already refused anything this can't send.
+fn chat_parts(parts: &[ContentPart]) -> Vec<JsonValue> {
+    parts
+        .iter()
+        .map(|part| match part {
+            ContentPart::Text(text) => serde_json::json!({"type": "text", "text": text}),
+            ContentPart::File(file) => match file.kind() {
+                MediaKind::Image => serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": file.url_or_data_url()},
+                }),
+                MediaKind::Audio => serde_json::json!({
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": file.base64().unwrap_or_default(),
+                        "format": if file.wire_media_type() == "audio/wav" { "wav" } else { "mp3" },
+                    },
+                }),
+                _ => serde_json::json!({
+                    "type": "file",
+                    "file": {
+                        "filename": default_filename(file),
+                        "file_data": file.url_or_data_url(),
+                    },
+                }),
+            },
+        })
+        .collect()
 }
 
 impl ApiMessage {
@@ -230,7 +271,7 @@ impl ApiMessage {
         if let Some(tool_call_id) = &message.tool_call_id {
             return Self {
                 role: "tool".to_string(),
-                content: Some(message.content.clone()),
+                content: Some(ChatContent::Text(message.content.clone())),
                 tool_call_id: Some(tool_call_id.clone()),
                 tool_calls: None,
             };
@@ -255,7 +296,7 @@ impl ApiMessage {
                 content: if message.content.is_empty() {
                     None
                 } else {
-                    Some(message.content.clone())
+                    Some(ChatContent::Text(message.content.clone()))
                 },
                 tool_call_id: None,
                 tool_calls: Some(api_tool_calls),
@@ -265,7 +306,11 @@ impl ApiMessage {
         // Regular message
         Self {
             role: message.role.as_str().to_string(),
-            content: Some(message.content.clone()),
+            content: Some(if message.parts.is_empty() {
+                ChatContent::Text(message.content.clone())
+            } else {
+                ChatContent::Parts(chat_parts(&message.parts))
+            }),
             tool_call_id: None,
             tool_calls: None,
         }
@@ -278,7 +323,7 @@ pub(crate) fn build_api_messages(request: &GenerateRequest) -> Vec<ApiMessage> {
     if let Some(system_prompt) = &request.system_prompt {
         messages.push(ApiMessage {
             role: MessageRole::System.as_str().to_string(),
-            content: Some(system_prompt.clone()),
+            content: Some(ChatContent::Text(system_prompt.clone())),
             tool_call_id: None,
             tool_calls: None,
         });

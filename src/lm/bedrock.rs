@@ -21,6 +21,7 @@ use super::interface::{
     GenerateResponse, LanguageModel, MessageRole, ResponseFormat, StreamChunk, StreamHandle,
     StreamRequest, TokenUsage, ToolCall, ToolChoice, ToolDefinition,
 };
+use super::media::{validate_media, MediaProvider};
 use super::model_caps;
 use super::openai_common::warn_dropped_sampling_params;
 
@@ -120,6 +121,7 @@ impl LanguageModel for BedrockProvider {
             extract_region_and_model(&request.model, self.config.default_region.as_deref())?;
         let family = model_family(model_id)?;
         validate_request(&request, family)?;
+        validate_media(&request, MediaProvider::Unsupported, "Bedrock")?;
 
         let url = format!("https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/invoke");
 
@@ -144,6 +146,7 @@ impl LanguageModel for BedrockProvider {
             extract_region_and_model(&request.model, self.config.default_region.as_deref())?;
         let family = model_family(model_id)?;
         validate_request(&request, family)?;
+        validate_media(&request, MediaProvider::Unsupported, "Bedrock")?;
 
         let url = format!(
             "https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/invoke-with-response-stream"
