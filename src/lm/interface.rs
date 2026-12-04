@@ -468,6 +468,10 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     /// ID of the tool call this message is responding to (for tool result messages)
     pub tool_call_id: Option<String>,
+    /// Text and file parts, in order. When set, they are the message's
+    /// content and `content` stays empty; a message with only text keeps
+    /// using `content`, so text-only requests are unchanged.
+    pub parts: Vec<super::media::ContentPart>,
 }
 
 impl Message {
@@ -477,6 +481,18 @@ impl Message {
             content: content.into(),
             tool_calls: None,
             tool_call_id: None,
+            parts: Vec::new(),
+        }
+    }
+
+    /// A user message whose content is an ordered list of text and file parts.
+    pub fn user_parts(parts: Vec<super::media::ContentPart>) -> Self {
+        Self {
+            role: MessageRole::User,
+            content: String::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            parts,
         }
     }
 
@@ -502,6 +518,7 @@ impl Message {
             content: content.into(),
             tool_calls: Some(tool_calls),
             tool_call_id: None,
+            parts: Vec::new(),
         }
     }
 
@@ -512,6 +529,7 @@ impl Message {
             content: content.into(),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            parts: Vec::new(),
         }
     }
 }

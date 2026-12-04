@@ -20,6 +20,7 @@ use super::interface::{
     MessageRole, ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolChoice,
     ToolDefinition,
 };
+use super::media::{validate_media, ContentPart, FileData, MediaKind, MediaProvider};
 use super::model_caps;
 use super::openai_common::warn_dropped_sampling_params;
 use super::telemetry;
@@ -178,6 +179,7 @@ impl LanguageModel for AnthropicProvider {
 
         let result: SdkResult<GenerateResponse> = async {
             validate_request(&request)?;
+            validate_media(&request, MediaProvider::Anthropic, "Anthropic")?;
             let payload = MessagesPayload::from_request(&request, false)?;
             let response = http::send_with_retry(
                 || self.request().json(&payload),
@@ -273,6 +275,7 @@ impl LanguageModel for AnthropicProvider {
 
         let result: SdkResult<StreamHandle> = async {
             validate_request(&request)?;
+            validate_media(&request, MediaProvider::Anthropic, "Anthropic")?;
             let payload = MessagesPayload::from_request(&request, true)?;
             let response = http::send_with_retry(
                 || {
@@ -703,6 +706,16 @@ impl AnthropicMessage {
             };
         }
 
+        // A message with parts sends each in order; validate_media has
+        // already refused anything Anthropic can't take.
+        if !message.parts.is_empty() {
+            content.extend(message.parts.iter().map(ContentBlock::from_part));
+            return Self {
+                role: message.role.as_str().to_string(),
+                content,
+            };
+        }
+
         // Regular message
         content.push(ContentBlock::Text {
             text: message.content.clone(),
@@ -732,6 +745,41 @@ enum ContentBlock {
         tool_use_id: String,
         content: String,
     },
+    #[serde(rename = "image")]
+    Image { source: MediaSource },
+    #[serde(rename = "document")]
+    Document { source: MediaSource },
+}
+
+/// Where an image or document's bytes come from.
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum MediaSource {
+    #[serde(rename = "base64")]
+    Base64 { media_type: String, data: String },
+    #[serde(rename = "url")]
+    Url { url: String },
+}
+
+impl ContentBlock {
+    fn from_part(part: &ContentPart) -> Self {
+        match part {
+            ContentPart::Text(text) => Self::Text { text: text.clone() },
+            ContentPart::File(file) => {
+                let source = match &file.data {
+                    FileData::Url(url) => MediaSource::Url { url: url.clone() },
+                    FileData::Bytes(_) => MediaSource::Base64 {
+                        media_type: file.media_type.clone(),
+                        data: file.base64().unwrap_or_default(),
+                    },
+                };
+                match file.kind() {
+                    MediaKind::Pdf => Self::Document { source },
+                    _ => Self::Image { source },
+                }
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1296,6 +1344,22 @@ fn delimiter_length(remaining: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_parts_match_the_shared_fixture() {
+        for (name, request, expected) in crate::lm::media::fixtures::request_cases("anthropic") {
+            crate::lm::media::validate_media(
+                &request,
+                crate::lm::media::MediaProvider::Anthropic,
+                "Anthropic",
+            )
+            .unwrap();
+            let body =
+                serde_json::to_value(MessagesPayload::from_request(&request, false).unwrap())
+                    .unwrap();
+            assert_eq!(body["messages"][0], expected, "{name}");
+        }
+    }
 
     #[test]
     fn json_response_accepts_markdown_fenced_object() {

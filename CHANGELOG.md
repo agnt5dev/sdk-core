@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- File parts in model messages. `Message` gains `parts`, a list of `ContentPart::Text` and `ContentPart::File`, and `Message::user_parts` builds a user message from them. A `FilePart` holds bytes or a URL, a media type and an optional filename; `FileData::from_string` reads base64, a data URL or an http(s) URL, as the AI SDK does. OpenAI (Responses and Chat Completions), Anthropic and Google send images and PDFs, and audio where the model takes it (Gemini, and OpenAI's `-audio` chat models).
+- Three errors, raised before any provider call so nothing is dropped silently: `SdkError::InvalidDataContent` for a missing or malformed media type or base64 that doesn't decode, `SdkError::UnsupportedFunctionality` for a file the provider, model or message role can't take, and `SdkError::FileTooLarge` above 20 MiB per file or 50 MiB per call. None is retryable.
+- Shared fixtures in `test-fixtures/lm/media_requests.json` and `media_caps.json`, the provider request shapes and capability rules the other SDKs test against.
+
+### Upgrade
+
+- `Message` has a new public field. Code that builds it with a struct literal must set `parts` (usually `Vec::new()`) or use a constructor.
+- URL file data is refused with `UnsupportedFunctionality` for now; downloads come in a later release. Files are refused on Azure OpenAI, Bedrock and the OpenAI-compatible providers other than OpenAI itself.
+
 ## 0.4.0 - 2026-12-04
 
 ### Added

@@ -5,6 +5,8 @@
 //! and Claude models after Opus 4.6 / Sonnet 4.6 (AGNT5-1403, AGNT5-1456).
 //! Each provider asks here rather than keeping its own model list.
 
+use super::media::{MediaKind, MediaProvider};
+
 /// Strip routing decoration so only the model name is left: a `provider/`
 /// prefix, Bedrock region and vendor prefixes (`us.anthropic.`), a Vertex
 /// `@version` suffix and a Bedrock `-v1:0` suffix.
@@ -102,9 +104,163 @@ pub(crate) fn claude_default_max_tokens(model: &str) -> u32 {
     }
 }
 
+/// Whether a model accepts a file of a given media type in a user message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaSupport {
+    Yes,
+    No,
+    /// A model id these rules don't know. The call goes through and the
+    /// provider decides, so new models aren't blocked on an SDK release.
+    Unknown,
+}
+
+/// What a model accepts as file input, by provider and model family. Go,
+/// TypeScript's edge providers and `test-fixtures/lm/media_caps.json` mirror
+/// these rules; the fixture keeps them in step.
+pub(crate) fn accepts_media(
+    provider: MediaProvider,
+    model: &str,
+    media_type: &str,
+) -> MediaSupport {
+    let kind = MediaKind::of(media_type);
+    if kind == MediaKind::Other {
+        return MediaSupport::No;
+    }
+    let name = bare_model(model);
+    match provider {
+        MediaProvider::Unsupported => MediaSupport::No,
+        MediaProvider::Anthropic => claude_accepts(name, kind),
+        MediaProvider::Google => gemini_accepts(name),
+        MediaProvider::OpenAiResponses | MediaProvider::OpenAiChat => {
+            openai_accepts(provider, name, kind)
+        }
+    }
+}
+
+fn claude_accepts(name: &str, kind: MediaKind) -> MediaSupport {
+    // Claude takes no audio, whatever the model.
+    if kind == MediaKind::Audio {
+        return MediaSupport::No;
+    }
+    if !name.starts_with("claude-") {
+        return MediaSupport::Unknown;
+    }
+    if name.starts_with("claude-2") || name.starts_with("claude-instant") {
+        return MediaSupport::No;
+    }
+    let Some(version) = claude_version(name) else {
+        return MediaSupport::Unknown;
+    };
+    let needs = match kind {
+        MediaKind::Pdf => (3, 5),
+        _ => (3, 0),
+    };
+    if version >= needs {
+        MediaSupport::Yes
+    } else {
+        MediaSupport::No
+    }
+}
+
+/// The (major, minor) version in a Claude id: claude-3-5-sonnet-20241022 is
+/// 3.5, claude-3-opus-20240229 is 3.0, claude-sonnet-4-6 is 4.6.
+fn claude_version(name: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix("claude-")?;
+    let mut numbers = Vec::new();
+    for token in rest.split('-') {
+        let is_version =
+            !token.is_empty() && token.len() <= 2 && token.chars().all(|c| c.is_ascii_digit());
+        if is_version {
+            numbers.push(token.parse().ok()?);
+            if numbers.len() == 2 {
+                break;
+            }
+        } else if !numbers.is_empty() {
+            break;
+        }
+    }
+    match numbers.as_slice() {
+        [major] => Some((*major, 0)),
+        [major, minor] => Some((*major, *minor)),
+        _ => None,
+    }
+}
+
+fn gemini_accepts(name: &str) -> MediaSupport {
+    if name.starts_with("gemini-") {
+        MediaSupport::Yes
+    } else {
+        MediaSupport::Unknown
+    }
+}
+
+fn openai_accepts(provider: MediaProvider, name: &str, kind: MediaKind) -> MediaSupport {
+    if kind == MediaKind::Audio {
+        // Audio input goes only to the audio models, on Chat Completions.
+        return match provider {
+            MediaProvider::OpenAiChat if name.contains("-audio") => MediaSupport::Yes,
+            _ if openai_known_family(name) => MediaSupport::No,
+            MediaProvider::OpenAiResponses => MediaSupport::No,
+            _ => MediaSupport::Unknown,
+        };
+    }
+    let text_only = name.starts_with("gpt-3.5")
+        || name == "gpt-4"
+        || name.starts_with("gpt-4-0")
+        || name.starts_with("o1-mini")
+        || name.starts_with("o3-mini")
+        || name.contains("-audio");
+    if text_only {
+        return MediaSupport::No;
+    }
+    let vision = name.starts_with("gpt-4o")
+        || name.starts_with("gpt-4.1")
+        || name.starts_with("gpt-4-turbo")
+        || (is_openai_reasoning_model(name) && name.starts_with("gpt-"))
+        || name == "o1"
+        || name.starts_with("o1-2")
+        || name.starts_with("o3")
+        || name.starts_with("o4");
+    if vision {
+        MediaSupport::Yes
+    } else {
+        MediaSupport::Unknown
+    }
+}
+
+fn openai_known_family(name: &str) -> bool {
+    name.starts_with("gpt-") || is_openai_reasoning_model(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_support_matches_the_shared_fixture() {
+        let doc = crate::lm::media::fixtures::load("media_caps.json");
+        for row in doc["rows"].as_array().unwrap() {
+            let provider = match row["provider"].as_str().unwrap() {
+                "openai_responses" => MediaProvider::OpenAiResponses,
+                "openai_chat" => MediaProvider::OpenAiChat,
+                "anthropic" => MediaProvider::Anthropic,
+                "google" => MediaProvider::Google,
+                _ => MediaProvider::Unsupported,
+            };
+            let expected = match row["support"].as_str().unwrap() {
+                "yes" => MediaSupport::Yes,
+                "no" => MediaSupport::No,
+                _ => MediaSupport::Unknown,
+            };
+            let model = row["model"].as_str().unwrap();
+            let media_type = row["mediaType"].as_str().unwrap();
+            assert_eq!(
+                accepts_media(provider, model, media_type),
+                expected,
+                "{row}"
+            );
+        }
+    }
 
     #[test]
     fn openai_reasoning_models() {

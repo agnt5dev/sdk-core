@@ -45,6 +45,11 @@ pub enum ErrorCode {
     InvalidMessage,
     InvalidState,
 
+    // File parts in model messages (not retryable)
+    InvalidDataContent,
+    UnsupportedFunctionality,
+    FileTooLarge,
+
     // Resource errors
     ResourceExhausted,
     QuotaExceeded,
@@ -178,6 +183,29 @@ pub enum SdkError {
         code: ErrorCode,
     },
 
+    /// A file part's media type or data can't be read: a missing or
+    /// malformed media type, or base64 that doesn't decode.
+    #[error("Invalid data content: {message}")]
+    InvalidDataContent { message: String },
+
+    /// The model, provider or message role can't take what the request
+    /// holds, such as an image on a text-only model. Raised before any
+    /// provider call, so nothing is dropped silently.
+    #[error("Unsupported functionality: {functionality} is not supported by {model}")]
+    UnsupportedFunctionality {
+        functionality: String,
+        model: String,
+        tool_name: Option<String>,
+    },
+
+    /// A file part, or all the file parts of one call, over AGNT5's limits.
+    #[error("File too large: {size_bytes} bytes is over the {limit} limit of {limit_bytes} bytes")]
+    FileTooLarge {
+        limit: String,
+        limit_bytes: u64,
+        size_bytes: u64,
+    },
+
     #[error("Instance timer error ({code:?}): {message}")]
     InstanceTimer {
         message: String,
@@ -220,6 +248,9 @@ impl SdkError {
             },
             Self::Sandbox { code, .. } => *code,
             Self::InstanceTimer { code, .. } => *code,
+            Self::InvalidDataContent { .. } => ErrorCode::InvalidDataContent,
+            Self::UnsupportedFunctionality { .. } => ErrorCode::UnsupportedFunctionality,
+            Self::FileTooLarge { .. } => ErrorCode::FileTooLarge,
         }
     }
 
@@ -256,6 +287,12 @@ impl SdkError {
             | Self::Serialization(_)
             | Self::Internal(_)
             | Self::TelemetryError(_) => RetryHint::NotRetryable,
+
+            // A request with a bad or unsupported file fails the same way
+            // on every attempt.
+            Self::InvalidDataContent { .. }
+            | Self::UnsupportedFunctionality { .. }
+            | Self::FileTooLarge { .. } => RetryHint::NotRetryable,
 
             // Execution errors depend on the specific error
             Self::Invocation { .. } | Self::ReplayError { .. } => RetryHint::NotRetryable,

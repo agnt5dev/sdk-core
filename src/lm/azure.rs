@@ -11,6 +11,7 @@ use super::interface::{
     generate as generate_via_model, stream as stream_via_model, GenerateRequest, GenerateResponse,
     LanguageModel, StreamHandle, StreamRequest,
 };
+use super::media::{validate_media, MediaProvider};
 use super::openai_common::{
     stream_handle_from_response, ChatCompletionPayload, ChatCompletionResponse,
 };
@@ -150,6 +151,7 @@ impl AzureOpenAiProvider {
 impl LanguageModel for AzureOpenAiProvider {
     async fn generate(&self, request: GenerateRequest) -> SdkResult<GenerateResponse> {
         validate_request(&request)?;
+        validate_media(&request, MediaProvider::Unsupported, "Azure OpenAI")?;
         let deployment = self.normalize_model(&request.model)?;
         let payload = ChatCompletionPayload::from_request(&request, deployment.clone(), false)
             .with_openai_strict_schemas();
@@ -175,6 +177,7 @@ impl LanguageModel for AzureOpenAiProvider {
 
     async fn stream(&self, request: StreamRequest) -> SdkResult<StreamHandle> {
         validate_request(&request)?;
+        validate_media(&request, MediaProvider::Unsupported, "Azure OpenAI")?;
         let deployment = self.normalize_model(&request.model)?;
         let payload = ChatCompletionPayload::from_request(&request, deployment.clone(), true)
             .with_openai_strict_schemas();

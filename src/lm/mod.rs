@@ -11,6 +11,7 @@ pub(crate) mod http;
 mod huggingface;
 mod interface;
 mod lepton;
+mod media;
 mod mistral;
 mod model_caps;
 mod moonshot;
@@ -45,6 +46,9 @@ pub use interface::{
     StreamHandle, StreamRequest, TokenUsage, ToolCall, ToolChoice, ToolDefinition,
 };
 pub use lepton::{LeptonConfig, LeptonProvider};
+pub use media::{
+    ContentPart, FileData, FilePart, MediaKind, MAX_FILE_BYTES, MAX_REQUEST_MEDIA_BYTES,
+};
 pub use mistral::{MistralConfig, MistralProvider};
 pub use moonshot::{MoonshotConfig, MoonshotProvider};
 pub use ollama::{OllamaConfig, OllamaProvider};

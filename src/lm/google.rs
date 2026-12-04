@@ -15,6 +15,7 @@ use serde_json::{self, json, Value as JsonValue};
 use crate::error::{Result as SdkResult, SdkError};
 
 use super::http;
+use super::media::{validate_media, ContentPart, MediaProvider};
 
 use super::interface::{
     generate as generate_via_model, stream as stream_via_model, BuiltInTool, Citation,
@@ -281,6 +282,7 @@ impl LanguageModel for GoogleProvider {
 
         let result: SdkResult<GenerateResponse> = async {
             validate_request(&request)?;
+            validate_media(&request, MediaProvider::Google, "Google")?;
             let model = normalize_model(&request.model)?;
             let payload = GeminiPayload::from_request(&request)?;
             let url = self.generate_endpoint(&model);
@@ -368,6 +370,7 @@ impl LanguageModel for GoogleProvider {
 
         let result: SdkResult<StreamHandle> = async {
             validate_request(&request)?;
+            validate_media(&request, MediaProvider::Google, "Google")?;
             let model = normalize_model(&request.model)?;
             let payload = GeminiPayload::from_request(&request)?;
             let url = self.stream_endpoint(&model);
@@ -565,6 +568,7 @@ impl GeminiPayload {
                 function_call: None,
                 function_response: None,
                 thought_signature: None,
+                inline_data: None,
             }],
         });
 
@@ -719,6 +723,7 @@ impl GeminiContent {
                 function_call: None,
                 function_response: None,
                 thought_signature: None,
+                inline_data: None,
             }],
         }
     }
@@ -740,6 +745,7 @@ impl GeminiContent {
                     id: Some(tool_call_id.clone()),
                 }),
                 thought_signature: None,
+                inline_data: None,
             });
 
             return Self {
@@ -757,6 +763,7 @@ impl GeminiContent {
                     function_call: None,
                     function_response: None,
                     thought_signature: None,
+                    inline_data: None,
                 });
             }
 
@@ -773,6 +780,7 @@ impl GeminiContent {
                     }),
                     function_response: None,
                     thought_signature: google_thought_signature(tc).map(str::to_owned),
+                    inline_data: None,
                 });
             }
 
@@ -789,12 +797,17 @@ impl GeminiContent {
             MessageRole::System => "user", // System handled separately
         };
 
-        parts.push(GeminiPart {
-            text: Some(message.content.clone()),
-            function_call: None,
-            function_response: None,
-            thought_signature: None,
-        });
+        if message.parts.is_empty() {
+            parts.push(GeminiPart {
+                text: Some(message.content.clone()),
+                function_call: None,
+                function_response: None,
+                thought_signature: None,
+                inline_data: None,
+            });
+        } else {
+            parts.extend(message.parts.iter().map(GeminiPart::from_content_part));
+        }
 
         Self {
             role: Some(role.to_string()),
@@ -821,6 +834,45 @@ struct GeminiPart {
     function_response: Option<GeminiFunctionResponse>,
     #[serde(rename = "thoughtSignature", skip_serializing_if = "Option::is_none")]
     thought_signature: Option<String>,
+    #[serde(
+        rename = "inlineData",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    inline_data: Option<GeminiInlineData>,
+}
+
+/// A file's bytes inline in a Gemini part.
+#[derive(Serialize, Deserialize)]
+struct GeminiInlineData {
+    #[serde(rename = "mimeType")]
+    mime_type: String,
+    data: String,
+}
+
+impl GeminiPart {
+    /// Maps one content part. Gemini's `fileData` takes only Google-hosted
+    /// URIs, so files always go inline; validate_media has already refused
+    /// URL data.
+    fn from_content_part(part: &ContentPart) -> Self {
+        let (text, inline_data) = match part {
+            ContentPart::Text(text) => (Some(text.clone()), None),
+            ContentPart::File(file) => (
+                None,
+                Some(GeminiInlineData {
+                    mime_type: file.media_type.clone(),
+                    data: file.base64().unwrap_or_default(),
+                }),
+            ),
+        };
+        Self {
+            text,
+            function_call: None,
+            function_response: None,
+            thought_signature: None,
+            inline_data,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1326,6 +1378,21 @@ fn delimiter_length(remaining: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_parts_match_the_shared_fixture() {
+        for (name, request, expected) in crate::lm::media::fixtures::request_cases("google") {
+            crate::lm::media::validate_media(
+                &request,
+                crate::lm::media::MediaProvider::Google,
+                "Google",
+            )
+            .unwrap();
+            let body =
+                serde_json::to_value(GeminiPayload::from_request(&request).unwrap()).unwrap();
+            assert_eq!(body["contents"][0], expected, "{name}");
+        }
+    }
 
     #[test]
     fn generate_payload_includes_cached_content_reference() {
