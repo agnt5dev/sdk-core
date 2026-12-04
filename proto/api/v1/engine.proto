@@ -116,6 +116,20 @@ service EngineService {
   rpc ListTimers(ListTimersRequest) returns (ListTimersResponse);
   rpc ListDueTimers(ListDueTimersRequest) returns (ListDueTimersResponse);
 
+  // --- Agent instance timers ---
+
+  // Set a timer on the calling run's own agent instance, under the run's
+  // lease. The runtime fixes the due time from its own clock. A retry of the
+  // same step answers the timer it first set, whatever its state now. Answers
+  // UNIMPLEMENTED while the runtime has instance timer keys off.
+  rpc SetInstanceTimer(SetInstanceTimerRequest) returns (InstanceTimer);
+
+  // Cancel a timer of the calling run's own instance by its key, whichever
+  // run set it, and answer once the cancel is decided. A retry of the same
+  // step answers the first outcome. Answers UNIMPLEMENTED while the runtime
+  // has instance timer keys off.
+  rpc CancelInstanceTimer(CancelInstanceTimerRequest) returns (CancelInstanceTimerResponse);
+
   // --- Jobs + Batches ---
 
   rpc GetJob(GetJobRequest) returns (GetJobResponse);
@@ -879,6 +893,80 @@ message ListDueTimersRequest {
 
 message ListDueTimersResponse {
   repeated Timer timers = 1;
+}
+
+// A timer on an agent instance, named by its key within the instance.
+message InstanceTimer {
+  string timer_id = 1;
+  string key = 2;
+  // pending, fired, taken, cancelled or replaced.
+  string state = 3;
+  // When it is due, by the runtime's clock, in nanoseconds since the epoch.
+  int64 due_at_ns = 4;
+  // The thread its event joins.
+  string thread_id = 5;
+  // The event's data, as JSON.
+  bytes content = 6;
+  int64 set_at_ns = 7;
+  // The run that set it.
+  string set_by_run_id = 8;
+  // The id of its waiting event, once it has fired.
+  string event_id = 9;
+  // The run that took its event, once taken.
+  string taken_by_run_id = 10;
+}
+
+message SetInstanceTimerRequest {
+  string project_id = 1;
+  // The calling run: a run of the instance the timer is set on.
+  string run_id = 2;
+  // The worker's lease authority for the run, as it stamps an appended
+  // record: worker_id, worker_session_id, lease_id, lease_attempt and
+  // dispatch_mode.
+  map<string, string> metadata = 3;
+  // The timer's key within the instance. Empty derives one from the step.
+  string key = 4;
+  // How long after the runtime accepts the request the timer is due.
+  int64 delay_ms = 5;
+  // The event's data, as JSON.
+  bytes content = 6;
+  // The setting step's stable key within the run. A retry of the step sends
+  // the same key and gets the same timer.
+  string step_key = 7;
+  // The thread the timer's event joins: the run's own.
+  string thread_id = 8;
+}
+
+message CancelInstanceTimerRequest {
+  string project_id = 1;
+  // The calling run: a run of the instance whose timer is cancelled.
+  string run_id = 2;
+  // The worker's lease authority, as for SetInstanceTimerRequest.
+  map<string, string> metadata = 3;
+  string key = 4;
+  // The cancelling step's stable key within the run.
+  string step_key = 5;
+}
+
+enum InstanceTimerCancelOutcome {
+  INSTANCE_TIMER_CANCEL_OUTCOME_UNSPECIFIED = 0;
+  // It was pending, and now never fires.
+  INSTANCE_TIMER_CANCEL_OUTCOME_CANCELLED_PENDING = 1;
+  // It had fired, and its waiting event is withdrawn.
+  INSTANCE_TIMER_CANCEL_OUTCOME_CANCELLED_FIRED = 2;
+  // A run already took its event; nothing changed.
+  INSTANCE_TIMER_CANCEL_OUTCOME_ALREADY_TAKEN = 3;
+  // It was already cancelled; nothing changed.
+  INSTANCE_TIMER_CANCEL_OUTCOME_ALREADY_CANCELLED = 4;
+  // No timer of the instance has had the key; nothing changed.
+  INSTANCE_TIMER_CANCEL_OUTCOME_NOT_FOUND = 5;
+}
+
+message CancelInstanceTimerResponse {
+  InstanceTimerCancelOutcome outcome = 1;
+  // The timer the key named, in its state after the cancel. Unset for
+  // NOT_FOUND.
+  InstanceTimer timer = 2;
 }
 
 // =============================================================================

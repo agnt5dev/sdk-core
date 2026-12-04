@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Worker::set_instance_timer` sets a timer by key on the agent instance a run belongs to, through the Engine's new `SetInstanceTimer` RPC, and returns it as `instance_timers::InstanceTimerInfo`. The worker adds the run's lease authority to the request, so the runtime takes the timer only from the attempt that holds the run, and a retry of the same step returns the timer it first set. A runtime without timer keys answers `ErrorCode::InstanceTimersNotEnabled`, so a binding can fall back to its older path without reading the message.
+
 ## 0.3.17 - 2026-12-01
 
 ### Fixed

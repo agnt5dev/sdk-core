@@ -1786,6 +1786,42 @@ impl EngineClient {
         unreachable!("activation retry loop always returns")
     }
 
+    /// Set a timer on the agent instance that owns `request.run_id`.
+    ///
+    /// The runtime names the timer from the run and the step, so retrying
+    /// the exact request after a lost answer returns the timer it first set
+    /// instead of setting a second one.
+    pub async fn set_instance_timer(
+        &mut self,
+        request: crate::pb::SetInstanceTimerRequest,
+    ) -> Result<crate::pb::InstanceTimer> {
+        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
+            match self
+                .next_client()
+                .await?
+                .set_instance_timer(request.clone())
+                .await
+            {
+                Ok(response) => return Ok(response.into_inner()),
+                Err(status) if should_retry_activation_status(&status, attempt) => {
+                    debug!(
+                        attempt = attempt + 1,
+                        status = %status,
+                        "SetInstanceTimer hit a transient gRPC status; retrying the exact request"
+                    );
+                    sleep_engine_retry(attempt).await;
+                }
+                Err(status) => {
+                    return Err(crate::instance_timers::instance_timer_status_error(
+                        "SetInstanceTimer",
+                        status,
+                    ))
+                }
+            }
+        }
+        unreachable!("instance timer retry loop always returns")
+    }
+
     /// Append a single record to the engine.
     pub async fn append(&mut self, record: Record) -> Result<(u64, i64)> {
         for attempt in 0..ENGINE_RPC_RETRY_ATTEMPTS {
