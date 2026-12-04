@@ -2117,6 +2117,56 @@ fn refused_result_failure(mut request: CompleteJobRequest, refusal: &str) -> Com
     request
 }
 
+/// A parked run has no CompleteJob to carry its held records, so they go back
+/// through the ordinary append path before the run parks.
+async fn append_held_run_events_before_parking(
+    client: &mut WorkerCoordinatorClient,
+    journal_queue: &JournalEventQueue,
+    journal_flush_locks: &RunFlushLocks,
+    tenant_id: &str,
+    assigned_job_id: &str,
+    slot_idx: usize,
+) {
+    let Some(held) = take_held_run_events(
+        journal_queue,
+        journal_flush_locks,
+        tenant_id,
+        assigned_job_id,
+    )
+    .await
+    else {
+        return;
+    };
+    requeue_held_run_events(journal_queue, held.transient);
+    if !held.records.is_empty() {
+        if let Err(error) = client.append_records(held.records).await {
+            warn!(
+                "Parked poll slot {} could not append held lifecycle records before parking job_id={}; returning them to the flusher: {}",
+                slot_idx, assigned_job_id, error
+            );
+            requeue_held_run_events(journal_queue, held.durable);
+        }
+    }
+}
+
+/// Metadata key on a worker response whose run the worker already paused
+/// with CommitApprovalWait. Its value is the wait's id.
+pub const APPROVAL_WAIT_ID_METADATA: &str = "approval_wait_id";
+
+/// Whether the worker ended this attempt on a committed approval wait: the
+/// runtime already wrote the run's pause, so nothing else may be written.
+fn is_committed_approval_wait_response(service_message: &ServiceMessage) -> bool {
+    matches!(
+        &service_message.message_type,
+        Some(crate::pb::service_message::MessageType::FunctionResponse(resp))
+            if resp.event_type == "workflow.paused"
+                && resp
+                    .metadata
+                    .get(APPROVAL_WAIT_ID_METADATA)
+                    .is_some_and(|wait_id| !wait_id.is_empty())
+    )
+}
+
 async fn complete_or_forward_parked_response(
     client: &mut WorkerCoordinatorClient,
     service_message: ServiceMessage,
@@ -2141,30 +2191,38 @@ async fn complete_or_forward_parked_response(
         return true;
     }
 
-    if let Some(request) =
-        polled_job_suspension_request(&service_message, tenant_id, assigned_job_id)
-    {
-        // A suspension has no CompleteJob to carry held records, so they go
-        // back through the ordinary append path before the run parks.
-        if let Some(held) = take_held_run_events(
+    if is_committed_approval_wait_response(&service_message) {
+        // The worker already paused the run with CommitApprovalWait, which
+        // released the lease. CompleteJob would be refused, and must not
+        // write a second pause, so the job ends here as a suspension does.
+        append_held_run_events_before_parking(
+            client,
             journal_queue,
             journal_flush_locks,
             tenant_id,
             assigned_job_id,
+            slot_idx,
         )
-        .await
-        {
-            requeue_held_run_events(journal_queue, held.transient);
-            if !held.records.is_empty() {
-                if let Err(error) = client.append_records(held.records).await {
-                    warn!(
-                        "Parked poll slot {} could not append held lifecycle records before suspending job_id={}; returning them to the flusher: {}",
-                        slot_idx, assigned_job_id, error
-                    );
-                    requeue_held_run_events(journal_queue, held.durable);
-                }
-            }
-        }
+        .await;
+        debug!(
+            "Parked poll slot {} ended job_id={} on a committed approval wait",
+            slot_idx, assigned_job_id
+        );
+        return true;
+    }
+
+    if let Some(request) =
+        polled_job_suspension_request(&service_message, tenant_id, assigned_job_id)
+    {
+        append_held_run_events_before_parking(
+            client,
+            journal_queue,
+            journal_flush_locks,
+            tenant_id,
+            assigned_job_id,
+            slot_idx,
+        )
+        .await;
         match client.suspend_activation(request).await {
             Ok(receipt) if receipt.accepted => {
                 debug!(
@@ -7181,6 +7239,38 @@ mod tests {
         }
         assert!(!is_terminal_worker_response("run.cancelled"));
         assert!(!is_terminal_worker_response("output.delta"));
+    }
+
+    #[test]
+    fn a_committed_approval_wait_ends_the_job_without_a_completion() {
+        let response = |event_type: &str, wait_id: &str| ServiceMessage {
+            message_type: Some(crate::pb::service_message::MessageType::FunctionResponse(
+                DispatchComponentResponse {
+                    success: true,
+                    event_type: event_type.to_string(),
+                    metadata: HashMap::from([(
+                        super::APPROVAL_WAIT_ID_METADATA.to_string(),
+                        wait_id.to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        assert!(super::is_committed_approval_wait_response(&response(
+            "workflow.paused",
+            "wait-1"
+        )));
+        // A person's pause of a workflow still completes the job with its
+        // pause; only a wait the worker committed ends without one.
+        assert!(!super::is_committed_approval_wait_response(&response(
+            "workflow.paused",
+            ""
+        )));
+        assert!(!super::is_committed_approval_wait_response(&response(
+            "run.completed",
+            "wait-1"
+        )));
     }
 
     #[test]

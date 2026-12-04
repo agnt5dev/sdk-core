@@ -5,14 +5,14 @@ use crate::pb::{
     execution_engine_service_client::ExecutionEngineServiceClient,
     worker_coordinator_service_client::WorkerCoordinatorServiceClient, AppendBatchRequest,
     AppendBatchResponse, AppendRequest, BeginActivationRequest, BeginActivationResponse,
-    CheckpointRequest, CheckpointType, CompleteActivationRequest, CompleteActivationResponse,
-    CompleteJobRequest, CompleteJobResponse, DurableStepCheckpoint, EventStreamMessage,
-    FailActivationRequest, FailActivationResponse, FindByStepKeyRequest, GetEntityStateRequest,
-    GetEntityStateResponse, PollJobRequest, PollJobResponse, PutEntityStateRequest,
-    PutEntityStateResponse, Record, RegisterService, RegisterWorkerSessionRequest,
-    RegisterWorkerSessionResponse, RenewJobLeaseRequest, RenewJobLeaseResponse,
-    ReportWorkerCapacityRequest, ReportWorkerCapacityResponse, RuntimeMessage, ServiceMessage,
-    SuspendActivationRequest, SuspendActivationResponse,
+    CheckpointRequest, CheckpointType, CommitApprovalWaitRequest, CommitApprovalWaitResponse,
+    CompleteActivationRequest, CompleteActivationResponse, CompleteJobRequest, CompleteJobResponse,
+    DurableStepCheckpoint, EventStreamMessage, FailActivationRequest, FailActivationResponse,
+    FindByStepKeyRequest, GetEntityStateRequest, GetEntityStateResponse, PollJobRequest,
+    PollJobResponse, PutEntityStateRequest, PutEntityStateResponse, Record, RegisterService,
+    RegisterWorkerSessionRequest, RegisterWorkerSessionResponse, RenewJobLeaseRequest,
+    RenewJobLeaseResponse, ReportWorkerCapacityRequest, ReportWorkerCapacityResponse,
+    RuntimeMessage, ServiceMessage, SuspendActivationRequest, SuspendActivationResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1529,6 +1529,23 @@ async fn sleep_engine_retry(attempt: usize) {
     tokio::time::sleep(ENGINE_RPC_RETRY_DELAY * multiplier).await;
 }
 
+/// The begin outcome as a metric label. Outcomes 7 and 8 come from the
+/// runtime's tool policy: a call held for approval, or refused.
+pub fn begin_outcome_label(outcome: i32) -> &'static str {
+    use crate::pb::BeginActivationOutcome as Outcome;
+    match Outcome::try_from(outcome) {
+        Ok(Outcome::Execute) => "execute",
+        Ok(Outcome::Replay) => "replay",
+        Ok(Outcome::Wait) => "wait",
+        Ok(Outcome::Conflict) => "conflict",
+        Ok(Outcome::Cancelled) => "cancelled",
+        Ok(Outcome::UnknownOutcome) => "unknown_outcome",
+        Ok(Outcome::ApprovalRequired) => "approval_required",
+        Ok(Outcome::Denied) => "denied",
+        _ => "unknown",
+    }
+}
+
 fn should_retry_activation_status(status: &tonic::Status, attempt: usize) -> bool {
     attempt + 1 < ENGINE_ACTIVATION_RPC_ATTEMPTS
         && status.details().is_empty()
@@ -1649,14 +1666,7 @@ impl EngineClient {
             {
                 Ok(response) => {
                     let response = response.into_inner();
-                    timer.outcome(match response.outcome {
-                        1 => "execute",
-                        2 => "replay",
-                        3 => "wait",
-                        4 => "conflict",
-                        5 => "cancelled",
-                        _ => "unknown",
-                    });
+                    timer.outcome(begin_outcome_label(response.outcome));
                     return Ok(response);
                 }
                 Err(status) if should_retry_activation_status(&status, attempt) => {
@@ -1859,6 +1869,48 @@ impl EngineClient {
         }
         // The last attempt never retries, so the loop returns before here.
         unreachable!("instance timer retry loop always returns")
+    }
+
+    /// Make the run wait for the approval requests this attempt got from
+    /// BeginActivation. The runtime commits the requests, the wait and the
+    /// run's pause together; the same request ids always name the same wait,
+    /// so a retry after a lost reply replays the first commit.
+    pub async fn commit_approval_wait(
+        &mut self,
+        request: CommitApprovalWaitRequest,
+    ) -> Result<CommitApprovalWaitResponse> {
+        let mut timer = crate::core_metrics::RpcTimer::new(&request.run_id, "commit_approval_wait");
+        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
+            match self
+                .next_client()
+                .await?
+                .commit_approval_wait(request.clone())
+                .await
+            {
+                Ok(response) => {
+                    let response = response.into_inner();
+                    timer.outcome(if response.replayed {
+                        "replay"
+                    } else {
+                        "success"
+                    });
+                    return Ok(response);
+                }
+                Err(status) if should_retry_activation_status(&status, attempt) => {
+                    debug!(
+                        attempt = attempt + 1,
+                        status = %status,
+                        "CommitApprovalWait hit a transient gRPC status; retrying the exact command"
+                    );
+                    sleep_engine_retry(attempt).await;
+                }
+                Err(status) => {
+                    timer.outcome("error");
+                    return Err(activation_status("CommitApprovalWait", status));
+                }
+            }
+        }
+        unreachable!("activation retry loop always returns")
     }
 
     /// Append a single record to the engine.
@@ -2395,6 +2447,78 @@ mod tests {
             let error = validate_append_batch_response(&response, 2).unwrap_err();
             assert!(matches!(error, SdkError::Internal(_)));
         }
+    }
+
+    #[test]
+    fn begin_outcomes_7_and_8_decode_with_their_receipts() {
+        use crate::pb::{
+            ActivationApprovalReceipt, ActivationPolicyReceipt, BeginActivationOutcome,
+        };
+        let held = BeginActivationResponse {
+            outcome: BeginActivationOutcome::ApprovalRequired as i32,
+            activation_id: "act-1".into(),
+            approval: Some(ActivationApprovalReceipt {
+                request_id: "req-1".into(),
+            }),
+            ..Default::default()
+        };
+        let decoded = <BeginActivationResponse as prost::Message>::decode(
+            prost::Message::encode_to_vec(&held).as_slice(),
+        )
+        .unwrap();
+        assert_eq!(
+            BeginActivationOutcome::try_from(decoded.outcome),
+            Ok(BeginActivationOutcome::ApprovalRequired)
+        );
+        assert_eq!(decoded.approval.unwrap().request_id, "req-1");
+        assert!(decoded.fence_token.is_empty());
+        assert_eq!(begin_outcome_label(decoded.outcome), "approval_required");
+
+        let denied = BeginActivationResponse {
+            outcome: BeginActivationOutcome::Denied as i32,
+            policy: Some(ActivationPolicyReceipt {
+                result: br#"{"error":"rejected"}"#.to_vec(),
+                reason: "rejected".into(),
+            }),
+            ..Default::default()
+        };
+        let decoded = <BeginActivationResponse as prost::Message>::decode(
+            prost::Message::encode_to_vec(&denied).as_slice(),
+        )
+        .unwrap();
+        let policy = decoded.policy.unwrap();
+        assert_eq!(policy.result, br#"{"error":"rejected"}"#);
+        assert_eq!(policy.reason, "rejected");
+        assert_eq!(begin_outcome_label(decoded.outcome), "denied");
+        assert_eq!(begin_outcome_label(1), "execute");
+        assert_eq!(begin_outcome_label(99), "unknown");
+    }
+
+    #[test]
+    fn commit_approval_wait_request_carries_the_attempts_authority_and_ids() {
+        let request = CommitApprovalWaitRequest {
+            project_id: "project".into(),
+            run_id: "run".into(),
+            worker_session_id: "session".into(),
+            run_authority: b"run-authority".to_vec(),
+            lease_authority: b"lease-authority".to_vec(),
+            request_ids: vec!["req-1".into(), "req-2".into()],
+        };
+        let decoded = <CommitApprovalWaitRequest as prost::Message>::decode(
+            prost::Message::encode_to_vec(&request).as_slice(),
+        )
+        .unwrap();
+        assert_eq!(decoded, request);
+        let response = CommitApprovalWaitResponse {
+            wait_id: "wait-1".into(),
+            accepted_journal_offset: 42,
+            replayed: true,
+        };
+        let decoded = <CommitApprovalWaitResponse as prost::Message>::decode(
+            prost::Message::encode_to_vec(&response).as_slice(),
+        )
+        .unwrap();
+        assert_eq!(decoded, response);
     }
 
     #[test]
