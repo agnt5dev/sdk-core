@@ -578,6 +578,161 @@
         ]
       },
       "expect_error": "unsupported_functionality"
+    },
+    {
+      "name": "anthropic_image_jpg_alias_is_sent_as_jpeg",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "message": {
+        "role": "user",
+        "parts": [
+          {
+            "type": "file",
+            "mediaType": "image/jpg",
+            "data": "iVBORw0KGgo="
+          }
+        ]
+      },
+      "expect": {
+        "role": "user",
+        "content": [
+          {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/jpeg",
+              "data": "iVBORw0KGgo="
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "google_upper_case_media_type_is_lowered",
+      "provider": "google",
+      "model": "gemini-2.5-flash",
+      "message": {
+        "role": "user",
+        "parts": [
+          {
+            "type": "file",
+            "mediaType": "IMAGE/PNG",
+            "data": "iVBORw0KGgo="
+          }
+        ]
+      },
+      "expect": {
+        "role": "user",
+        "parts": [
+          {
+            "inlineData": {
+              "mimeType": "image/png",
+              "data": "iVBORw0KGgo="
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "google_undocumented_type_goes_to_the_provider",
+      "provider": "google",
+      "model": "gemini-2.5-flash",
+      "message": {
+        "role": "user",
+        "parts": [
+          {
+            "type": "file",
+            "mediaType": "text/plain",
+            "data": "aGk="
+          }
+        ]
+      },
+      "expect": {
+        "role": "user",
+        "parts": [
+          {
+            "inlineData": {
+              "mimeType": "text/plain",
+              "data": "aGk="
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "openai_responses_other_document_is_an_input_file",
+      "provider": "openai_responses",
+      "model": "gpt-5",
+      "message": {
+        "role": "user",
+        "parts": [
+          {
+            "type": "file",
+            "mediaType": "text/csv",
+            "data": "aGk=",
+            "filename": "rows.csv"
+          }
+        ]
+      },
+      "expect": {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_file",
+            "filename": "rows.csv",
+            "file_data": "data:text/csv;base64,aGk="
+          }
+        ]
+      }
+    },
+    {
+      "name": "data_url_media_type_must_match_the_part",
+      "provider": "google",
+      "model": "gemini-2.5-flash",
+      "message": {
+        "role": "user",
+        "parts": [
+          {
+            "type": "file",
+            "mediaType": "image/jpeg",
+            "data": "data:image/png;base64,iVBORw0KGgo="
+          }
+        ]
+      },
+      "expect_error": "invalid_data_content"
+    },
+    {
+      "name": "anthropic_refuses_ogg_audio",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "message": {
+        "role": "user",
+        "parts": [
+          {
+            "type": "file",
+            "mediaType": "audio/ogg",
+            "data": "T2dnUw=="
+          }
+        ]
+      },
+      "expect_error": "unsupported_functionality"
+    },
+    {
+      "name": "openai_chat_refuses_audio_other_than_wav_and_mp3",
+      "provider": "openai_chat",
+      "model": "gpt-4o-audio-preview",
+      "message": {
+        "role": "user",
+        "parts": [
+          {
+            "type": "file",
+            "mediaType": "audio/ogg",
+            "data": "T2dnUw=="
+          }
+        ]
+      },
+      "expect_error": "unsupported_functionality"
     }
   ]
 }

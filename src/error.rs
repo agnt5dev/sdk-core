@@ -70,7 +70,10 @@ pub enum ErrorCode {
     InstanceTimersNotEnabled,
 }
 
+/// Non-exhaustive so a new error doesn't break bindings that match on
+/// these; match the variants you handle and fall back on `code()`.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum SdkError {
     // External crate errors with automatic conversion
     #[error("gRPC transport error: {0}")]
@@ -190,18 +193,24 @@ pub enum SdkError {
 
     /// The model, provider or message role can't take what the request
     /// holds, such as an image on a text-only model. Raised before any
-    /// provider call, so nothing is dropped silently.
-    #[error("Unsupported functionality: {functionality} is not supported by {model}")]
+    /// provider call, so nothing is dropped silently. `model` is set when
+    /// the model is the reason, and empty when the provider or the message
+    /// role is.
+    #[error(
+        "Unsupported functionality: {functionality} is not supported by {}",
+        unsupported_target(.provider, .model.as_deref())
+    )]
     UnsupportedFunctionality {
         functionality: String,
-        model: String,
+        provider: String,
+        model: Option<String>,
         tool_name: Option<String>,
     },
 
     /// A file part, or all the file parts of one call, over AGNT5's limits.
     #[error("File too large: {size_bytes} bytes is over the {limit} limit of {limit_bytes} bytes")]
     FileTooLarge {
-        limit: String,
+        limit: crate::lm::FileSizeLimit,
         limit_bytes: u64,
         size_bytes: u64,
     },
@@ -342,6 +351,13 @@ impl SdkError {
             self.retry_hint(),
             RetryHint::Retryable | RetryHint::RetryableWithBackoff
         )
+    }
+}
+
+fn unsupported_target(provider: &str, model: Option<&str>) -> String {
+    match model {
+        Some(model) => format!("{model} on {provider}"),
+        None => provider.to_string(),
     }
 }
 

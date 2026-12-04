@@ -487,13 +487,37 @@ impl Message {
 
     /// A user message whose content is an ordered list of text and file parts.
     pub fn user_parts(parts: Vec<super::media::ContentPart>) -> Self {
+        Self::from_parts(MessageRole::User, parts)
+    }
+
+    /// A message of any role whose content is an ordered list of parts.
+    /// Providers refuse file parts outside user messages, but a system or
+    /// assistant message may carry text parts.
+    pub fn from_parts(role: MessageRole, parts: Vec<super::media::ContentPart>) -> Self {
         Self {
-            role: MessageRole::User,
+            role,
             content: String::new(),
             tool_calls: None,
             tool_call_id: None,
             parts,
         }
+    }
+
+    /// The message's text: `content`, or its text parts joined by newlines
+    /// when it has parts. Read this rather than `content`, which is empty
+    /// for a message built from parts.
+    pub fn text(&self) -> String {
+        if self.parts.is_empty() {
+            return self.content.clone();
+        }
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                super::media::ContentPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn system(content: impl Into<String>) -> Self {

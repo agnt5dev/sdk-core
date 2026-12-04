@@ -19,7 +19,7 @@ use super::interface::{
     GenerateRequest, GenerateResponse, LanguageModel, Modality, ReasoningEffort, ResponseFormat,
     StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolCall,
 };
-use super::media::{validate_media, ContentPart, MediaKind, MediaProvider};
+use super::media::{default_filename, validate_media, ContentPart, MediaKind, MediaProvider};
 use super::telemetry;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -287,14 +287,16 @@ fn input_parts(parts: &[ContentPart]) -> Vec<Value> {
         .map(|part| match part {
             ContentPart::Text(text) => serde_json::json!({"type": "input_text", "text": text}),
             ContentPart::File(file) => match file.kind() {
-                MediaKind::Pdf => serde_json::json!({
-                    "type": "input_file",
-                    "filename": file.filename.clone().unwrap_or_else(|| "file.pdf".to_string()),
-                    "file_data": file.url_or_data_url(),
-                }),
-                _ => serde_json::json!({
+                MediaKind::Image => serde_json::json!({
                     "type": "input_image",
                     "image_url": file.url_or_data_url(),
+                }),
+                // PDFs and any other document go as files; the API decides
+                // which types it reads.
+                _ => serde_json::json!({
+                    "type": "input_file",
+                    "filename": default_filename(file),
+                    "file_data": file.url_or_data_url(),
                 }),
             },
         })

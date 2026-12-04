@@ -860,7 +860,7 @@ impl GeminiPart {
             ContentPart::File(file) => (
                 None,
                 Some(GeminiInlineData {
-                    mime_type: file.media_type.clone(),
+                    mime_type: file.wire_media_type(),
                     data: file.base64().unwrap_or_default(),
                 }),
             ),

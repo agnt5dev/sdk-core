@@ -16,7 +16,7 @@ use super::interface::{
     Message, MessageRole, ResponseFormat, StreamChunk, StreamHandle, TokenUsage, ToolCall,
     ToolChoice, ToolDefinition,
 };
-use super::media::{ContentPart, MediaKind};
+use super::media::{default_filename, ContentPart, MediaKind};
 
 /// OpenAI reasoning models (gpt-5 and later, o-series) don't support sampling
 /// parameters (`temperature`, `top_p`) and require `max_completion_tokens`
@@ -242,23 +242,23 @@ fn chat_parts(parts: &[ContentPart]) -> Vec<JsonValue> {
         .map(|part| match part {
             ContentPart::Text(text) => serde_json::json!({"type": "text", "text": text}),
             ContentPart::File(file) => match file.kind() {
-                MediaKind::Pdf => serde_json::json!({
-                    "type": "file",
-                    "file": {
-                        "filename": file.filename.clone().unwrap_or_else(|| "file.pdf".to_string()),
-                        "file_data": file.url_or_data_url(),
-                    },
+                MediaKind::Image => serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": file.url_or_data_url()},
                 }),
                 MediaKind::Audio => serde_json::json!({
                     "type": "input_audio",
                     "input_audio": {
                         "data": file.base64().unwrap_or_default(),
-                        "format": if file.media_type.contains("wav") { "wav" } else { "mp3" },
+                        "format": if file.wire_media_type() == "audio/wav" { "wav" } else { "mp3" },
                     },
                 }),
                 _ => serde_json::json!({
-                    "type": "image_url",
-                    "image_url": {"url": file.url_or_data_url()},
+                    "type": "file",
+                    "file": {
+                        "filename": default_filename(file),
+                        "file_data": file.url_or_data_url(),
+                    },
                 }),
             },
         })

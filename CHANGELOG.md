@@ -1,16 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-04
 
 ### Added
 
-- File parts in model messages. `Message` gains `parts`, a list of `ContentPart::Text` and `ContentPart::File`, and `Message::user_parts` builds a user message from them. A `FilePart` holds bytes or a URL, a media type and an optional filename; `FileData::from_string` reads base64, a data URL or an http(s) URL, as the AI SDK does. OpenAI (Responses and Chat Completions), Anthropic and Google send images and PDFs, and audio where the model takes it (Gemini, and OpenAI's `-audio` chat models).
-- Three errors, raised before any provider call so nothing is dropped silently: `SdkError::InvalidDataContent` for a missing or malformed media type or base64 that doesn't decode, `SdkError::UnsupportedFunctionality` for a file the provider, model or message role can't take, and `SdkError::FileTooLarge` above 20 MiB per file or 50 MiB per call. None is retryable.
+- File parts in model messages. `Message` gains `parts`, an ordered list of `ContentPart::Text` and `ContentPart::File`. `Message::user_parts` and `Message::from_parts` build a message from them, and `ContentPart::text` and `ContentPart::file` build the parts. OpenAI (Responses and Chat Completions), Anthropic and Google send images and PDFs, and audio where the model takes it (Gemini, and OpenAI's `-audio` chat models, wav and mp3 only).
+- `FilePart::from_string` reads string data as the AI SDK does: base64, a base64 data URL or an http(s) URL. A data URL's media type fills an empty one; one that differs from the part's is refused with `InvalidDataContent`.
+- `Message::text()` returns a message's text whether it was built from `content` or from parts. Code that reads `content` sees an empty string for a message built from parts.
+- Media types are normalized before they are sent: lower case, no parameters, and `image/jpg`, `audio/mp3` and `audio/x-wav` mapped to the registered names providers accept.
+- Three errors, raised before any provider call so nothing is dropped silently, none retryable: `SdkError::InvalidDataContent` for a missing or malformed media type or data that doesn't decode; `SdkError::UnsupportedFunctionality` for a file the provider, model or message role can't take, naming the `provider` and, when the model is the reason, the `model`; and `SdkError::FileTooLarge` above 20 MiB per file or 50 MiB per call, with the limit as `FileSizeLimit::PerFile` or `PerCall`.
+- A media type the rules don't list, such as `text/csv` on Gemini or `image/heic` on Claude, goes to the provider, which decides, as with a model id the rules don't know. Only what a provider is known to refuse is refused before the call.
+- Traces show a message built from parts part by part: text as text, and a file as its media type, size and filename, never its bytes.
 - Shared fixtures in `test-fixtures/lm/media_requests.json` and `media_caps.json`, the provider request shapes and capability rules the other SDKs test against.
 
 ### Upgrade
 
-- `Message` has a new public field. Code that builds it with a struct literal must set `parts` (usually `Vec::new()`) or use a constructor.
+- `Message` has a new public field. Code that builds it with a struct literal must set `parts` (usually `Vec::new()`) or use a constructor. sdk-typescript's native binding does this, in `TryFrom<JsMessage> for Message`.
+- `SdkError` is now `#[non_exhaustive]`, and has three new variants. A binding that matches it exhaustively needs a `_` arm, and can read `code()` there.
+- `ContentPart`, `FileData` and `FilePart` are `#[non_exhaustive]`, so later releases can add a part kind, a stored-file reference or a field without breaking callers. Build a `FilePart` with `FilePart::new` or `FilePart::from_string`, not a struct literal.
 - URL file data is refused with `UnsupportedFunctionality` for now; downloads come in a later release. Files are refused on Azure OpenAI, Bedrock and the OpenAI-compatible providers other than OpenAI itself.
 
 ## 0.4.0 - 2026-12-04

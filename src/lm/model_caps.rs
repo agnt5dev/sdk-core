@@ -5,7 +5,7 @@
 //! and Claude models after Opus 4.6 / Sonnet 4.6 (AGNT5-1403, AGNT5-1456).
 //! Each provider asks here rather than keeping its own model list.
 
-use super::media::{MediaKind, MediaProvider};
+use super::media::{normalize_media_type, MediaKind, MediaProvider};
 
 /// Strip routing decoration so only the model name is left: a `provider/`
 /// prefix, Bedrock region and vendor prefixes (`us.anthropic.`), a Vertex
@@ -122,20 +122,37 @@ pub(crate) fn accepts_media(
     model: &str,
     media_type: &str,
 ) -> MediaSupport {
-    let kind = MediaKind::of(media_type);
-    if kind == MediaKind::Other {
-        return MediaSupport::No;
-    }
+    let media_type = normalize_media_type(media_type);
+    let kind = MediaKind::of(&media_type);
     let name = bare_model(model);
-    match provider {
+    let support = match provider {
         MediaProvider::Unsupported => MediaSupport::No,
         MediaProvider::Anthropic => claude_accepts(name, kind),
         MediaProvider::Google => gemini_accepts(name),
         MediaProvider::OpenAiResponses | MediaProvider::OpenAiChat => {
-            openai_accepts(provider, name, kind)
+            openai_accepts(provider, name, kind, &media_type)
         }
+    };
+    // The rules only vouch for the media types providers document. Any
+    // other type on a model that takes files goes through, and the
+    // provider decides, as with a model id we don't know.
+    if support == MediaSupport::Yes && !DOCUMENTED_MEDIA_TYPES.contains(&media_type.as_str()) {
+        MediaSupport::Unknown
+    } else {
+        support
     }
 }
+
+/// The media types every provider that takes files documents.
+const DOCUMENTED_MEDIA_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "application/pdf",
+    "audio/wav",
+    "audio/mpeg",
+];
 
 fn claude_accepts(name: &str, kind: MediaKind) -> MediaSupport {
     // Claude takes no audio, whatever the model.
@@ -151,8 +168,9 @@ fn claude_accepts(name: &str, kind: MediaKind) -> MediaSupport {
     let Some(version) = claude_version(name) else {
         return MediaSupport::Unknown;
     };
+    // Documents beyond images arrived with Claude 3.5.
     let needs = match kind {
-        MediaKind::Pdf => (3, 5),
+        MediaKind::Pdf | MediaKind::Other => (3, 5),
         _ => (3, 0),
     };
     if version >= needs {
@@ -194,8 +212,17 @@ fn gemini_accepts(name: &str) -> MediaSupport {
     }
 }
 
-fn openai_accepts(provider: MediaProvider, name: &str, kind: MediaKind) -> MediaSupport {
+fn openai_accepts(
+    provider: MediaProvider,
+    name: &str,
+    kind: MediaKind,
+    media_type: &str,
+) -> MediaSupport {
     if kind == MediaKind::Audio {
+        // Chat's input_audio part names its format, and takes only these two.
+        if !matches!(media_type, "audio/wav" | "audio/mpeg") {
+            return MediaSupport::No;
+        }
         // Audio input goes only to the audio models, on Chat Completions.
         return match provider {
             MediaProvider::OpenAiChat if name.contains("-audio") => MediaSupport::Yes,

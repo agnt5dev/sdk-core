@@ -769,13 +769,15 @@ impl ContentBlock {
                 let source = match &file.data {
                     FileData::Url(url) => MediaSource::Url { url: url.clone() },
                     FileData::Bytes(_) => MediaSource::Base64 {
-                        media_type: file.media_type.clone(),
+                        media_type: file.wire_media_type(),
                         data: file.base64().unwrap_or_default(),
                     },
                 };
                 match file.kind() {
-                    MediaKind::Pdf => Self::Document { source },
-                    _ => Self::Image { source },
+                    MediaKind::Image => Self::Image { source },
+                    // PDFs and other documents; Anthropic decides which
+                    // types it reads.
+                    _ => Self::Document { source },
                 }
             }
         }

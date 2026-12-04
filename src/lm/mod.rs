@@ -47,7 +47,7 @@ pub use interface::{
 };
 pub use lepton::{LeptonConfig, LeptonProvider};
 pub use media::{
-    ContentPart, FileData, FilePart, MediaKind, MAX_FILE_BYTES, MAX_REQUEST_MEDIA_BYTES,
+    ContentPart, FileData, FilePart, FileSizeLimit, MAX_FILE_BYTES, MAX_REQUEST_MEDIA_BYTES,
 };
 pub use mistral::{MistralConfig, MistralProvider};
 pub use moonshot::{MoonshotConfig, MoonshotProvider};

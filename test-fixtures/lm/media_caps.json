@@ -138,6 +138,60 @@
       "provider": "google",
       "model": "gemini-3-pro",
       "mediaType": "text/csv",
+      "support": "unknown"
+    },
+    {
+      "provider": "google",
+      "model": "gemini-2.5-flash",
+      "mediaType": "audio/ogg",
+      "support": "unknown"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "mediaType": "image/heic",
+      "support": "unknown"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "mediaType": "text/plain",
+      "support": "unknown"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-3-opus-20240229",
+      "mediaType": "text/plain",
+      "support": "no"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "mediaType": "image/jpg",
+      "support": "yes"
+    },
+    {
+      "provider": "openai_responses",
+      "model": "gpt-5",
+      "mediaType": "image/heic",
+      "support": "unknown"
+    },
+    {
+      "provider": "openai_chat",
+      "model": "gpt-4o-audio-preview",
+      "mediaType": "audio/mp3",
+      "support": "yes"
+    },
+    {
+      "provider": "openai_chat",
+      "model": "gpt-4o-audio-preview",
+      "mediaType": "audio/ogg",
+      "support": "no"
+    },
+    {
+      "provider": "unsupported",
+      "model": "mistral-large",
+      "mediaType": "text/plain",
       "support": "no"
     }
   ]
