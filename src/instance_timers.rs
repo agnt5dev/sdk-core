@@ -1,4 +1,5 @@
-//! Timers on an agent instance, set by key from one of the instance's runs.
+//! Timers on an agent instance, set and cancelled by key from one of the
+//! instance's runs.
 //!
 //! A run of a keyed agent sets a timer on its own instance through the
 //! engine's `SetInstanceTimer` RPC. The runtime fixes the due time from its
@@ -55,13 +56,75 @@ pub struct SetInstanceTimer {
     /// one from the step, so every step without a key sets its own timer.
     pub key: Option<String>,
     /// How long after the runtime accepts the request the timer is due.
-    pub delay_ms: i64,
+    pub delay: std::time::Duration,
     /// The event's data, as JSON.
     pub content: Vec<u8>,
     /// The setting step's stable key within the run.
     pub step_key: String,
     /// The thread the timer's event joins.
     pub thread_id: String,
+}
+
+/// What cancelling a key found. Cancel wins over a fired event no run has
+/// taken yet: that event is withdrawn and no run sees it. More outcomes may
+/// come, so a binding matching on it needs an arm for one it doesn't know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InstanceTimerCancelOutcome {
+    /// The timer had not fired; it never will.
+    CancelledPending,
+    /// The timer had fired and its event was waiting; the event is gone.
+    CancelledFired,
+    /// A run already took the timer's event, so it can't be withdrawn.
+    AlreadyTaken,
+    /// The key's timer was already cancelled.
+    AlreadyCancelled,
+    /// The instance has no timer with this key.
+    NotFound,
+}
+
+/// The answer to a cancel: what it found, and the timer as it now stands
+/// (`None` when no timer has the key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceTimerCancel {
+    pub outcome: InstanceTimerCancelOutcome,
+    pub timer: Option<InstanceTimerInfo>,
+}
+
+impl TryFrom<pb::CancelInstanceTimerResponse> for InstanceTimerCancel {
+    type Error = SdkError;
+
+    fn try_from(response: pb::CancelInstanceTimerResponse) -> Result<Self, SdkError> {
+        use pb::InstanceTimerCancelOutcome as Wire;
+        let outcome = match Wire::try_from(response.outcome) {
+            Ok(Wire::CancelledPending) => InstanceTimerCancelOutcome::CancelledPending,
+            Ok(Wire::CancelledFired) => InstanceTimerCancelOutcome::CancelledFired,
+            Ok(Wire::AlreadyTaken) => InstanceTimerCancelOutcome::AlreadyTaken,
+            Ok(Wire::AlreadyCancelled) => InstanceTimerCancelOutcome::AlreadyCancelled,
+            Ok(Wire::NotFound) => InstanceTimerCancelOutcome::NotFound,
+            // An answer without an outcome can't say whether the timer is
+            // still live, so it must not read as either.
+            Ok(Wire::Unspecified) | Err(_) => {
+                return Err(SdkError::InstanceTimer {
+                    message: format!(
+                        "CancelInstanceTimer answered an unknown outcome {}",
+                        response.outcome
+                    ),
+                    code: ErrorCode::InternalError,
+                    source: None,
+                })
+            }
+        };
+        let timer = response.timer.map(InstanceTimerInfo::from);
+        if timer.is_none() && outcome != InstanceTimerCancelOutcome::NotFound {
+            return Err(SdkError::InstanceTimer {
+                message: format!("CancelInstanceTimer answered {outcome:?} without the timer"),
+                code: ErrorCode::InternalError,
+                source: None,
+            });
+        }
+        Ok(Self { outcome, timer })
+    }
 }
 
 /// Turn a refused instance-timer RPC into a typed error. Callers branch on
@@ -73,14 +136,17 @@ pub(crate) fn instance_timer_status_error(operation: &str, status: tonic::Status
         tonic::Code::InvalidArgument => ErrorCode::InvalidInput,
         // The run's lease moved on: this attempt no longer speaks for it.
         tonic::Code::FailedPrecondition => ErrorCode::StaleAuthority,
-        tonic::Code::NotFound => ErrorCode::InvalidState,
         tonic::Code::ResourceExhausted => ErrorCode::ResourceExhausted,
         tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => ErrorCode::ServiceUnavailable,
+        // The runtime answers neither RPC with NotFound: a missing timer is
+        // an outcome, not a refusal. One that arrives is a routing fault, not
+        // something the caller's key or thread can fix.
         _ => ErrorCode::InternalError,
     };
     SdkError::InstanceTimer {
         message: format!("{operation} failed: {}", status.message()),
         code,
+        source: Some(Box::new(status)),
     }
 }
 
@@ -123,10 +189,102 @@ mod tests {
                 tonic::Status::failed_precondition("stale"),
                 ErrorCode::StaleAuthority,
             ),
+            (
+                tonic::Status::not_found("routed to the wrong node"),
+                ErrorCode::InternalError,
+            ),
         ] {
             let error = instance_timer_status_error("SetInstanceTimer", status);
             assert_eq!(error.code(), code);
             assert!(!error.is_retryable());
         }
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_runtimes_answer_as_its_cause() {
+        let error = instance_timer_status_error(
+            "CancelInstanceTimer",
+            tonic::Status::unavailable("not applied yet"),
+        );
+        assert!(error.is_retryable());
+        let cause = std::error::Error::source(&error).expect("the status is the cause");
+        assert!(cause.to_string().contains("not applied yet"));
+    }
+
+    fn timer(state: &str) -> pb::InstanceTimer {
+        pb::InstanceTimer {
+            timer_id: "timer-1".into(),
+            key: "k1".into(),
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn each_cancel_outcome_maps_to_its_variant() {
+        use pb::InstanceTimerCancelOutcome as Wire;
+        for (wire, outcome, state) in [
+            (
+                Wire::CancelledPending,
+                InstanceTimerCancelOutcome::CancelledPending,
+                "cancelled",
+            ),
+            (
+                Wire::CancelledFired,
+                InstanceTimerCancelOutcome::CancelledFired,
+                "cancelled",
+            ),
+            (
+                Wire::AlreadyTaken,
+                InstanceTimerCancelOutcome::AlreadyTaken,
+                "taken",
+            ),
+            (
+                Wire::AlreadyCancelled,
+                InstanceTimerCancelOutcome::AlreadyCancelled,
+                "cancelled",
+            ),
+        ] {
+            let cancel = InstanceTimerCancel::try_from(pb::CancelInstanceTimerResponse {
+                outcome: wire as i32,
+                timer: Some(timer(state)),
+            })
+            .unwrap();
+            assert_eq!(cancel.outcome, outcome);
+            assert_eq!(cancel.timer.unwrap().state, state);
+        }
+    }
+
+    #[test]
+    fn not_found_has_no_timer() {
+        let cancel = InstanceTimerCancel::try_from(pb::CancelInstanceTimerResponse {
+            outcome: pb::InstanceTimerCancelOutcome::NotFound as i32,
+            timer: None,
+        })
+        .unwrap();
+        assert_eq!(cancel.outcome, InstanceTimerCancelOutcome::NotFound);
+        assert_eq!(cancel.timer, None);
+    }
+
+    #[test]
+    fn an_answer_without_an_outcome_is_an_error() {
+        for outcome in [0, 99] {
+            let error = InstanceTimerCancel::try_from(pb::CancelInstanceTimerResponse {
+                outcome,
+                timer: Some(timer("pending")),
+            })
+            .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InternalError);
+        }
+    }
+
+    #[test]
+    fn a_found_outcome_without_the_timer_is_an_error() {
+        let error = InstanceTimerCancel::try_from(pb::CancelInstanceTimerResponse {
+            outcome: pb::InstanceTimerCancelOutcome::CancelledPending as i32,
+            timer: None,
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InternalError);
     }
 }

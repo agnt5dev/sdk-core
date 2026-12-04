@@ -179,7 +179,13 @@ pub enum SdkError {
     },
 
     #[error("Instance timer error ({code:?}): {message}")]
-    InstanceTimer { message: String, code: ErrorCode },
+    InstanceTimer {
+        message: String,
+        code: ErrorCode,
+        /// The runtime's answer, when the refusal came from it.
+        #[source]
+        source: Option<Box<tonic::Status>>,
+    },
 }
 
 impl SdkError {

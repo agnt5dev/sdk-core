@@ -1,8 +1,10 @@
 //! Exercise instance-timer requests against a fake Engine service.
 use super::*;
 use crate::error::ErrorCode;
-use crate::instance_timers::SetInstanceTimer;
-use crate::pb::{InstanceTimer, SetInstanceTimerRequest};
+use crate::instance_timers::{InstanceTimerCancelOutcome, SetInstanceTimer};
+use crate::pb::{
+    CancelInstanceTimerRequest, CancelInstanceTimerResponse, InstanceTimer, SetInstanceTimerRequest,
+};
 use std::convert::Infallible;
 use std::task::{Context, Poll};
 use tonic::codegen::{BoxFuture, Service};
@@ -11,6 +13,7 @@ use tonic::codegen::{BoxFuture, Service};
 #[derive(Clone)]
 enum Answer {
     Timer(Box<InstanceTimer>),
+    Cancel(Box<CancelInstanceTimerResponse>),
     Refuse(tonic::Code),
 }
 
@@ -18,6 +21,7 @@ enum Answer {
 struct FakeEngine {
     answer: Answer,
     sets: Arc<std::sync::Mutex<Vec<SetInstanceTimerRequest>>>,
+    cancels: Arc<std::sync::Mutex<Vec<CancelInstanceTimerRequest>>>,
 }
 
 impl tonic::server::NamedService for FakeEngine {
@@ -33,6 +37,23 @@ impl tonic::server::UnaryService<SetInstanceTimerRequest> for FakeEngine {
             engine.sets.lock().unwrap().push(request.into_inner());
             match engine.answer {
                 Answer::Timer(timer) => Ok(tonic::Response::new(*timer)),
+                Answer::Cancel(_) => Err(tonic::Status::internal("no timer to set")),
+                Answer::Refuse(code) => Err(tonic::Status::new(code, "refused by the fake")),
+            }
+        })
+    }
+}
+
+impl tonic::server::UnaryService<CancelInstanceTimerRequest> for FakeEngine {
+    type Response = CancelInstanceTimerResponse;
+    type Future = BoxFuture<tonic::Response<CancelInstanceTimerResponse>, tonic::Status>;
+    fn call(&mut self, request: tonic::Request<CancelInstanceTimerRequest>) -> Self::Future {
+        let engine = self.clone();
+        Box::pin(async move {
+            engine.cancels.lock().unwrap().push(request.into_inner());
+            match engine.answer {
+                Answer::Cancel(response) => Ok(tonic::Response::new(*response)),
+                Answer::Timer(_) => Err(tonic::Status::internal("no cancel answer")),
                 Answer::Refuse(code) => Err(tonic::Status::new(code, "refused by the fake")),
             }
         })
@@ -54,6 +75,13 @@ impl Service<http::Request<tonic::body::Body>> for FakeEngine {
                     let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                         InstanceTimer,
                         SetInstanceTimerRequest,
+                    >::default());
+                    Ok(grpc.unary(service, request).await)
+                }
+                "/api.v1.EngineService/CancelInstanceTimer" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                        CancelInstanceTimerResponse,
+                        CancelInstanceTimerRequest,
                     >::default());
                     Ok(grpc.unary(service, request).await)
                 }
@@ -98,6 +126,7 @@ fn fake(answer: Answer) -> FakeEngine {
     FakeEngine {
         answer,
         sets: Arc::new(std::sync::Mutex::new(Vec::new())),
+        cancels: Arc::new(std::sync::Mutex::new(Vec::new())),
     }
 }
 
@@ -127,7 +156,7 @@ fn dispatch_metadata() -> HashMap<String, String> {
 fn set_request(key: Option<&str>) -> SetInstanceTimer {
     SetInstanceTimer {
         key: key.map(str::to_string),
-        delay_ms: 60_000,
+        delay: std::time::Duration::from_secs(60),
         content: br#"{"message":"check CI"}"#.to_vec(),
         step_key: "timer_set:timers:0".into(),
         thread_id: "pr-42".into(),
@@ -213,5 +242,85 @@ async fn a_stale_lease_is_refused_without_retrying() {
 
     assert_eq!(error.code(), ErrorCode::StaleAuthority);
     assert_eq!(sets.lock().unwrap().len(), 1);
+    server.abort();
+}
+
+fn cancel_answer(outcome: crate::pb::InstanceTimerCancelOutcome, state: Option<&str>) -> Answer {
+    Answer::Cancel(Box::new(CancelInstanceTimerResponse {
+        outcome: outcome as i32,
+        timer: state.map(|state| InstanceTimer {
+            state: state.into(),
+            ..pending_timer()
+        }),
+    }))
+}
+
+#[tokio::test]
+async fn cancel_sends_the_key_and_authority_and_decodes_each_outcome() {
+    use crate::pb::InstanceTimerCancelOutcome as Wire;
+    for (wire, state, outcome) in [
+        (
+            Wire::CancelledPending,
+            Some("cancelled"),
+            InstanceTimerCancelOutcome::CancelledPending,
+        ),
+        (
+            Wire::CancelledFired,
+            Some("cancelled"),
+            InstanceTimerCancelOutcome::CancelledFired,
+        ),
+        (
+            Wire::AlreadyTaken,
+            Some("taken"),
+            InstanceTimerCancelOutcome::AlreadyTaken,
+        ),
+        (
+            Wire::AlreadyCancelled,
+            Some("cancelled"),
+            InstanceTimerCancelOutcome::AlreadyCancelled,
+        ),
+        (Wire::NotFound, None, InstanceTimerCancelOutcome::NotFound),
+    ] {
+        let engine = fake(cancel_answer(wire, state));
+        let cancels = engine.cancels.clone();
+        let (worker, server) = worker_against(engine).await;
+
+        let cancel = worker
+            .cancel_instance_timer(
+                "run-1".into(),
+                dispatch_metadata(),
+                "check-ci".into(),
+                "timer_cancel:check-ci:0".into(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(cancel.outcome, outcome);
+        assert_eq!(cancel.timer.map(|timer| timer.state).as_deref(), state);
+        let sent = cancels.lock().unwrap().pop().unwrap();
+        assert_eq!(sent.project_id, "project");
+        assert_eq!(sent.run_id, "run-1");
+        assert_eq!(sent.key, "check-ci");
+        assert_eq!(sent.step_key, "timer_cancel:check-ci:0");
+        assert_eq!(sent.metadata["lease_id"], "lease-7");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn cancel_on_a_runtime_without_timer_keys_answers_a_typed_code() {
+    let (worker, server) = worker_against(fake(Answer::Refuse(tonic::Code::Unimplemented))).await;
+
+    let error = worker
+        .cancel_instance_timer(
+            "run-1".into(),
+            HashMap::new(),
+            "k".into(),
+            "timer_cancel:k:0".into(),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::InstanceTimersNotEnabled);
     server.abort();
 }

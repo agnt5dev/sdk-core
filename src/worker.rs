@@ -3809,13 +3809,48 @@ impl Worker {
                 run_id,
                 metadata,
                 key: request.key.unwrap_or_default(),
-                delay_ms: request.delay_ms,
+                delay_ms: i64::try_from(request.delay.as_millis()).map_err(|_| {
+                    SdkError::InstanceTimer {
+                        message: format!("a delay of {:?} is too long", request.delay),
+                        code: crate::error::ErrorCode::InvalidInput,
+                        source: None,
+                    }
+                })?,
                 content: request.content,
                 step_key: request.step_key,
                 thread_id: request.thread_id,
             })
             .await?;
         Ok(timer.into())
+    }
+
+    /// Cancel the timer with `key` on the agent instance of `run_id`, as
+    /// that run. `step_key` is the cancelling step's stable key, which makes
+    /// a retry of the same step answer what the first cancel found.
+    pub async fn cancel_instance_timer(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        key: String,
+        step_key: String,
+    ) -> Result<crate::instance_timers::InstanceTimerCancel> {
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let Some(mut engine) = self.ensure_engine_client().await? else {
+            return Err(SdkError::Unavailable {
+                message: "no Engine client for instance timers".into(),
+                service: Some("engine".into()),
+            });
+        };
+        engine
+            .cancel_instance_timer(crate::pb::CancelInstanceTimerRequest {
+                project_id,
+                run_id,
+                metadata,
+                key,
+                step_key,
+            })
+            .await?
+            .try_into()
     }
 
     fn start_push_lease_renewal(
