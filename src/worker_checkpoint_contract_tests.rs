@@ -153,6 +153,7 @@ async fn gated_worker() -> (
             ee_endpoint: "http://127.0.0.1:1".into(),
             engine_endpoint: Some(endpoint),
             max_retries: 0,
+            tool_policy_v1: false,
             max_concurrency: Some(32),
         },
         vec![],
@@ -1109,6 +1110,7 @@ async fn lifecycle_checkpoints_use_current_engine_when_endpoint_is_derived() {
         ee_endpoint: "http://127.0.0.1:1".into(), // A deprecated fallback cannot succeed.
         max_retries: 0,
         engine_endpoint: resolve_engine_endpoint(None, &endpoint),
+        tool_policy_v1: false,
         max_concurrency: Some(1),
     };
     let worker = Worker::new(

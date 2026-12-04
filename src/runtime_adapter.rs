@@ -4,7 +4,8 @@ use crate::pb::{
     ActivationConflictReceipt, ActivationErrorCode, ActivationErrorDetail, ActivationPayload,
     ActivationStatus, ActivationUnknownOutcomeReceipt, ActivationWaitReceipt,
     BeginActivationOutcome, BeginActivationRequest, BeginActivationResponse,
-    CompleteActivationRequest, FailActivationRequest, SuspendActivationRequest,
+    CommitApprovalWaitRequest, CompleteActivationRequest, FailActivationRequest,
+    SuspendActivationRequest,
 };
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::Context;
@@ -53,6 +54,28 @@ pub enum ActivationDecision {
         activation_id: String,
         receipt: ActivationUnknownOutcomeReceipt,
     },
+    /// The runtime's tool policy holds the call for a person's approval. The
+    /// call never started; the worker commits the wait with
+    /// `commit_approval_wait`, naming `request_id`.
+    ApprovalRequired {
+        activation_id: String,
+        request_id: String,
+    },
+    /// The runtime's tool policy refused the call. `result` is JSON the
+    /// worker returns as the call's result.
+    Denied {
+        activation_id: String,
+        result: Vec<u8>,
+        reason: String,
+    },
+}
+
+/// The runtime's receipt for a committed approval wait.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalWaitReceipt {
+    pub wait_id: String,
+    pub accepted_journal_offset: u64,
+    pub replayed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,6 +194,42 @@ impl ActivationAdapter {
     }
 }
 
+impl ActivationAdapter {
+    /// Commit the approval wait for the requests this attempt got. A repeat
+    /// of the same request ids replays the first commit.
+    pub async fn commit_approval_wait(
+        &mut self,
+        request: CommitApprovalWaitRequest,
+    ) -> Result<ApprovalWaitReceipt> {
+        let response = self.client.commit_approval_wait(request).await?;
+        approval_wait_receipt(
+            response.wait_id,
+            response.accepted_journal_offset,
+            response.replayed,
+        )
+    }
+}
+
+pub fn approval_wait_receipt(
+    wait_id: String,
+    accepted_journal_offset: u64,
+    replayed: bool,
+) -> Result<ApprovalWaitReceipt> {
+    if wait_id.is_empty() {
+        return Err(activation_error(
+            ErrorCode::UnknownOutcome,
+            "CommitApprovalWait returned without a wait id",
+            "",
+            0,
+        ));
+    }
+    Ok(ApprovalWaitReceipt {
+        wait_id,
+        accepted_journal_offset,
+        replayed,
+    })
+}
+
 pub fn activation_decision(response: BeginActivationResponse) -> Result<ActivationDecision> {
     let outcome = BeginActivationOutcome::try_from(response.outcome).map_err(|_| {
         activation_error(
@@ -254,6 +313,39 @@ pub fn activation_decision(response: BeginActivationResponse) -> Result<Activati
                 )
             })?,
         }),
+        BeginActivationOutcome::ApprovalRequired => {
+            let request_id = response
+                .approval
+                .map(|approval| approval.request_id)
+                .filter(|request_id| !request_id.is_empty())
+                .ok_or_else(|| {
+                    activation_error(
+                        ErrorCode::InvalidState,
+                        "APPROVAL_REQUIRED decision is missing its request id",
+                        &response.activation_id,
+                        response.attempt,
+                    )
+                })?;
+            Ok(ActivationDecision::ApprovalRequired {
+                activation_id: response.activation_id,
+                request_id,
+            })
+        }
+        BeginActivationOutcome::Denied => {
+            let policy = response.policy.ok_or_else(|| {
+                activation_error(
+                    ErrorCode::InvalidState,
+                    "DENIED decision is missing its receipt",
+                    &response.activation_id,
+                    response.attempt,
+                )
+            })?;
+            Ok(ActivationDecision::Denied {
+                activation_id: response.activation_id,
+                result: policy.result,
+                reason: policy.reason,
+            })
+        }
         BeginActivationOutcome::Unspecified => Err(activation_error(
             ErrorCode::InvalidState,
             "BeginActivation returned an unspecified outcome",
@@ -583,6 +675,77 @@ mod activation_tests {
         })
         .unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidState);
+    }
+
+    #[test]
+    fn tool_policy_decisions_carry_their_receipts() {
+        let held = activation_decision(BeginActivationResponse {
+            outcome: BeginActivationOutcome::ApprovalRequired as i32,
+            activation_id: "actv1_tool".into(),
+            approval: Some(crate::pb::ActivationApprovalReceipt {
+                request_id: "req-1".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            held,
+            ActivationDecision::ApprovalRequired {
+                activation_id: "actv1_tool".into(),
+                request_id: "req-1".into(),
+            }
+        );
+        let missing = activation_decision(BeginActivationResponse {
+            outcome: BeginActivationOutcome::ApprovalRequired as i32,
+            activation_id: "actv1_tool".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(missing.code(), ErrorCode::InvalidState);
+
+        let denied = activation_decision(BeginActivationResponse {
+            outcome: BeginActivationOutcome::Denied as i32,
+            activation_id: "actv1_tool".into(),
+            policy: Some(crate::pb::ActivationPolicyReceipt {
+                result: br#"{"error":"rejected"}"#.to_vec(),
+                reason: "rejected".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            denied,
+            ActivationDecision::Denied {
+                activation_id: "actv1_tool".into(),
+                result: br#"{"error":"rejected"}"#.to_vec(),
+                reason: "rejected".into(),
+            }
+        );
+        let missing = activation_decision(BeginActivationResponse {
+            outcome: BeginActivationOutcome::Denied as i32,
+            activation_id: "actv1_tool".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(missing.code(), ErrorCode::InvalidState);
+    }
+
+    #[test]
+    fn an_approval_wait_receipt_needs_its_wait_id() {
+        assert_eq!(
+            approval_wait_receipt("wait-1".into(), 9, true).unwrap(),
+            ApprovalWaitReceipt {
+                wait_id: "wait-1".into(),
+                accepted_journal_offset: 9,
+                replayed: true,
+            }
+        );
+        assert_eq!(
+            approval_wait_receipt(String::new(), 9, false)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownOutcome
+        );
     }
 
     #[test]

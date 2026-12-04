@@ -43,6 +43,13 @@ service EngineService {
   // and schedules the durable timer that may resume it.
   rpc SuspendActivation(SuspendActivationRequest) returns (SuspendActivationResponse);
 
+  // CommitApprovalWait makes a run wait for the approval requests its
+  // attempt got from BeginActivation. In one journal batch it writes the
+  // requests, the wait's announcement, a retryable failure for every other
+  // open attempt and the run's pause, which releases the run's lease. A
+  // repeated commit of the same requests replays the first.
+  rpc CommitApprovalWait(CommitApprovalWaitRequest) returns (CommitApprovalWaitResponse);
+
   // EventStream accepts a stream of ephemeral events (tokens, progress, logs)
   // from SDK workers. No journal persistence — real-time SSE delivery only.
   rpc EventStream(stream EventStreamMessage) returns (EventStreamAck);
@@ -1346,6 +1353,13 @@ enum BeginActivationOutcome {
   BEGIN_ACTIVATION_OUTCOME_CONFLICT = 4;
   BEGIN_ACTIVATION_OUTCOME_CANCELLED = 5;
   BEGIN_ACTIVATION_OUTCOME_UNKNOWN_OUTCOME = 6;
+  // The runtime's tool policy holds the call for a person's approval. No
+  // started record is written, so the tool's code never runs. Workers that
+  // negotiated tool_policy_v1 commit the wait with CommitApprovalWait.
+  BEGIN_ACTIVATION_OUTCOME_APPROVAL_REQUIRED = 7;
+  // The runtime's tool policy refuses the call. No started record is
+  // written; the receipt's result is the call's result.
+  BEGIN_ACTIVATION_OUTCOME_DENIED = 8;
 }
 
 // ActivationRecoveryPolicy controls how interrupted or uncertain work settles.
@@ -1501,6 +1515,10 @@ message BeginActivationRequest {
   // Never participates in activation identity, input/definition digests, or
   // replay decisions. Bounded to 256 UTF-8 bytes.
   string display_parent_correlation_id = 15;
+  // Set by a worker whose tool policy path holds this TOOL call for approval:
+  // the runtime then requires approval whatever the agent's registration says,
+  // and refuses the begin on a run the policy doesn't decide.
+  bool requires_confirmation = 16;
 }
 
 // ActivationConflictReceipt describes deterministic-key reuse with new semantics.
@@ -1527,6 +1545,20 @@ message ActivationUnknownOutcomeReceipt {
   uint64 accepted_journal_offset = 3;
 }
 
+// ActivationApprovalReceipt names the approval request a call is held for.
+// The id is derived from the activation and its input digest, so a retry or a
+// failover reaches the same request.
+message ActivationApprovalReceipt {
+  string request_id = 1;
+}
+
+// ActivationPolicyReceipt carries a refused call's result: JSON the worker
+// returns as the tool's result, such as {"error":"rejected"}.
+message ActivationPolicyReceipt {
+  bytes result = 1;
+  string reason = 2;
+}
+
 // BeginActivationResponse carries the complete journal-authoritative decision.
 message BeginActivationResponse {
   BeginActivationOutcome outcome = 1;
@@ -1538,6 +1570,10 @@ message BeginActivationResponse {
   ActivationConflictReceipt conflict = 7;
   ActivationWaitReceipt wait = 8;
   ActivationUnknownOutcomeReceipt unknown_outcome = 9;
+  // Set only for BEGIN_ACTIVATION_OUTCOME_APPROVAL_REQUIRED.
+  ActivationApprovalReceipt approval = 10;
+  // Set only for BEGIN_ACTIVATION_OUTCOME_DENIED.
+  ActivationPolicyReceipt policy = 11;
 }
 
 // CompleteActivationRequest commits one fenced logical completion.
@@ -1616,6 +1652,26 @@ message SuspendActivationResponse {
   uint32 attempt = 4;
   uint64 accepted_journal_offset = 5;
   string timer_id = 6;
+}
+
+// CommitApprovalWaitRequest names the approval requests one attempt got,
+// under the same run and lease authority its BeginActivation calls carried.
+message CommitApprovalWaitRequest {
+  string project_id = 1;
+  string run_id = 2;
+  string worker_session_id = 3;
+  bytes run_authority = 4;
+  bytes lease_authority = 5;
+  repeated string request_ids = 6;
+}
+
+// CommitApprovalWaitResponse acknowledges the wait. wait_id is derived from
+// the run and its sorted request ids; replayed is true when an earlier commit
+// of the same wait already stood.
+message CommitApprovalWaitResponse {
+  string wait_id = 1;
+  uint64 accepted_journal_offset = 2;
+  bool replayed = 3;
 }
 
 // EventStreamMessage carries a single ephemeral event from worker to engine.

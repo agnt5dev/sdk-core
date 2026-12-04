@@ -720,6 +720,13 @@ pub struct WorkerConfig {
     /// directly; otherwise it falls back to the `AGNT5_MAX_CONCURRENCY` env
     /// var and finally a default of 100. `None` = "not explicitly set".
     pub max_concurrency: Option<u32>,
+
+    /// Whether this worker's language binding handles the runtime's tool
+    /// policy: the APPROVAL_REQUIRED and DENIED begin outcomes,
+    /// CommitApprovalWait, and declaring `requires_confirmation` on a TOOL
+    /// begin. Only such a binding may advertise `tool_policy_v1`, so it is
+    /// off unless the binding sets it.
+    pub tool_policy_v1: bool,
 }
 
 impl WorkerConfig {
@@ -765,6 +772,7 @@ impl WorkerConfig {
             max_retries,
             engine_endpoint,
             max_concurrency,
+            tool_policy_v1: false,
         }
     }
 
@@ -1153,6 +1161,23 @@ fn configured_deployment_artifact_sha256(metadata: &HashMap<String, String>) -> 
 }
 
 fn worker_protocol_capabilities_for_metadata(
+    metadata: &HashMap<String, String>,
+    tool_policy_v1: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut supported, required) = durable_protocol_capabilities_for_metadata(metadata)?;
+    // The policy's outcomes arrive only through BeginActivation, so only a
+    // binding that opted in and kept durable activation claims them.
+    if tool_policy_v1
+        && supported
+            .iter()
+            .any(|capability| capability == crate::client::DURABLE_ACTIVATION_V1_CAPABILITY)
+    {
+        supported.push(crate::client::TOOL_POLICY_V1_CAPABILITY.to_string());
+    }
+    Ok((supported, required))
+}
+
+fn durable_protocol_capabilities_for_metadata(
     metadata: &HashMap<String, String>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let (supported, required) = crate::client::worker_protocol_capabilities();
@@ -2117,6 +2142,56 @@ fn refused_result_failure(mut request: CompleteJobRequest, refusal: &str) -> Com
     request
 }
 
+/// A parked run has no CompleteJob to carry its held records, so they go back
+/// through the ordinary append path before the run parks.
+async fn append_held_run_events_before_parking(
+    client: &mut WorkerCoordinatorClient,
+    journal_queue: &JournalEventQueue,
+    journal_flush_locks: &RunFlushLocks,
+    tenant_id: &str,
+    assigned_job_id: &str,
+    slot_idx: usize,
+) {
+    let Some(held) = take_held_run_events(
+        journal_queue,
+        journal_flush_locks,
+        tenant_id,
+        assigned_job_id,
+    )
+    .await
+    else {
+        return;
+    };
+    requeue_held_run_events(journal_queue, held.transient);
+    if !held.records.is_empty() {
+        if let Err(error) = client.append_records(held.records).await {
+            warn!(
+                "Parked poll slot {} could not append held lifecycle records before parking job_id={}; returning them to the flusher: {}",
+                slot_idx, assigned_job_id, error
+            );
+            requeue_held_run_events(journal_queue, held.durable);
+        }
+    }
+}
+
+/// Metadata key on a worker response whose run the worker already paused
+/// with CommitApprovalWait. Its value is the wait's id.
+pub const APPROVAL_WAIT_ID_METADATA: &str = "approval_wait_id";
+
+/// Whether the worker ended this attempt on a committed approval wait: the
+/// runtime already wrote the run's pause, so nothing else may be written.
+fn is_committed_approval_wait_response(service_message: &ServiceMessage) -> bool {
+    matches!(
+        &service_message.message_type,
+        Some(crate::pb::service_message::MessageType::FunctionResponse(resp))
+            if resp.event_type == "workflow.paused"
+                && resp
+                    .metadata
+                    .get(APPROVAL_WAIT_ID_METADATA)
+                    .is_some_and(|wait_id| !wait_id.is_empty())
+    )
+}
+
 async fn complete_or_forward_parked_response(
     client: &mut WorkerCoordinatorClient,
     service_message: ServiceMessage,
@@ -2141,30 +2216,38 @@ async fn complete_or_forward_parked_response(
         return true;
     }
 
-    if let Some(request) =
-        polled_job_suspension_request(&service_message, tenant_id, assigned_job_id)
-    {
-        // A suspension has no CompleteJob to carry held records, so they go
-        // back through the ordinary append path before the run parks.
-        if let Some(held) = take_held_run_events(
+    if is_committed_approval_wait_response(&service_message) {
+        // The worker already paused the run with CommitApprovalWait, which
+        // released the lease. CompleteJob would be refused, and must not
+        // write a second pause, so the job ends here as a suspension does.
+        append_held_run_events_before_parking(
+            client,
             journal_queue,
             journal_flush_locks,
             tenant_id,
             assigned_job_id,
+            slot_idx,
         )
-        .await
-        {
-            requeue_held_run_events(journal_queue, held.transient);
-            if !held.records.is_empty() {
-                if let Err(error) = client.append_records(held.records).await {
-                    warn!(
-                        "Parked poll slot {} could not append held lifecycle records before suspending job_id={}; returning them to the flusher: {}",
-                        slot_idx, assigned_job_id, error
-                    );
-                    requeue_held_run_events(journal_queue, held.durable);
-                }
-            }
-        }
+        .await;
+        debug!(
+            "Parked poll slot {} ended job_id={} on a committed approval wait",
+            slot_idx, assigned_job_id
+        );
+        return true;
+    }
+
+    if let Some(request) =
+        polled_job_suspension_request(&service_message, tenant_id, assigned_job_id)
+    {
+        append_held_run_events_before_parking(
+            client,
+            journal_queue,
+            journal_flush_locks,
+            tenant_id,
+            assigned_job_id,
+            slot_idx,
+        )
+        .await;
         match client.suspend_activation(request).await {
             Ok(receipt) if receipt.accepted => {
                 debug!(
@@ -2986,6 +3069,12 @@ where
                     stamp_protocol_capability(
                         &mut runtime_message,
                         crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
+                    );
+                }
+                if client.negotiated_protocol_capability(crate::client::TOOL_POLICY_V1_CAPABILITY) {
+                    stamp_protocol_capability(
+                        &mut runtime_message,
+                        crate::client::TOOL_POLICY_V1_CAPABILITY,
                     );
                 }
                 // Hold this run's queued lifecycle events so CompleteJob can
@@ -5151,7 +5240,7 @@ impl Worker {
 
         let capabilities = worker_capabilities(&self.components);
         let (supported_protocol_capabilities, required_protocol_capabilities) =
-            worker_protocol_capabilities_for_metadata(&metadata)?;
+            worker_protocol_capabilities_for_metadata(&metadata, self.config.tool_policy_v1)?;
         let dispatch_worker_metadata = metadata.clone();
         let dispatch_activation_definition_configs =
             activation_definition_configs(&self.components);
@@ -5447,6 +5536,14 @@ impl Worker {
                                 stamp_protocol_capability(
                                     &mut runtime_message,
                                     crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
+                                );
+                            }
+                            if client.negotiated_protocol_capability(
+                                crate::client::TOOL_POLICY_V1_CAPABILITY,
+                            ) {
+                                stamp_protocol_capability(
+                                    &mut runtime_message,
+                                    crate::client::TOOL_POLICY_V1_CAPABILITY,
                                 );
                             }
 
@@ -7184,6 +7281,38 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_approval_wait_ends_the_job_without_a_completion() {
+        let response = |event_type: &str, wait_id: &str| ServiceMessage {
+            message_type: Some(crate::pb::service_message::MessageType::FunctionResponse(
+                DispatchComponentResponse {
+                    success: true,
+                    event_type: event_type.to_string(),
+                    metadata: HashMap::from([(
+                        super::APPROVAL_WAIT_ID_METADATA.to_string(),
+                        wait_id.to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        assert!(super::is_committed_approval_wait_response(&response(
+            "workflow.paused",
+            "wait-1"
+        )));
+        // A person's pause of a workflow still completes the job with its
+        // pause; only a wait the worker committed ends without one.
+        assert!(!super::is_committed_approval_wait_response(&response(
+            "workflow.paused",
+            ""
+        )));
+        assert!(!super::is_committed_approval_wait_response(&response(
+            "run.completed",
+            "wait-1"
+        )));
+    }
+
+    #[test]
     fn cancelled_worker_response_is_consumed_without_completion() {
         let message = ServiceMessage {
             message_type: Some(crate::pb::service_message::MessageType::FunctionResponse(
@@ -7449,7 +7578,7 @@ mod tests {
     fn self_hosted_deployment_keeps_durable_activation() {
         let metadata = HashMap::from([("deployment_id".to_string(), "local".to_string())]);
         let (supported, _required) =
-            worker_protocol_capabilities_for_metadata(&metadata).expect("capabilities");
+            worker_protocol_capabilities_for_metadata(&metadata, false).expect("capabilities");
         let (default_supported, _) = crate::client::worker_protocol_capabilities();
         if default_supported
             .iter()
@@ -7517,6 +7646,50 @@ mod tests {
                 .metadata
                 .get(crate::client::DURABLE_SUSPENSION_V1_CAPABILITY)
                 .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn only_a_binding_that_opts_in_advertises_the_tool_policy() {
+        let metadata = HashMap::from([("deployment_id".to_string(), "local".to_string())]);
+        let (without, _) =
+            worker_protocol_capabilities_for_metadata(&metadata, false).expect("capabilities");
+        assert!(!without
+            .iter()
+            .any(|capability| capability == crate::client::TOOL_POLICY_V1_CAPABILITY));
+        let (with, required) =
+            worker_protocol_capabilities_for_metadata(&metadata, true).expect("capabilities");
+        let durable = with
+            .iter()
+            .any(|capability| capability == crate::client::DURABLE_ACTIVATION_V1_CAPABILITY);
+        assert_eq!(
+            with.iter()
+                .any(|capability| capability == crate::client::TOOL_POLICY_V1_CAPABILITY),
+            durable,
+            "advertised exactly when durable activation is"
+        );
+        assert!(!required
+            .iter()
+            .any(|capability| capability == crate::client::TOOL_POLICY_V1_CAPABILITY));
+        assert!(!WorkerConfig::new("svc".into(), "v1".into(), "function".into()).tool_policy_v1);
+    }
+
+    #[test]
+    fn negotiated_tool_policy_capability_is_visible_to_language_handlers() {
+        let mut message = crate::pb::RuntimeMessage {
+            message_data: Some(runtime_message::MessageData::DispatchComponent(
+                crate::pb::DispatchComponentRequest::default(),
+            )),
+            ..Default::default()
+        };
+        stamp_protocol_capability(&mut message, crate::client::TOOL_POLICY_V1_CAPABILITY);
+        let Some(runtime_message::MessageData::DispatchComponent(request)) = message.message_data
+        else {
+            panic!("dispatch request");
+        };
+        assert_eq!(
+            request.metadata.get("tool_policy_v1").map(String::as_str),
             Some("true")
         );
     }

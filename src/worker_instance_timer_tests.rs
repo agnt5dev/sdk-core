@@ -114,6 +114,7 @@ async fn worker_against(engine: FakeEngine) -> (Worker, tokio::task::JoinHandle<
             ee_endpoint: "http://127.0.0.1:1".into(),
             engine_endpoint: Some(endpoint),
             max_retries: 0,
+            tool_policy_v1: false,
             max_concurrency: Some(4),
         },
         vec![],

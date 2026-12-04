@@ -449,6 +449,7 @@ fn durable_timer_plan(
         child: None,
         display_name: timer_key.clone(),
         display_parent_correlation_id: String::new(),
+        requires_confirmation: false,
         input_data: serde_json::to_vec(&serde_json::json!({
             "delay_ms": delay_ms,
             "timer_key": timer_key,
@@ -595,6 +596,14 @@ fn timer_decision_error(decision: ActivationDecision) -> SdkError {
         ActivationDecision::UnknownOutcome { activation_id, .. } => activation_error(
             crate::error::ErrorCode::UnknownOutcome,
             "timer activation has an unknown outcome",
+            Some(activation_id),
+            None,
+        ),
+        // The tool policy decides only tool calls, never a timer.
+        ActivationDecision::ApprovalRequired { activation_id, .. }
+        | ActivationDecision::Denied { activation_id, .. } => activation_error(
+            crate::error::ErrorCode::InvalidState,
+            "timer activation was decided by the tool policy",
             Some(activation_id),
             None,
         ),
