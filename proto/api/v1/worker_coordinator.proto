@@ -561,6 +561,17 @@ message TriggerSpec {
   string input_mapping = 5;
   int64 batch_window_ms = 6;
   string delay_expression = 7;
+  // For an agent with an instance per user: the payload field (a dotted
+  // path, such as "sender.login") whose value names the user.
+  string key_field = 8;
+  // The provider whose verified mappings turn key_field's value into a user
+  // id, such as "github". Empty for a trusted backend event, whose value is
+  // the user id itself.
+  string mapping_provider = 9;
+  // The payload field whose value groups events into one thread of the
+  // user's instance, such as "pull_request.id". Empty: each event is its own
+  // thread.
+  string thread_field = 10;
 }
 
 // Component information for unified registry

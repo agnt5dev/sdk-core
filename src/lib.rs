@@ -96,6 +96,39 @@ pub mod pb {
 pub use pb::CheckpointType;
 
 #[cfg(test)]
+mod trigger_spec_tests {
+    use prost::Message;
+
+    use crate::pb::TriggerSpec;
+
+    // The runtime reads an agent trigger's routing fields from the bytes the
+    // worker registers, so they must survive the encode and decode.
+    #[test]
+    fn routing_fields_survive_the_round_trip() {
+        let declared = TriggerSpec {
+            trigger_type: "event".into(),
+            event_name: "github.pull_request.opened".into(),
+            key_field: "sender.login".into(),
+            mapping_provider: "github".into(),
+            thread_field: "pull_request.id".into(),
+            ..Default::default()
+        };
+        let decoded = TriggerSpec::decode(declared.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, declared);
+
+        // A workflow's trigger names none of them and encodes as before.
+        let workflow = TriggerSpec {
+            trigger_type: "event".into(),
+            event_name: "sentry.issue.created".into(),
+            ..Default::default()
+        };
+        let decoded = TriggerSpec::decode(workflow.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded.key_field.is_empty() && decoded.mapping_provider.is_empty());
+        assert!(decoded.thread_field.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn it_works() {
