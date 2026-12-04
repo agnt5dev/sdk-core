@@ -10,6 +10,10 @@ Release this as a minor version: it adds a variant to the public `ErrorCode` and
 - `Worker::cancel_instance_timer` cancels an instance's timer by key and answers what it found as `InstanceTimerCancelOutcome`: `CancelledPending`, `CancelledFired` (the timer had fired and its event, not yet taken, is withdrawn), `AlreadyTaken`, `AlreadyCancelled` or `NotFound`, with the timer as it now stands. `InstanceTimerCancelOutcome` is `#[non_exhaustive]`, so a binding that matches on it needs an arm for outcomes added later. A refusal keeps the runtime's `tonic::Status` as its `source()`. A retried cancel is safe: the runtime keeps one cancel per step, so retrying it while the runtime catches up writes nothing more.
 - `TriggerSpec` gains `key_field`, `mapping_provider` and `thread_field`, so a worker can register an agent's triggers with how each event finds its instance and thread: the payload field naming the user, the provider whose verified mappings resolve it, and the field grouping events into a thread. All are optional; workflow triggers leave them empty and encode as before.
 
+### Upgrade
+
+- Adding public fields to `TriggerSpec` breaks code that builds it with a full struct literal, so this ships in a minor release, 0.4.0, not a patch. A binding that builds `TriggerSpec` field by field ends its literal with `..Default::default()`, or sets the three new fields.
+
 ## 0.3.17 - 2026-12-01
 
 ### Fixed
