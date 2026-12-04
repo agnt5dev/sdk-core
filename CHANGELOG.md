@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Release this as a minor version: it adds a variant to the public `ErrorCode` and to `SdkError`.
+Release this as 0.4.0, a minor release: it adds a variant to the public `ErrorCode` and to `SdkError`, and `ActivationDecision` gains two variants, which breaks a binding that matches it exhaustively.
 
 ### Added
 
@@ -10,12 +10,16 @@ Release this as a minor version: it adds a variant to the public `ErrorCode` and
 - `Worker::cancel_instance_timer` cancels an instance's timer by key and answers what it found as `InstanceTimerCancelOutcome`: `CancelledPending`, `CancelledFired` (the timer had fired and its event, not yet taken, is withdrawn), `AlreadyTaken`, `AlreadyCancelled` or `NotFound`, with the timer as it now stands. `InstanceTimerCancelOutcome` is `#[non_exhaustive]`, so a binding that matches on it needs an arm for outcomes added later. A refusal keeps the runtime's `tonic::Status` as its `source()`. A retried cancel is safe: the runtime keeps one cancel per step, so retrying it while the runtime catches up writes nothing more.
 - `TriggerSpec` gains `key_field`, `mapping_provider` and `thread_field`, so a worker can register an agent's triggers with how each event finds its instance and thread: the payload field naming the user, the provider whose verified mappings resolve it, and the field grouping events into a thread. All are optional; workflow triggers leave them empty and encode as before.
 - The runtime's tool policy outcomes for a durable tool call. `BeginActivation` can return `APPROVAL_REQUIRED`, with the approval request's id, when a call needs a person's approval, or `DENIED`, with the JSON result the call returns, such as `{"error":"rejected"}`. Neither starts the call. `ActivationDecision` gains `ApprovalRequired` and `Denied` for them.
+- `BeginActivationRequest.requires_confirmation`. A binding sets it on a TOOL begin whose call its tool policy path holds for approval, so the runtime requires approval whatever the agent's registration says, and refuses the begin on a run the policy doesn't decide.
+- `WorkerConfig::tool_policy_v1`, off by default. A binding that handles the two outcomes, `CommitApprovalWait` and `requires_confirmation` sets it, and only then does the worker advertise the `tool_policy_v1` protocol capability, and only with durable activation. The capability means the worker understands the policy, not that any run is under it. When the runtime negotiates it, each dispatch's metadata carries `tool_policy_v1: "true"`, so a language binding can tell whether its session may meet the new outcomes.
 - `EngineClient::commit_approval_wait` and `ActivationAdapter::commit_approval_wait` make a run wait for the approval requests its attempt got. The runtime writes the requests and the run's pause together and releases the run's lease. A repeated commit of the same requests replays the first.
 
 ### Upgrade
 
 - Adding public fields to `TriggerSpec` breaks code that builds it with a full struct literal, so this ships in a minor release, 0.4.0, not a patch. A binding that builds `TriggerSpec` field by field ends its literal with `..Default::default()`, or sets the three new fields.
-- `ActivationDecision` has two new variants. Bindings that match it exhaustively must handle `ApprovalRequired` and `Denied`.
+- `ActivationDecision` has two new variants. Bindings that match it exhaustively must handle `ApprovalRequired` and `Denied` before taking this release; sdk-typescript refuses them, since it has no tool policy yet.
+- `BeginActivationRequest` has a new field. A binding that builds it with a struct literal must set `requires_confirmation` or end the literal with `..Default::default()`.
+- A binding keeps today's behavior unless it sets `WorkerConfig::tool_policy_v1`. `WorkerConfig` has the new field, so a struct literal of it must set the field or start from `WorkerConfig::new`.
 - A binding that commits an approval wait ends the attempt with a `workflow.paused` response whose metadata carries `approval_wait_id`. A pull worker then ends the job without `CompleteJob`, as it does after a timer suspension, since the runtime already wrote the run's pause and released its lease.
 
 ## 0.3.17 - 2026-12-01

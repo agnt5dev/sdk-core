@@ -720,6 +720,13 @@ pub struct WorkerConfig {
     /// directly; otherwise it falls back to the `AGNT5_MAX_CONCURRENCY` env
     /// var and finally a default of 100. `None` = "not explicitly set".
     pub max_concurrency: Option<u32>,
+
+    /// Whether this worker's language binding handles the runtime's tool
+    /// policy: the APPROVAL_REQUIRED and DENIED begin outcomes,
+    /// CommitApprovalWait, and declaring `requires_confirmation` on a TOOL
+    /// begin. Only such a binding may advertise `tool_policy_v1`, so it is
+    /// off unless the binding sets it.
+    pub tool_policy_v1: bool,
 }
 
 impl WorkerConfig {
@@ -765,6 +772,7 @@ impl WorkerConfig {
             max_retries,
             engine_endpoint,
             max_concurrency,
+            tool_policy_v1: false,
         }
     }
 
@@ -1153,6 +1161,23 @@ fn configured_deployment_artifact_sha256(metadata: &HashMap<String, String>) -> 
 }
 
 fn worker_protocol_capabilities_for_metadata(
+    metadata: &HashMap<String, String>,
+    tool_policy_v1: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut supported, required) = durable_protocol_capabilities_for_metadata(metadata)?;
+    // The policy's outcomes arrive only through BeginActivation, so only a
+    // binding that opted in and kept durable activation claims them.
+    if tool_policy_v1
+        && supported
+            .iter()
+            .any(|capability| capability == crate::client::DURABLE_ACTIVATION_V1_CAPABILITY)
+    {
+        supported.push(crate::client::TOOL_POLICY_V1_CAPABILITY.to_string());
+    }
+    Ok((supported, required))
+}
+
+fn durable_protocol_capabilities_for_metadata(
     metadata: &HashMap<String, String>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let (supported, required) = crate::client::worker_protocol_capabilities();
@@ -3044,6 +3069,12 @@ where
                     stamp_protocol_capability(
                         &mut runtime_message,
                         crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
+                    );
+                }
+                if client.negotiated_protocol_capability(crate::client::TOOL_POLICY_V1_CAPABILITY) {
+                    stamp_protocol_capability(
+                        &mut runtime_message,
+                        crate::client::TOOL_POLICY_V1_CAPABILITY,
                     );
                 }
                 // Hold this run's queued lifecycle events so CompleteJob can
@@ -5209,7 +5240,7 @@ impl Worker {
 
         let capabilities = worker_capabilities(&self.components);
         let (supported_protocol_capabilities, required_protocol_capabilities) =
-            worker_protocol_capabilities_for_metadata(&metadata)?;
+            worker_protocol_capabilities_for_metadata(&metadata, self.config.tool_policy_v1)?;
         let dispatch_worker_metadata = metadata.clone();
         let dispatch_activation_definition_configs =
             activation_definition_configs(&self.components);
@@ -5505,6 +5536,14 @@ impl Worker {
                                 stamp_protocol_capability(
                                     &mut runtime_message,
                                     crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
+                                );
+                            }
+                            if client.negotiated_protocol_capability(
+                                crate::client::TOOL_POLICY_V1_CAPABILITY,
+                            ) {
+                                stamp_protocol_capability(
+                                    &mut runtime_message,
+                                    crate::client::TOOL_POLICY_V1_CAPABILITY,
                                 );
                             }
 
@@ -7539,7 +7578,7 @@ mod tests {
     fn self_hosted_deployment_keeps_durable_activation() {
         let metadata = HashMap::from([("deployment_id".to_string(), "local".to_string())]);
         let (supported, _required) =
-            worker_protocol_capabilities_for_metadata(&metadata).expect("capabilities");
+            worker_protocol_capabilities_for_metadata(&metadata, false).expect("capabilities");
         let (default_supported, _) = crate::client::worker_protocol_capabilities();
         if default_supported
             .iter()
@@ -7607,6 +7646,50 @@ mod tests {
                 .metadata
                 .get(crate::client::DURABLE_SUSPENSION_V1_CAPABILITY)
                 .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn only_a_binding_that_opts_in_advertises_the_tool_policy() {
+        let metadata = HashMap::from([("deployment_id".to_string(), "local".to_string())]);
+        let (without, _) =
+            worker_protocol_capabilities_for_metadata(&metadata, false).expect("capabilities");
+        assert!(!without
+            .iter()
+            .any(|capability| capability == crate::client::TOOL_POLICY_V1_CAPABILITY));
+        let (with, required) =
+            worker_protocol_capabilities_for_metadata(&metadata, true).expect("capabilities");
+        let durable = with
+            .iter()
+            .any(|capability| capability == crate::client::DURABLE_ACTIVATION_V1_CAPABILITY);
+        assert_eq!(
+            with.iter()
+                .any(|capability| capability == crate::client::TOOL_POLICY_V1_CAPABILITY),
+            durable,
+            "advertised exactly when durable activation is"
+        );
+        assert!(!required
+            .iter()
+            .any(|capability| capability == crate::client::TOOL_POLICY_V1_CAPABILITY));
+        assert!(!WorkerConfig::new("svc".into(), "v1".into(), "function".into()).tool_policy_v1);
+    }
+
+    #[test]
+    fn negotiated_tool_policy_capability_is_visible_to_language_handlers() {
+        let mut message = crate::pb::RuntimeMessage {
+            message_data: Some(runtime_message::MessageData::DispatchComponent(
+                crate::pb::DispatchComponentRequest::default(),
+            )),
+            ..Default::default()
+        };
+        stamp_protocol_capability(&mut message, crate::client::TOOL_POLICY_V1_CAPABILITY);
+        let Some(runtime_message::MessageData::DispatchComponent(request)) = message.message_data
+        else {
+            panic!("dispatch request");
+        };
+        assert_eq!(
+            request.metadata.get("tool_policy_v1").map(String::as_str),
             Some("true")
         );
     }

@@ -567,6 +567,14 @@ where
 
 pub const DURABLE_ACTIVATION_V1_CAPABILITY: &str = "durable_activation_v1";
 pub const DURABLE_SUSPENSION_V1_CAPABILITY: &str = "durable_suspension_v1";
+/// The worker understands the runtime's tool policy: the begin outcomes
+/// APPROVAL_REQUIRED and DENIED, CommitApprovalWait, and a TOOL begin's
+/// `requires_confirmation`. It says nothing about whether a run is under the
+/// policy; the runtime's dispatch metadata does. A language binding opts in
+/// with `WorkerConfig::tool_policy_v1`, since only a binding that handles the
+/// outcomes may claim it; it is advertised only with durable activation,
+/// since the outcomes arrive only through BeginActivation.
+pub const TOOL_POLICY_V1_CAPABILITY: &str = "tool_policy_v1";
 /// Lets a non-streaming pull job carry its lifecycle records inside
 /// `CompleteJob` instead of appending them one RPC at a time. Always optional;
 /// `AGNT5_PULL_COMPLETION_LIFECYCLE=disabled` stops advertising it.
@@ -2561,6 +2569,33 @@ mod tests {
                 ],
             ),
             vec![DURABLE_ACTIVATION_V1_CAPABILITY.to_string()]
+        );
+    }
+
+    #[test]
+    fn tool_policy_is_never_advertised_by_default_and_never_required() {
+        // A binding opts in through WorkerConfig::tool_policy_v1; the
+        // defaults never claim it.
+        let (supported, required) = worker_protocol_capabilities();
+        assert!(!supported.contains(&TOOL_POLICY_V1_CAPABILITY.to_string()));
+        assert!(!required.contains(&TOOL_POLICY_V1_CAPABILITY.to_string()));
+
+        // A runtime that doesn't know the policy leaves the capability out,
+        // and the worker still registers.
+        let worker = vec![
+            DURABLE_ACTIVATION_V1_CAPABILITY.to_string(),
+            TOOL_POLICY_V1_CAPABILITY.to_string(),
+        ];
+        let old_runtime = vec![DURABLE_ACTIVATION_V1_CAPABILITY.to_string()];
+        validate_protocol_capabilities(&worker, &[], &old_runtime, &[]).unwrap();
+        assert_eq!(
+            negotiated_protocol_capabilities(&worker, &old_runtime),
+            vec![DURABLE_ACTIVATION_V1_CAPABILITY.to_string()]
+        );
+        let new_runtime = worker.clone();
+        assert_eq!(
+            negotiated_protocol_capabilities(&worker, &new_runtime),
+            worker
         );
     }
 
