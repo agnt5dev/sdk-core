@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-Release this as 0.4.0, a minor release: it adds a variant to the public `ErrorCode` and to `SdkError`, and `ActivationDecision` gains two variants, which breaks a binding that matches it exhaustively.
+## 0.4.0 - 2026-12-04
 
 ### Added
 
