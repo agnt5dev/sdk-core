@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Release this as a minor version: it adds a variant to the public `ErrorCode` and to `SdkError`.
+
+### Added
+
+- `Worker::set_instance_timer` sets a timer by key, due a `std::time::Duration` after the runtime accepts it, on the agent instance a run belongs to, through the Engine's new `SetInstanceTimer` RPC, and returns it as `instance_timers::InstanceTimerInfo`. The worker adds the run's lease authority to the request, so the runtime takes the timer only from the attempt that holds the run, and a retry of the same step returns the timer it first set. A runtime without timer keys answers `ErrorCode::InstanceTimersNotEnabled`, so a binding can fall back to its older path without reading the message.
+- `Worker::cancel_instance_timer` cancels an instance's timer by key and answers what it found as `InstanceTimerCancelOutcome`: `CancelledPending`, `CancelledFired` (the timer had fired and its event, not yet taken, is withdrawn), `AlreadyTaken`, `AlreadyCancelled` or `NotFound`, with the timer as it now stands. `InstanceTimerCancelOutcome` is `#[non_exhaustive]`, so a binding that matches on it needs an arm for outcomes added later. A refusal keeps the runtime's `tonic::Status` as its `source()`. A retried cancel is safe: the runtime keeps one cancel per step, so retrying it while the runtime catches up writes nothing more.
+
 ## 0.3.17 - 2026-12-01
 
 ### Fixed

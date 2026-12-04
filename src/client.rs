@@ -1786,6 +1786,81 @@ impl EngineClient {
         unreachable!("activation retry loop always returns")
     }
 
+    /// Set a timer on the agent instance that owns `request.run_id`.
+    ///
+    /// The runtime names the timer from the run and the step, so retrying
+    /// the exact request after a lost answer returns the timer it first set
+    /// instead of setting a second one.
+    pub async fn set_instance_timer(
+        &mut self,
+        request: crate::pb::SetInstanceTimerRequest,
+    ) -> Result<crate::pb::InstanceTimer> {
+        self.instance_timer_call("SetInstanceTimer", request, |client, request| {
+            Box::pin(async move { client.set_instance_timer(request).await })
+        })
+        .await
+    }
+
+    /// Cancel the timer with `request.key` on the agent instance that owns
+    /// `request.run_id`. Retrying the exact request after a lost answer
+    /// returns what the first cancel found, and the runtime keeps one cancel
+    /// per step, so a retry while it catches up writes nothing more.
+    pub async fn cancel_instance_timer(
+        &mut self,
+        request: crate::pb::CancelInstanceTimerRequest,
+    ) -> Result<crate::pb::CancelInstanceTimerResponse> {
+        self.instance_timer_call("CancelInstanceTimer", request, |client, request| {
+            Box::pin(async move { client.cancel_instance_timer(request).await })
+        })
+        .await
+    }
+
+    /// Send an instance-timer request, retrying the exact request on a
+    /// transient status: both RPCs answer a repeated step with its first
+    /// result.
+    async fn instance_timer_call<Req, Resp, Call>(
+        &mut self,
+        operation: &'static str,
+        request: Req,
+        call: Call,
+    ) -> Result<Resp>
+    where
+        Req: Clone,
+        Call: for<'a> Fn(
+            &'a mut EngineServiceClient<AuthenticatedChannel>,
+            Req,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<tonic::Response<Resp>, tonic::Status>,
+                    > + Send
+                    + 'a,
+            >,
+        >,
+    {
+        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
+            match call(self.next_client().await?, request.clone()).await {
+                Ok(response) => return Ok(response.into_inner()),
+                Err(status) if should_retry_activation_status(&status, attempt) => {
+                    debug!(
+                        attempt = attempt + 1,
+                        status = %status,
+                        operation,
+                        "instance timer request hit a transient gRPC status; retrying the exact request"
+                    );
+                    sleep_engine_retry(attempt).await;
+                }
+                Err(status) => {
+                    return Err(crate::instance_timers::instance_timer_status_error(
+                        operation, status,
+                    ))
+                }
+            }
+        }
+        // The last attempt never retries, so the loop returns before here.
+        unreachable!("instance timer retry loop always returns")
+    }
+
     /// Append a single record to the engine.
     pub async fn append(&mut self, record: Record) -> Result<(u64, i64)> {
         for attempt in 0..ENGINE_RPC_RETRY_ATTEMPTS {

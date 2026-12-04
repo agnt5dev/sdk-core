@@ -58,6 +58,11 @@ pub enum ErrorCode {
     SandboxUnavailable,
     UnsupportedLanguage,
     UnsupportedOperation,
+
+    // Agent instance timers
+    /// The runtime doesn't offer timers by key: the feature is off there, or
+    /// the runtime predates it. Callers may fall back to an older path.
+    InstanceTimersNotEnabled,
 }
 
 #[derive(Error, Debug)]
@@ -172,6 +177,15 @@ pub enum SdkError {
         operation: String,
         code: ErrorCode,
     },
+
+    #[error("Instance timer error ({code:?}): {message}")]
+    InstanceTimer {
+        message: String,
+        code: ErrorCode,
+        /// The runtime's answer, when the refusal came from it.
+        #[source]
+        source: Option<Box<tonic::Status>>,
+    },
 }
 
 impl SdkError {
@@ -205,6 +219,7 @@ impl SdkError {
                 _ => ErrorCode::InvalidInput,
             },
             Self::Sandbox { code, .. } => *code,
+            Self::InstanceTimer { code, .. } => *code,
         }
     }
 
@@ -272,6 +287,13 @@ impl SdkError {
             // Sandbox errors
             Self::Sandbox { code, .. } => match code {
                 ErrorCode::SandboxUnavailable => RetryHint::RetryableWithBackoff,
+                _ => RetryHint::NotRetryable,
+            },
+
+            // Setting a timer is idempotent per step, so a transient refusal
+            // can be tried again; every other refusal is final.
+            Self::InstanceTimer { code, .. } => match code {
+                ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
                 _ => RetryHint::NotRetryable,
             },
         }

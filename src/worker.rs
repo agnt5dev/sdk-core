@@ -3759,6 +3759,100 @@ impl Worker {
         Ok(Some(client))
     }
 
+    /// Authority and routing for an instance-timer request from `run_id`:
+    /// the run's lease fields as the worker holds them, which the caller's
+    /// metadata cannot replace, and the project the request belongs to.
+    fn instance_timer_authority(
+        &self,
+        run_id: &str,
+        metadata: HashMap<String, String>,
+    ) -> Result<(String, HashMap<String, String>)> {
+        let authority_run_id = run_id.split(':').next().unwrap_or(run_id);
+        if execution_is_revoked(&self.revoked_executions, authority_run_id) {
+            return Err(SdkError::Internal(format!(
+                "execution authority was revoked for run_id={authority_run_id}"
+            )));
+        }
+        let mut merged = self.metadata_for_request(metadata);
+        for key in ["cid", "pcid", "correlation_id", "parent_correlation_id"] {
+            merged.remove(key);
+        }
+        let project_id = merged
+            .get("project_id")
+            .or_else(|| merged.get("tenant_id"))
+            .cloned()
+            .unwrap_or_default();
+        Ok((project_id, merged))
+    }
+
+    /// Set a timer on the agent instance of `run_id`, as that run.
+    ///
+    /// `metadata` is the run's dispatch metadata; the worker adds its own
+    /// lease authority, so the runtime accepts the timer only from the
+    /// attempt that currently holds the run.
+    pub async fn set_instance_timer(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        request: crate::instance_timers::SetInstanceTimer,
+    ) -> Result<crate::instance_timers::InstanceTimerInfo> {
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let Some(mut engine) = self.ensure_engine_client().await? else {
+            return Err(SdkError::Unavailable {
+                message: "no Engine client for instance timers".into(),
+                service: Some("engine".into()),
+            });
+        };
+        let timer = engine
+            .set_instance_timer(crate::pb::SetInstanceTimerRequest {
+                project_id,
+                run_id,
+                metadata,
+                key: request.key.unwrap_or_default(),
+                delay_ms: i64::try_from(request.delay.as_millis()).map_err(|_| {
+                    SdkError::InstanceTimer {
+                        message: format!("a delay of {:?} is too long", request.delay),
+                        code: crate::error::ErrorCode::InvalidInput,
+                        source: None,
+                    }
+                })?,
+                content: request.content,
+                step_key: request.step_key,
+                thread_id: request.thread_id,
+            })
+            .await?;
+        Ok(timer.into())
+    }
+
+    /// Cancel the timer with `key` on the agent instance of `run_id`, as
+    /// that run. `step_key` is the cancelling step's stable key, which makes
+    /// a retry of the same step answer what the first cancel found.
+    pub async fn cancel_instance_timer(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        key: String,
+        step_key: String,
+    ) -> Result<crate::instance_timers::InstanceTimerCancel> {
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let Some(mut engine) = self.ensure_engine_client().await? else {
+            return Err(SdkError::Unavailable {
+                message: "no Engine client for instance timers".into(),
+                service: Some("engine".into()),
+            });
+        };
+        engine
+            .cancel_instance_timer(crate::pb::CancelInstanceTimerRequest {
+                project_id,
+                run_id,
+                metadata,
+                key,
+                step_key,
+            })
+            .await?
+            .try_into()
+    }
+
     fn start_push_lease_renewal(
         &self,
         client: WorkerCoordinatorClient,
@@ -8936,3 +9030,7 @@ mod checkpoint_contract_tests;
 #[cfg(test)]
 #[path = "worker_pull_shutdown_tests.rs"]
 mod pull_shutdown_tests;
+
+#[cfg(test)]
+#[path = "worker_instance_timer_tests.rs"]
+mod instance_timer_tests;
