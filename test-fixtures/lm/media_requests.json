@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "How a user message with text and file parts is sent to each provider. Each case gives one SDK message in the AI SDK's part form and the exact provider message it must become, or the error code it must raise before any request. sdk-core, sdk-go and sdk-typescript's edge providers all test against this file.",
+  "description": "How a user message with text and file parts is sent to each provider. Each case gives one SDK message in the AI SDK's part form and the exact provider message it must become, or the error code it must raise before any request. sdk-core, sdk-go and sdk-typescript's edge providers all test against this file. Each SDK runs a case the way its providers do: check the request, fold a message that holds no file into plain text content, then map it.",
   "providers": {
     "openai_responses": "OpenAI Responses API input item",
     "openai_chat": "OpenAI Chat Completions message",
@@ -733,6 +733,120 @@
         ]
       },
       "expect_error": "unsupported_functionality"
+    },
+    {
+      "name": "empty_file_is_invalid_data_content",
+      "provider": "google",
+      "model": "gemini-2.5-flash",
+      "message": {
+        "role": "user",
+        "parts": [
+          {
+            "type": "file",
+            "mediaType": "image/png",
+            "data": ""
+          }
+        ]
+      },
+      "expect_error": "invalid_data_content"
+    },
+    {
+      "name": "openai_responses_assistant_text_parts_are_plain_text",
+      "provider": "openai_responses",
+      "model": "gpt-5",
+      "message": {
+        "role": "assistant",
+        "parts": [
+          {
+            "type": "text",
+            "text": "Sure."
+          },
+          {
+            "type": "text",
+            "text": "Here it is."
+          }
+        ]
+      },
+      "expect": {
+        "type": "message",
+        "role": "assistant",
+        "content": "Sure.\nHere it is."
+      }
+    },
+    {
+      "name": "openai_chat_assistant_text_parts_are_plain_text",
+      "provider": "openai_chat",
+      "model": "gpt-4o",
+      "message": {
+        "role": "assistant",
+        "parts": [
+          {
+            "type": "text",
+            "text": "Sure."
+          },
+          {
+            "type": "text",
+            "text": "Here it is."
+          }
+        ]
+      },
+      "expect": {
+        "role": "assistant",
+        "content": "Sure.\nHere it is."
+      }
+    },
+    {
+      "name": "anthropic_assistant_text_parts_are_plain_text",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "message": {
+        "role": "assistant",
+        "parts": [
+          {
+            "type": "text",
+            "text": "Sure."
+          },
+          {
+            "type": "text",
+            "text": "Here it is."
+          }
+        ]
+      },
+      "expect": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Sure.\nHere it is."
+          }
+        ]
+      }
+    },
+    {
+      "name": "google_assistant_text_parts_are_plain_text",
+      "provider": "google",
+      "model": "gemini-2.5-flash",
+      "message": {
+        "role": "assistant",
+        "parts": [
+          {
+            "type": "text",
+            "text": "Sure."
+          },
+          {
+            "type": "text",
+            "text": "Here it is."
+          }
+        ]
+      },
+      "expect": {
+        "role": "model",
+        "parts": [
+          {
+            "text": "Sure.\nHere it is."
+          }
+        ]
+      }
     }
   ]
 }

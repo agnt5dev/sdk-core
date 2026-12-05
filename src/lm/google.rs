@@ -15,7 +15,7 @@ use serde_json::{self, json, Value as JsonValue};
 use crate::error::{Result as SdkResult, SdkError};
 
 use super::http;
-use super::media::{validate_media, ContentPart, MediaProvider};
+use super::media::{prepare_media, ContentPart, MediaProvider};
 
 use super::interface::{
     generate as generate_via_model, stream as stream_via_model, BuiltInTool, Citation,
@@ -282,7 +282,7 @@ impl LanguageModel for GoogleProvider {
 
         let result: SdkResult<GenerateResponse> = async {
             validate_request(&request)?;
-            validate_media(&request, MediaProvider::Google, "Google")?;
+            let request = prepare_media(&request, MediaProvider::Google, "google")?;
             let model = normalize_model(&request.model)?;
             let payload = GeminiPayload::from_request(&request)?;
             let url = self.generate_endpoint(&model);
@@ -370,7 +370,7 @@ impl LanguageModel for GoogleProvider {
 
         let result: SdkResult<StreamHandle> = async {
             validate_request(&request)?;
-            validate_media(&request, MediaProvider::Google, "Google")?;
+            let request = prepare_media(&request, MediaProvider::Google, "google")?;
             let model = normalize_model(&request.model)?;
             let payload = GeminiPayload::from_request(&request)?;
             let url = self.stream_endpoint(&model);
@@ -1382,7 +1382,7 @@ mod tests {
     #[test]
     fn file_parts_match_the_shared_fixture() {
         for (name, request, expected) in crate::lm::media::fixtures::request_cases("google") {
-            crate::lm::media::validate_media(
+            let request = crate::lm::media::prepare_media(
                 &request,
                 crate::lm::media::MediaProvider::Google,
                 "Google",

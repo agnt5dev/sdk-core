@@ -12,7 +12,7 @@ use super::interface::{
     generate as generate_via_model, stream as stream_via_model, GenerateRequest, GenerateResponse,
     LanguageModel, StreamHandle, StreamRequest,
 };
-use super::media::{validate_media, MediaProvider};
+use super::media::{prepare_media, MediaProvider};
 use super::openai_common::{
     stream_handle_from_response, ChatCompletionPayload, ChatCompletionResponse,
 };
@@ -169,6 +169,42 @@ impl OpenAiChatProvider {
             .is_ok_and(|url| url.host_str() == Some("api.openai.com"))
     }
 
+    /// A short id for the backend behind this base URL, for errors. The ids
+    /// are the ones the Go SDK uses for the same hosts.
+    fn provider_id(&self) -> &'static str {
+        let host = reqwest::Url::parse(&self.config.base_url)
+            .ok()
+            .and_then(|url| {
+                let host = url.host_str()?.to_ascii_lowercase();
+                Some(match url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host,
+                })
+            })
+            .unwrap_or_default();
+        const HOSTS: &[(&str, &str)] = &[
+            ("api.openai.com", "openai"),
+            ("azure.com", "azure-openai"),
+            ("openrouter.ai", "openrouter"),
+            ("groq.com", "groq"),
+            ("deepseek.com", "deepseek"),
+            ("mistral.ai", "mistral"),
+            ("together.xyz", "together"),
+            ("api.x.ai", "xai"),
+            ("moonshot.ai", "moonshot"),
+            ("fireworks.ai", "fireworks"),
+            ("baseten.co", "baseten"),
+            ("huggingface.co", "huggingface"),
+            ("lepton.ai", "lepton"),
+            ("localhost:11434", "ollama"),
+        ];
+        HOSTS
+            .iter()
+            .find(|(suffix, _)| host == *suffix || host.ends_with(&format!(".{suffix}")))
+            .map(|(_, id)| *id)
+            .unwrap_or("openai-compatible")
+    }
+
     /// Only OpenAI's own API takes file parts here; compatible backends
     /// differ too much to send them blind.
     fn media_provider(&self) -> MediaProvider {
@@ -297,11 +333,7 @@ impl LanguageModel for OpenAiChatProvider {
         // Execute the actual API call (span is already linked to parent via create_gen_ai_span)
         let result: SdkResult<GenerateResponse> = async {
             validate_request(&request)?;
-            validate_media(
-                &request,
-                self.media_provider(),
-                "this OpenAI-compatible provider",
-            )?;
+            let request = prepare_media(&request, self.media_provider(), self.provider_id())?;
             let model = self.normalize_model(&request.model)?;
             let mut payload = ChatCompletionPayload::from_request(&request, model, false);
             if self.is_openai_api() {
@@ -410,11 +442,7 @@ impl LanguageModel for OpenAiChatProvider {
         // Execute the actual streaming API call (span is already linked to parent via create_gen_ai_span)
         let result = async {
             validate_request(&request)?;
-            validate_media(
-                &request,
-                self.media_provider(),
-                "this OpenAI-compatible provider",
-            )?;
+            let request = prepare_media(&request, self.media_provider(), self.provider_id())?;
             let model = self.normalize_model(&request.model)?;
             let mut payload = ChatCompletionPayload::from_request(&request, model, true);
             if self.is_openai_api() {
@@ -478,9 +506,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_id_names_the_backend_like_the_go_sdk() {
+        for (base_url, id) in [
+            ("https://api.openai.com", "openai"),
+            ("https://api.groq.com/openai", "groq"),
+            ("https://my-resource.openai.azure.com", "azure-openai"),
+            ("http://localhost:11434", "ollama"),
+            ("https://api.openai.com.example.net", "openai-compatible"),
+            ("https://llm.internal.example", "openai-compatible"),
+        ] {
+            let mut config = OpenAiChatConfig::new("key");
+            config.base_url = base_url.to_string();
+            let provider = OpenAiChatProvider::new(config).unwrap();
+            assert_eq!(provider.provider_id(), id, "{base_url}");
+        }
+    }
+
+    #[test]
     fn file_parts_match_the_shared_fixture() {
         for (name, request, expected) in crate::lm::media::fixtures::request_cases("openai_chat") {
-            crate::lm::media::validate_media(
+            let request = crate::lm::media::prepare_media(
                 &request,
                 crate::lm::media::MediaProvider::OpenAiChat,
                 "OpenAI",

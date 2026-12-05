@@ -193,6 +193,18 @@
       "model": "mistral-large",
       "mediaType": "text/plain",
       "support": "no"
+    },
+    {
+      "provider": "openai_chat",
+      "model": "GPT-3.5-Turbo",
+      "mediaType": "image/png",
+      "support": "no"
+    },
+    {
+      "provider": "anthropic",
+      "model": "anthropic/Claude-Sonnet-4-6",
+      "mediaType": "application/pdf",
+      "support": "yes"
     }
   ]
 }

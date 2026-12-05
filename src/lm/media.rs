@@ -7,13 +7,14 @@
 //! provider call, is what keeps a file from being dropped silently by a
 //! provider that can't take it.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use base64::Engine as _;
 
 use crate::error::{Result as SdkResult, SdkError};
 
-use super::interface::{GenerateRequest, MessageRole};
+use super::interface::{GenerateRequest, Message, MessageRole};
 use super::model_caps::{accepts_media, MediaSupport};
 
 /// Largest file part AGNT5 sends, in bytes.
@@ -305,8 +306,14 @@ pub(crate) fn validate_media(
                 continue;
             };
             check_media_type(&file.media_type)?;
-            if let FileData::Url(_) = file.data {
-                return Err(unsupported("file parts with URL data", None));
+            match &file.data {
+                FileData::Url(_) => return Err(unsupported("file parts with URL data", None)),
+                // An empty file is a mistake upstream, not something to
+                // send a provider.
+                FileData::Bytes(bytes) if bytes.is_empty() => {
+                    return Err(invalid_data("a file part has no data"));
+                }
+                FileData::Bytes(_) => {}
             }
             let size = file.data.len();
             if size > MAX_FILE_BYTES {
@@ -337,6 +344,38 @@ pub(crate) fn validate_media(
         }
     }
     Ok(())
+}
+
+/// Checks a request's media, then folds the text parts of every message
+/// that holds no file into its `content`. Providers read tool results,
+/// tool calls and whole conversations (Bedrock) from `content` only, so text
+/// sent as parts would otherwise go out empty. After this, only user
+/// messages with files keep parts, and every provider that takes files maps
+/// those. A request without parts is returned as it was, uncopied.
+pub(crate) fn prepare_media<'a>(
+    request: &'a GenerateRequest,
+    provider: MediaProvider,
+    provider_name: &str,
+) -> SdkResult<Cow<'a, GenerateRequest>> {
+    validate_media(request, provider, provider_name)?;
+    let text_only = |message: &Message| {
+        !message.parts.is_empty()
+            && message
+                .parts
+                .iter()
+                .all(|part| matches!(part, ContentPart::Text(_)))
+    };
+    if !request.messages.iter().any(text_only) {
+        return Ok(Cow::Borrowed(request));
+    }
+    let mut folded = request.clone();
+    for message in &mut folded.messages {
+        if text_only(message) {
+            message.content = message.text();
+            message.parts.clear();
+        }
+    }
+    Ok(Cow::Owned(folded))
 }
 
 /// Media types are `type/subtype`, both IANA tokens, with optional
@@ -517,6 +556,41 @@ mod tests {
             FileData::from_string("aGk=").unwrap(),
             FileData::Bytes(b"hi".to_vec())
         );
+    }
+
+    #[test]
+    fn text_only_parts_are_folded_into_content_for_every_provider() {
+        let mut tool_result = Message::tool_result("call-1", "");
+        tool_result.parts = vec![ContentPart::text("sunny"), ContentPart::text("20C")];
+        let mut request = request(
+            "claude-sonnet-4-6",
+            user_parts(vec![ContentPart::text("look"), ContentPart::File(png(4))]),
+        );
+        request.messages.push(tool_result);
+
+        let prepared = prepare_media(&request, MediaProvider::Anthropic, "Anthropic").unwrap();
+        assert_eq!(
+            prepared.messages[0].parts.len(),
+            2,
+            "a message with a file keeps its parts"
+        );
+        assert_eq!(prepared.messages[1].content, "sunny\n20C");
+        assert!(prepared.messages[1].parts.is_empty());
+
+        // Bedrock takes no files, but text parts still reach it.
+        let mut text_only = GenerateRequest::new("anthropic.claude-sonnet-4-6");
+        text_only
+            .messages
+            .push(user_parts(vec![ContentPart::text("hello")]));
+        let prepared = prepare_media(&text_only, MediaProvider::Unsupported, "Bedrock").unwrap();
+        assert_eq!(prepared.messages[0].content, "hello");
+    }
+
+    #[test]
+    fn requests_without_parts_are_not_copied() {
+        let request = request("gpt-5", Message::user("hello"));
+        let prepared = prepare_media(&request, MediaProvider::OpenAiResponses, "OpenAI").unwrap();
+        assert!(matches!(prepared, Cow::Borrowed(_)));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use super::interface::{
     MessageRole, ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolChoice,
     ToolDefinition,
 };
-use super::media::{validate_media, ContentPart, FileData, MediaKind, MediaProvider};
+use super::media::{prepare_media, ContentPart, FileData, MediaKind, MediaProvider};
 use super::model_caps;
 use super::openai_common::warn_dropped_sampling_params;
 use super::telemetry;
@@ -179,7 +179,7 @@ impl LanguageModel for AnthropicProvider {
 
         let result: SdkResult<GenerateResponse> = async {
             validate_request(&request)?;
-            validate_media(&request, MediaProvider::Anthropic, "Anthropic")?;
+            let request = prepare_media(&request, MediaProvider::Anthropic, "anthropic")?;
             let payload = MessagesPayload::from_request(&request, false)?;
             let response = http::send_with_retry(
                 || self.request().json(&payload),
@@ -275,7 +275,7 @@ impl LanguageModel for AnthropicProvider {
 
         let result: SdkResult<StreamHandle> = async {
             validate_request(&request)?;
-            validate_media(&request, MediaProvider::Anthropic, "Anthropic")?;
+            let request = prepare_media(&request, MediaProvider::Anthropic, "anthropic")?;
             let payload = MessagesPayload::from_request(&request, true)?;
             let response = http::send_with_retry(
                 || {
@@ -1348,9 +1348,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_parts_in_tool_calls_and_results_reach_anthropic() {
+        use crate::lm::media::{prepare_media, ContentPart, MediaProvider};
+        let mut assistant = Message::assistant_with_tool_calls(
+            "",
+            vec![crate::lm::ToolCall {
+                id: "call-1".to_string(),
+                name: "weather".to_string(),
+                arguments: "{}".to_string(),
+                provider_data: None,
+            }],
+        );
+        assistant.parts = vec![ContentPart::text("Let me check.")];
+        let mut result = Message::tool_result("call-1", "");
+        result.parts = vec![ContentPart::text("sunny, 20C")];
+        let mut request = GenerateRequest::new("claude-sonnet-4-6");
+        request.messages = vec![Message::user("Weather?"), assistant, result];
+
+        let prepared = prepare_media(&request, MediaProvider::Anthropic, "anthropic").unwrap();
+        let body =
+            serde_json::to_value(MessagesPayload::from_request(&prepared, false).unwrap()).unwrap();
+        let text = body.to_string();
+        assert!(text.contains("Let me check."), "{text}");
+        assert!(text.contains("sunny, 20C"), "{text}");
+    }
+
+    #[test]
     fn file_parts_match_the_shared_fixture() {
         for (name, request, expected) in crate::lm::media::fixtures::request_cases("anthropic") {
-            crate::lm::media::validate_media(
+            let request = crate::lm::media::prepare_media(
                 &request,
                 crate::lm::media::MediaProvider::Anthropic,
                 "Anthropic",
