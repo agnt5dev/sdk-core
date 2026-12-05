@@ -19,7 +19,7 @@ use super::interface::{
     GenerateRequest, GenerateResponse, LanguageModel, Modality, ReasoningEffort, ResponseFormat,
     StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolCall,
 };
-use super::media::{default_filename, validate_media, ContentPart, MediaKind, MediaProvider};
+use super::media::{default_filename, prepare_media, ContentPart, MediaKind, MediaProvider};
 use super::telemetry;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -1317,7 +1317,7 @@ impl LanguageModel for OpenAiProvider {
         // Execute the actual API call
         let result: SdkResult<GenerateResponse> = async {
             validate_request(&request)?;
-            validate_media(&request, MediaProvider::OpenAiResponses, "OpenAI")?;
+            let request = prepare_media(&request, MediaProvider::OpenAiResponses, "openai")?;
             let model = self.normalize_model(&request.model)?;
             let payload = ResponsesApiRequest::from_request(&request, model);
 
@@ -1434,7 +1434,7 @@ impl LanguageModel for OpenAiProvider {
         // Execute the actual streaming API call using the Responses API
         let result = async {
             validate_request(&request)?;
-            validate_media(&request, MediaProvider::OpenAiResponses, "OpenAI")?;
+            let request = prepare_media(&request, MediaProvider::OpenAiResponses, "openai")?;
             let model = self.normalize_model(&request.model)?;
 
             // Build Responses API request with streaming enabled
@@ -1495,10 +1495,10 @@ mod tests {
         for (name, request, expected) in
             crate::lm::media::fixtures::request_cases("openai_responses")
         {
-            super::super::media::validate_media(
+            let request = super::super::media::prepare_media(
                 &request,
                 super::super::media::MediaProvider::OpenAiResponses,
-                "OpenAI",
+                "openai",
             )
             .unwrap();
             let body = serde_json::to_value(ResponsesApiRequest::from_request(

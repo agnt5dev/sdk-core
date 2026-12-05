@@ -10,6 +10,10 @@
 - Media types are normalized before they are sent: lower case, no parameters, and `image/jpg`, `audio/mp3` and `audio/x-wav` mapped to the registered names providers accept.
 - Three errors, raised before any provider call so nothing is dropped silently, none retryable: `SdkError::InvalidDataContent` for a missing or malformed media type or data that doesn't decode; `SdkError::UnsupportedFunctionality` for a file the provider, model or message role can't take, naming the `provider` and, when the model is the reason, the `model`; and `SdkError::FileTooLarge` above 20 MiB per file or 50 MiB per call, with the limit as `FileSizeLimit::PerFile` or `PerCall`.
 - A media type the rules don't list, such as `text/csv` on Gemini or `image/heic` on Claude, goes to the provider, which decides, as with a model id the rules don't know. Only what a provider is known to refuse is refused before the call.
+- A message whose parts hold no file is sent as plain text, in every role. Tool results, assistant tool-call turns and Bedrock read only `content`, so their text parts were sent empty.
+- An empty file part is refused with `InvalidDataContent`.
+- `UnsupportedFunctionality.provider` is a short provider id: `openai`, `anthropic`, `google`, `bedrock`, `azure-openai`, or the backend behind an OpenAI-compatible base URL (`groq`, `mistral`, `ollama`, ...), else `openai-compatible`. The Go SDK uses the same ids.
+- Model ids are matched without regard to case when deciding which files a model takes.
 - Traces show a message built from parts part by part: text as text, and a file as its media type, size and filename, never its bytes.
 - Shared fixtures in `test-fixtures/lm/media_requests.json` and `media_caps.json`, the provider request shapes and capability rules the other SDKs test against.
 

@@ -124,7 +124,10 @@ pub(crate) fn accepts_media(
 ) -> MediaSupport {
     let media_type = normalize_media_type(media_type);
     let kind = MediaKind::of(&media_type);
-    let name = bare_model(model);
+    // Model ids are matched without regard to case, as Go and the
+    // TypeScript edge providers match them.
+    let lowered = model.to_ascii_lowercase();
+    let name = bare_model(&lowered);
     let support = match provider {
         MediaProvider::Unsupported => MediaSupport::No,
         MediaProvider::Anthropic => claude_accepts(name, kind),
