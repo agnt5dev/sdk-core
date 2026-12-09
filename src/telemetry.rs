@@ -149,12 +149,106 @@ pub fn init_telemetry(service_name: &str, service_version: &str) -> Result<(), S
     }
 }
 
+#[cfg(test)]
+fn otlp_endpoint(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    otlp_export(env).ok()
+}
+
+/// Why telemetry is not exported.
+#[derive(Debug, PartialEq, Eq)]
+enum ExportOff {
+    NoEndpoint,
+    Disabled,
+}
+
+impl ExportOff {
+    /// Logged once at startup, so a self-hosted user can see why their
+    /// telemetry does not arrive.
+    fn notice(&self) -> &'static str {
+        match self {
+            ExportOff::NoEndpoint => {
+                "OTLP export is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set, so logs, traces and \
+                 metrics stay in this process. Set it to your collector's URL to export them."
+            }
+            ExportOff::Disabled => "OTLP export is off: OTEL_SDK_DISABLED is true.",
+        }
+    }
+}
+
+/// The OTLP collector to export logs, traces and metrics to, or why there is none.
+///
+/// Telemetry carries prompts, tool arguments and application logs, so it
+/// leaves the worker only when `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector.
+/// Workers that AGNT5 runs, and `agnt5 dev`, always set it. The standard
+/// `OTEL_SDK_DISABLED=true` turns export off even when an endpoint is set.
+fn otlp_export(env: impl Fn(&str) -> Option<String>) -> Result<String, ExportOff> {
+    let disabled =
+        env("OTEL_SDK_DISABLED").is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+    if disabled {
+        return Err(ExportOff::Disabled);
+    }
+    env("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .map(|endpoint| endpoint.trim().to_string())
+        .filter(|endpoint| !endpoint.is_empty())
+        .ok_or(ExportOff::NoEndpoint)
+}
+
+struct OtlpExporters {
+    span: SpanExporter,
+    log: LogExporter,
+    metric: MetricExporter,
+}
+
+fn build_otlp_exporters(otel_endpoint: &str) -> Result<OtlpExporters, SdkError> {
+    use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
+    use opentelemetry_otlp::WithTonicConfig;
+
+    // The exporter's channel does not turn TLS on by itself for an https URL;
+    // without a TLS config it would send plaintext gRPC to it.
+    let tls = otel_endpoint
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .then(|| ClientTlsConfig::new().with_webpki_roots());
+
+    let mut span = SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(otel_endpoint);
+    let mut log = LogExporter::builder()
+        .with_tonic()
+        .with_endpoint(otel_endpoint);
+    let mut metric = MetricExporter::builder()
+        .with_tonic()
+        .with_endpoint(otel_endpoint);
+    if let Some(tls) = tls {
+        span = span.with_tls_config(tls.clone());
+        log = log.with_tls_config(tls.clone());
+        metric = metric.with_tls_config(tls);
+    }
+
+    let span = span.build().map_err(|e| {
+        SdkError::Other(anyhow::anyhow!(
+            "Failed to create OTLP trace exporter: {}",
+            e
+        ))
+    })?;
+    let log = log.build().map_err(|e| {
+        SdkError::Other(anyhow::anyhow!("Failed to create OTLP log exporter: {}", e))
+    })?;
+    let metric = metric.build().map_err(|e| {
+        SdkError::Other(anyhow::anyhow!(
+            "Failed to create OTLP metric exporter: {}",
+            e
+        ))
+    })?;
+    Ok(OtlpExporters { span, log, metric })
+}
+
 fn init_telemetry_inner(service_name: &str, service_version: &str) -> Result<(), SdkError> {
-    let otel_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .unwrap_or_else(|_| "http://grpc.agnt5.com:3418".to_string());
+    let export = otlp_export(|name| std::env::var(name).ok());
+    let otel_endpoint = export.as_ref().ok().cloned();
 
     tracing::debug!(
-        "Initializing OpenTelemetry: endpoint={}, service={}",
+        "Initializing OpenTelemetry: endpoint={:?}, service={}",
         otel_endpoint,
         service_name
     );
@@ -223,63 +317,33 @@ fn init_telemetry_inner(service_name: &str, service_version: &str) -> Result<(),
         .with_attributes(resource_attributes)
         .build();
 
-    // Build OTLP exporters for traces and logs
-    let trace_exporter = SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(otel_endpoint.clone())
-        .build()
-        .map_err(|e| {
-            SdkError::Other(anyhow::anyhow!(
-                "Failed to create OTLP trace exporter: {}",
-                e
-            ))
-        })?;
+    // With no collector configured, providers are still installed so spans keep
+    // their trace context and propagation works, but nothing is exported.
+    let exporters = otel_endpoint
+        .as_deref()
+        .map(build_otlp_exporters)
+        .transpose()?;
 
-    let log_exporter = LogExporter::builder()
-        .with_tonic()
-        .with_endpoint(otel_endpoint.clone())
-        .build()
-        .map_err(|e| {
-            SdkError::Other(anyhow::anyhow!("Failed to create OTLP log exporter: {}", e))
-        })?;
-
-    // Wrap trace exporter with filtering to remove h2 spans
-    let filtering_exporter = crate::span_filter::FilteringSpanExporter::new(trace_exporter);
-
-    // Create tracer provider builder
-    let trace_provider_builder = SdkTracerProvider::builder()
-        .with_resource(resource.clone())
-        .with_batch_exporter(filtering_exporter);
+    let mut trace_provider_builder = SdkTracerProvider::builder().with_resource(resource.clone());
+    let mut log_provider_builder = SdkLoggerProvider::builder().with_resource(resource.clone());
+    let mut meter_provider_builder = SdkMeterProvider::builder().with_resource(resource);
+    let log_export_enabled = exporters.is_some();
+    if let Some(exporters) = exporters {
+        // Wrap trace exporter with filtering to remove h2 spans
+        trace_provider_builder = trace_provider_builder.with_batch_exporter(
+            crate::span_filter::FilteringSpanExporter::new(exporters.span),
+        );
+        log_provider_builder = log_provider_builder.with_batch_exporter(exporters.log);
+        meter_provider_builder = meter_provider_builder.with_periodic_exporter(exporters.metric);
+    }
 
     // NOTE: Real-time SSE streaming events go through the unified JournalEventQueue.
     // The flush task routes SSE-only events via EventStream and boundary events via
     // WriteJournalEventsBatch — both directly to EE, bypassing the dispatch stream.
 
-    // Build tracer provider
     let trace_provider = trace_provider_builder.build();
-
-    // Create logger provider with batch exporter
-    let log_provider = SdkLoggerProvider::builder()
-        .with_resource(resource.clone())
-        .with_batch_exporter(log_exporter)
-        .build();
-
-    // Create metrics exporter and meter provider
-    let metric_exporter = MetricExporter::builder()
-        .with_tonic()
-        .with_endpoint(otel_endpoint.clone())
-        .build()
-        .map_err(|e| {
-            SdkError::Other(anyhow::anyhow!(
-                "Failed to create OTLP metric exporter: {}",
-                e
-            ))
-        })?;
-
-    let meter_provider = SdkMeterProvider::builder()
-        .with_resource(resource)
-        .with_periodic_exporter(metric_exporter)
-        .build();
+    let log_provider = log_provider_builder.build();
+    let meter_provider = meter_provider_builder.build();
 
     // Set as global meter provider
     global::set_meter_provider(meter_provider);
@@ -310,9 +374,11 @@ fn init_telemetry_inner(service_name: &str, service_version: &str) -> Result<(),
             std::env::var("AGNT5_OTEL_SPAN_FILTER").ok(),
         ));
 
-    // Set up OpenTelemetry logs appender
-    let log_appender =
-        opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&log_provider);
+    // Set up the OpenTelemetry logs appender only when logs are exported, so
+    // trace-level application logs are not recorded for nowhere.
+    let log_appender = log_export_enabled.then(|| {
+        opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&log_provider)
+    });
 
     // Check AGNT5_DEBUG for debug mode
     let debug_enabled = std::env::var("AGNT5_DEBUG")
@@ -376,7 +442,7 @@ fn init_telemetry_inner(service_name: &str, service_version: &str) -> Result<(),
 
     let subscriber = Registry::default()
         .with(telemetry_layer)
-        .with(log_appender.with_filter(otel_filter)) // OTLP logs: all user levels, platform at warn
+        .with(log_appender.map(|layer| layer.with_filter(otel_filter))) // OTLP logs: all user levels, platform at warn
         .with(fmt_layer); // Filtered console output
 
     // Set as global default subscriber
@@ -386,6 +452,16 @@ fn init_telemetry_inner(service_name: &str, service_version: &str) -> Result<(),
     // Initialize LogTracer to bridge log crate to tracing
     // This allows log::info!() calls to be forwarded to tracing (and thus OpenTelemetry)
     let _ = tracing_log::LogTracer::init();
+
+    // Now that the subscriber exists, say once why nothing is exported. An
+    // unset endpoint is a warning because the console shows only warnings by
+    // default, and a self-hosted user who lost their telemetry needs to see it;
+    // turning export off on purpose is only informational.
+    match export {
+        Err(ExportOff::NoEndpoint) => tracing::warn!("{}", ExportOff::NoEndpoint.notice()),
+        Err(ExportOff::Disabled) => tracing::info!("{}", ExportOff::Disabled.notice()),
+        Ok(_) => {}
+    }
     Ok(())
 }
 
@@ -1216,6 +1292,108 @@ mod tests {
             .map(|span| span.name.to_string())
             .collect();
         assert_eq!(names, vec!["Connection"]);
+    }
+
+    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| vars.get(name).cloned()
+    }
+
+    #[test]
+    fn no_exporter_without_a_configured_endpoint() {
+        assert_eq!(otlp_endpoint(env_of(&[])), None);
+        assert_eq!(
+            otlp_endpoint(env_of(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "  ")])),
+            None
+        );
+    }
+
+    #[test]
+    fn export_off_says_why() {
+        assert_eq!(otlp_export(env_of(&[])), Err(ExportOff::NoEndpoint));
+        assert_eq!(
+            otlp_export(env_of(&[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317"),
+                ("OTEL_SDK_DISABLED", "true"),
+            ])),
+            Err(ExportOff::Disabled)
+        );
+        assert!(ExportOff::NoEndpoint
+            .notice()
+            .contains("OTEL_EXPORTER_OTLP_ENDPOINT is not set"));
+        assert!(ExportOff::Disabled.notice().contains("OTEL_SDK_DISABLED"));
+    }
+
+    #[test]
+    fn configured_endpoint_is_used() {
+        assert_eq!(
+            otlp_endpoint(env_of(&[(
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "http://collector:4317"
+            )])),
+            Some("http://collector:4317".to_string())
+        );
+    }
+
+    #[test]
+    fn otel_sdk_disabled_turns_export_off() {
+        for value in ["true", "TRUE", "True"] {
+            assert_eq!(
+                otlp_endpoint(env_of(&[
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317"),
+                    ("OTEL_SDK_DISABLED", value),
+                ])),
+                None,
+                "OTEL_SDK_DISABLED={value}"
+            );
+        }
+        // The OpenTelemetry spec treats anything other than "true" as false.
+        assert!(otlp_endpoint(env_of(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317"),
+            ("OTEL_SDK_DISABLED", "false"),
+        ]))
+        .is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn https_endpoint_exports_over_tls() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+
+        let exporters = build_otlp_exporters(&endpoint).unwrap();
+        let processor =
+            opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporters.span).build();
+        let provider = SdkTracerProvider::builder()
+            .with_span_processor(processor)
+            .build();
+        provider.tracer("test").start("tls-probe").end();
+        let flusher = tokio::task::spawn_blocking(move || {
+            let _ = provider.force_flush();
+            provider
+        });
+
+        // A TLS client opens with a handshake record (content type 0x16); a
+        // plaintext gRPC client opens with the HTTP/2 preface ("PRI * ...").
+        let first_byte = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut byte = [0u8; 1];
+            socket.read_exact(&mut byte).await.map(|_| byte[0])
+        })
+        .await;
+        drop(flusher);
+
+        match first_byte {
+            Ok(Ok(byte)) => assert_eq!(byte, 0x16, "exporter did not start a TLS handshake"),
+            other => panic!("exporter never connected to the https endpoint: {other:?}"),
+        }
     }
 
     #[tokio::test]

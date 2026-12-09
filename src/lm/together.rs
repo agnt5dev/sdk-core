@@ -12,11 +12,13 @@ use super::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 const DEFAULT_BASE_URL: &str = "https://api.together.ai/v1";
 const MODEL_PREFIX: &str = "together";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TogetherConfig {
     pub api_key: String,
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(TogetherConfig { base_url } secret { api_key });
 
 impl TogetherConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

@@ -43,12 +43,14 @@ enum BedrockModelFamily {
     Mistral,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AwsCredentials {
     pub access_key: String,
     pub secret_key: String,
     pub session_token: Option<String>,
 }
+
+crate::redact::redacted_debug!(AwsCredentials {  } secret { access_key, secret_key, session_token });
 
 #[derive(Clone, Debug)]
 pub struct BedrockConfig {
@@ -1776,6 +1778,25 @@ fn convert_tool_choice(choice: Option<&ToolChoice>) -> Option<Value> {
 mod tests {
     use super::super::interface::Message;
     use super::*;
+
+    #[test]
+    fn debug_output_hides_aws_credentials() {
+        let secret = "SECRETAWSVALUE";
+        let credentials = AwsCredentials {
+            access_key: secret.to_string(),
+            secret_key: secret.to_string(),
+            session_token: Some(secret.to_string()),
+        };
+        let config = BedrockConfig {
+            credentials: credentials.clone(),
+            default_region: Some("us-west-2".to_string()),
+            timeout: Duration::from_secs(1),
+            retry_config: http::RetryConfig::disabled(),
+        };
+        for shown in [format!("{credentials:?}"), format!("{config:?}")] {
+            assert!(!shown.contains(secret), "AWS secret printed: {shown}");
+        }
+    }
 
     fn request() -> GenerateRequest {
         GenerateRequest::new("bedrock/us-west-2/anthropic.claude-3-5-sonnet-20241022-v2:0")

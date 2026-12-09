@@ -345,7 +345,7 @@ pub enum ServerConfig {
 }
 
 /// Configuration for stdio transport
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StdioConfig {
     /// Command to run (e.g., "npx", "uvx", "node")
     pub command: String,
@@ -356,6 +356,8 @@ pub struct StdioConfig {
     /// Working directory (optional)
     pub cwd: Option<String>,
 }
+
+crate::redact::redacted_debug!(StdioConfig { command, args, cwd } secret { env });
 
 impl StdioConfig {
     /// Create a new stdio config
@@ -382,13 +384,15 @@ impl StdioConfig {
 }
 
 /// Configuration for SSE transport
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SseConfig {
     /// Server URL (e.g., "https://smithery.ai/.../weather-mcp")
     pub url: String,
     /// Optional HTTP headers (for authentication)
     pub headers: HashMap<String, String>,
 }
+
+crate::redact::redacted_debug!(SseConfig { url } secret { headers });
 
 impl SseConfig {
     /// Create a new SSE config
@@ -417,13 +421,15 @@ impl SseConfig {
 /// either a single JSON document or a `text/event-stream` carrying one or
 /// more JSON-RPC messages. The server may issue an `MCP-Session-Id` on
 /// initialize which the client must echo on subsequent requests.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StreamableHttpConfig {
     /// Server URL (e.g., "https://mcp.deepwiki.com/mcp")
     pub url: String,
     /// Optional HTTP headers (for authentication)
     pub headers: HashMap<String, String>,
 }
+
+crate::redact::redacted_debug!(StreamableHttpConfig { url } secret { headers });
 
 impl StreamableHttpConfig {
     pub fn new(url: impl Into<String>) -> Self {

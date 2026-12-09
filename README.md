@@ -71,6 +71,59 @@ checkpoint RPC when the Engine endpoint is absent. A configuration that cannot
 produce a non-empty current Engine endpoint fails worker startup with an
 actionable error.
 
+## Telemetry export
+
+Workers export logs, traces and metrics over OTLP gRPC only when
+`OTEL_EXPORTER_OTLP_ENDPOINT` names a collector. With it unset, nothing leaves
+the worker, and the worker logs one warning at startup saying so. Workers that
+AGNT5 runs and `agnt5 dev` set it for you.
+
+Only the generic `OTEL_EXPORTER_OTLP_ENDPOINT` turns export on. The per-signal
+variables (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `..._LOGS_ENDPOINT`,
+`..._METRICS_ENDPOINT`) don't, even when set on their own.
+
+An `https://` endpoint is reached over TLS, verified against the Mozilla root
+certificates bundled with the SDK; the operating system's certificate store is
+not used. Set `OTEL_SDK_DISABLED=true` to turn export off even when an endpoint
+is set.
+
+## MCP stdio servers
+
+An MCP stdio server is often a third-party program, so it does not inherit the
+worker's environment, which holds AGNT5 and model provider keys. It gets only
+`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` (on Windows, `APPDATA`,
+`HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `PATH`, `PROCESSOR_ARCHITECTURE`,
+`PROGRAMFILES`, `SYSTEMDRIVE`, `SYSTEMROOT`, `TEMP`, `USERNAME` and
+`USERPROFILE`), plus the variables in the server's `env`. This is the list the
+official MCP SDKs pass on.
+
+Everything else no longer reaches the server, including:
+
+- proxy and certificate settings: `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`,
+  `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`;
+- `TMPDIR`, `LANG` and `LC_*`;
+- keys a server used to pick up implicitly, such as `GITHUB_TOKEN`.
+
+Pass what a server needs in its `env`. To pass the whole worker environment
+on purpose, as before, spread it in:
+
+```python
+client.add_stdio_server("github", "npx", ["-y", "@modelcontextprotocol/server-github"],
+                        env={**os.environ, "GITHUB_TOKEN": token})
+```
+
+```typescript
+client.addServer("github", {
+  command: "npx",
+  args: ["-y", "@modelcontextprotocol/server-github"],
+  env: { ...process.env, GITHUB_TOKEN: token },
+});
+```
+
+If a server exits before it answers, its last 20 stderr lines are logged at
+warn under the `agnt5::mcp` target, which is usually where a missing variable
+shows up.
+
 ## Repository boundaries
 
 This repository owns the language-neutral SDK runtime contracts and their Rust

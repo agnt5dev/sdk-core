@@ -59,7 +59,9 @@ log = "0.4"
 # OpenTelemetry - with OTLP exporter for traces and logs
 opentelemetry = "0.30"
 opentelemetry_sdk = { version = "0.30", features = ["rt-tokio", "logs", "metrics"] }
-opentelemetry-otlp = { version = "0.30", features = ["trace", "logs", "metrics", "grpc-tonic"] }
+# `tls-webpki-roots` lets the exporter talk to https collectors. Without it the
+# exporter's own tonic has no TLS and sends plaintext even to an https URL.
+opentelemetry-otlp = { version = "0.30", features = ["trace", "logs", "metrics", "grpc-tonic", "tls-webpki-roots"] }
 opentelemetry-appender-tracing = "0.30"
 tracing-opentelemetry = "0.31"
 

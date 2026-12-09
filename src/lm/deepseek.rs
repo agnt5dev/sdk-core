@@ -16,11 +16,13 @@ const MODEL_PREFIX: &str = "deepseek";
 ///
 /// DeepSeek offers high-performance language models with exceptional cost/performance ratio.
 /// Notable models include DeepSeek-V3 and DeepSeek-R1 (reasoning model).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DeepSeekConfig {
     pub api_key: String,
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(DeepSeekConfig { base_url } secret { api_key });
 
 impl DeepSeekConfig {
     pub fn new(api_key: impl Into<String>) -> Self {
