@@ -1899,6 +1899,26 @@ message ActivationUsage {
   int64 cached_tokens = 7;
 }
 
+// ModelCallBounds is the most one model call can cost, which the runtime
+// reserves against the run's cost cap before the call runs.
+message ModelCallBounds {
+  string provider = 1;
+  string model = 2;
+  // The output-token limit the worker will send. 0 when it leaves the
+  // limit to the provider.
+  uint32 max_output_tokens = 3;
+  // UTF-8 bytes of the messages, system prompt and tool schemas sent.
+  uint64 input_bytes = 4;
+}
+
+// ActivationSpendReceipt is the reservation an EXECUTE decision holds for a
+// model call on a capped run.
+message ActivationSpendReceipt {
+  // The output-token limit the worker must send to the provider.
+  uint32 max_output_tokens = 1;
+  int64 reservation_micros = 2;
+}
+
 // ActivationEvidence contains bounded diagnostic evidence for an accepted outcome.
 message ActivationEvidence {
   string evidence_type = 1;
@@ -1945,6 +1965,9 @@ message BeginActivationRequest {
   // the runtime then requires approval whatever the agent's registration says,
   // and refuses the begin on a run the policy doesn't decide.
   bool requires_confirmation = 16;
+  // Set on MODEL begins. A run with a cost cap refuses a MODEL begin without
+  // it, since the runtime can't reserve a call whose cost it can't bound.
+  ModelCallBounds model_bounds = 17;
 }
 
 // ActivationConflictReceipt describes deterministic-key reuse with new semantics.
@@ -2000,6 +2023,9 @@ message BeginActivationResponse {
   ActivationApprovalReceipt approval = 10;
   // Set only for BEGIN_ACTIVATION_OUTCOME_DENIED.
   ActivationPolicyReceipt policy = 11;
+  // Set only for BEGIN_ACTIVATION_OUTCOME_EXECUTE of a MODEL begin on a run
+  // with a cost cap.
+  ActivationSpendReceipt spend = 12;
 }
 
 // CompleteActivationRequest commits one fenced logical completion.
@@ -2040,6 +2066,9 @@ message FailActivationRequest {
   repeated ActivationEvidence evidence = 10;
   // Wall-clock duration of the failed attempt as measured by the worker.
   int64 latency_ms = 11;
+  // What a failed model call billed, when the provider reported it, so the
+  // run's spend counts it.
+  ActivationUsage usage = 12;
 }
 
 // FailActivationResponse acknowledges the canonical failure decision.

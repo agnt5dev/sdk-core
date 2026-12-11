@@ -104,6 +104,25 @@ pub(crate) fn claude_default_max_tokens(model: &str) -> u32 {
     }
 }
 
+/// The output-token limit sdk-core sends to a provider when the caller sets
+/// none, or `None` where it sends no limit and leaves it to the provider.
+///
+/// `provider` is the provider name, as in `anthropic/claude-opus-5`, and is
+/// matched without regard to case. `model` is the model id the call is made
+/// with, with or without its provider prefix. A worker reports this limit as
+/// a model call's bound, so it must be what the provider is really sent: the
+/// Anthropic and Bedrock providers read their defaults from the same helpers.
+pub fn default_max_output_tokens(provider: &str, model: &str) -> Option<u32> {
+    let provider = provider.trim();
+    if provider.eq_ignore_ascii_case("anthropic") {
+        Some(claude_default_max_tokens(model))
+    } else if provider.eq_ignore_ascii_case("bedrock") {
+        super::bedrock::default_max_tokens(model)
+    } else {
+        None
+    }
+}
+
 /// Whether a model accepts a file of a given media type in a user message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaSupport {
@@ -383,6 +402,66 @@ mod tests {
             );
         }
         assert!(!claude_rejects_sampling_params("gpt-6-luna"));
+    }
+
+    #[test]
+    fn default_max_output_tokens_matches_what_providers_send() {
+        // Claude models that reject sampling think by default and get room.
+        assert_eq!(
+            default_max_output_tokens("anthropic", "claude-opus-5"),
+            Some(16_384)
+        );
+        assert_eq!(
+            default_max_output_tokens("Anthropic", "anthropic/claude-sonnet-5"),
+            Some(16_384)
+        );
+        assert_eq!(
+            default_max_output_tokens("anthropic", "claude-haiku-4-5"),
+            Some(4_096)
+        );
+        assert_eq!(
+            default_max_output_tokens("anthropic", "claude-3-5-sonnet-20241022"),
+            Some(4_096)
+        );
+
+        // Bedrock Claude follows the Anthropic API, with or without the
+        // `bedrock/<region>/` prefix.
+        assert_eq!(
+            default_max_output_tokens(
+                "bedrock",
+                "bedrock/us-east-1/us.anthropic.claude-opus-4-7-20260115-v1:0"
+            ),
+            Some(16_384)
+        );
+        assert_eq!(
+            default_max_output_tokens("BEDROCK", "anthropic.claude-3-5-sonnet-20240620-v1:0"),
+            Some(4_096)
+        );
+        // Other Bedrock families get Bedrock's fixed default, and a family
+        // Bedrock calls refuse has none.
+        assert_eq!(
+            default_max_output_tokens(
+                "bedrock",
+                "bedrock/us-west-2/meta.llama3-1-70b-instruct-v1:0"
+            ),
+            Some(1_024)
+        );
+        assert_eq!(
+            default_max_output_tokens("bedrock", "bedrock/mistral.mistral-large-2407-v1:0"),
+            Some(1_024)
+        );
+        assert_eq!(
+            default_max_output_tokens("bedrock", "bedrock/us-east-1/us.unknown.model-v1:0"),
+            None
+        );
+
+        // Providers that leave the limit to the model's own default.
+        assert_eq!(default_max_output_tokens("openai", "gpt-5"), None);
+        assert_eq!(default_max_output_tokens("google", "gemini-2.5-pro"), None);
+        assert_eq!(
+            default_max_output_tokens("openrouter", "anthropic/claude-opus-5"),
+            None
+        );
     }
 
     #[test]
