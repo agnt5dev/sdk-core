@@ -7,6 +7,15 @@
 - `Worker::set_instance_cron`, `Worker::cancel_instance_cron` and `Worker::list_instance_crons` set, cancel and list recurring crons by key on the agent instance a run belongs to, through the Engine's new `SetInstanceCron`, `CancelInstanceCron` and `ListInstanceCrons` RPCs. They send the run's lease authority as the timer calls do, and a retry of the same step answers what the first set or cancel decided. `instance_crons::InstanceCronInfo` is a cron as the runtime answered it, with its next occurrence and last fire in nanoseconds since the epoch.
 - A set answers `InstanceCronSetOutcome`: `Set`, `Unchanged`, or a refusal with what the runtime said, `Invalid { reason }`, `LimitReached { limit }` or `TooLarge { size_bytes, limit_bytes }`. Refusals are outcomes, not errors, so a binding can record them as the step's result and refuse the same way on replay. A cancel answers `InstanceCronCancelOutcome`: `Cancelled`, `AlreadyCancelled` or `NotFound`. Both enums are `#[non_exhaustive]`.
 - A runtime with instance crons off answers `ErrorCode::InstanceCronsNotEnabled`. Other refusals arrive as the new `SdkError::InstanceCron` variant, with the runtime's `tonic::Status` as its `source()`.
+- `Worker::send_instance_message` sends a message from an agent instance's run, through the engine's new `SendInstanceMessage` RPC, with the run's lease authority. It answers `InstanceMessageOutcome::Sent` with the message id, `queued` status, recipient and thread once the message is recorded, or `InstanceMessageOutcome::Refused` with the runtime's code and reason; a refusal is an answer, not an error. A transient status retries the exact request, so a lost answer never records a second message.
+- `ErrorCode::InstanceSendNotEnabled`, for a runtime that has instance sends off or predates them, and `SdkError::InstanceMessage` for a send that failed.
+- Durable state for agent instances. `Worker::change_instance_state`, `read_instance_state`, `keep_instance_state_reads` and `instance_state_history` call the Engine's new instance-state RPCs as a run of the instance.
+- Each call carries the run's lease authority, so the runtime takes it only from the attempt that holds the run.
+- A transient status is retried with the exact request. The runtime names a change from the run and its step key, so a retry returns the first result.
+- A conflict or a refusal is not an error: it is the change's `ChangeOutcome`, with the runtime's reason.
+- A runtime that doesn't serve state for the run answers `ErrorCode::InstanceStateNotEnabled`, and a refused request is `SdkError::InstanceState`.
+- The bindings' types are in the `instance_state` module. `instance_state::MAX_KEPT_READS_BYTES` is the runtime's 1 MiB cap on the kept reads one request carries, so bindings batch reads against one value.
+- `StateOp`, `Expect`, `ReadSelector` and `ChangeOutcome` are `#[non_exhaustive]`: a binding builds their variants as usual, and a match on one needs a `_` arm.
 
 ### Security
 
@@ -21,8 +30,10 @@
 
 ### Upgrade
 
-- Release this as 0.6.0, not a patch: `ErrorCode` gains `InstanceCronsNotEnabled`, so a `match` on `ErrorCode` that names every code needs an arm for it.
+- `ErrorCode` gains `InstanceCronsNotEnabled` and `SdkError` gains `InstanceCron`, so an exhaustive match on either needs a new arm, as for instance state.
+- `ErrorCode` gains `InstanceStateNotEnabled` and `SdkError` gains `InstanceState`, so an exhaustive match on either needs a new arm. `SdkError` is `#[non_exhaustive]`, so outside this crate its `_` arm already catches the new variant, and `code()` there says what it is.
 - Python and TypeScript native bindings must adopt this core in their own patch releases. MCP stdio servers that relied on inherited environment variables need those variables passed in `env`.
+- `ErrorCode` has a new variant. A binding that matches it exhaustively needs an arm for it.
 
 ## 0.5.0 - 2026-12-04
 

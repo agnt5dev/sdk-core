@@ -69,6 +69,15 @@ pub enum ErrorCode {
     /// the runtime predates it. Callers may fall back to an older path.
     InstanceTimersNotEnabled,
 
+    // Agent instance messages
+    /// The runtime doesn't offer sends from an instance's run: the feature is
+    /// off there, or the runtime predates it. Callers may fall back to an
+    /// older path.
+    InstanceSendNotEnabled,
+    // Agent instance state
+    /// The runtime doesn't serve durable state for this run: it isn't
+    /// stamped durable, or the runtime predates instance state.
+    InstanceStateNotEnabled,
     // Agent instance crons
     /// The runtime doesn't offer crons on an instance: the feature is off
     /// there, or the runtime predates it.
@@ -229,6 +238,30 @@ pub enum SdkError {
         source: Option<Box<tonic::Status>>,
     },
 
+    /// A refused instance-state RPC. A conflict or a rule's refusal is not
+    /// an error: it is the change's outcome.
+    #[error("Instance state error ({code:?}): {message}")]
+    InstanceState {
+        message: String,
+        code: ErrorCode,
+        /// The runtime's answer, when the refusal came from it.
+        #[source]
+        source: Option<Box<tonic::Status>>,
+    },
+
+    /// A send from an instance's run that failed. A refusal is not an error:
+    /// it is the send's outcome.
+    #[error("Instance message error ({code:?}): {message}")]
+    InstanceMessage {
+        message: String,
+        code: ErrorCode,
+        /// The runtime's answer, when the failure came from it.
+        #[source]
+        source: Option<Box<tonic::Status>>,
+    },
+
+    /// A refused instance-cron RPC. A refused expression, the cron limit and
+    /// content over it are not errors: they are the set's outcome.
     #[error("Instance cron error ({code:?}): {message}")]
     InstanceCron {
         message: String,
@@ -270,8 +303,10 @@ impl SdkError {
                 _ => ErrorCode::InvalidInput,
             },
             Self::Sandbox { code, .. } => *code,
-            Self::InstanceTimer { code, .. } => *code,
-            Self::InstanceCron { code, .. } => *code,
+            Self::InstanceTimer { code, .. }
+            | Self::InstanceState { code, .. }
+            | Self::InstanceMessage { code, .. }
+            | Self::InstanceCron { code, .. } => *code,
             Self::InvalidDataContent { .. } => ErrorCode::InvalidDataContent,
             Self::UnsupportedFunctionality { .. } => ErrorCode::UnsupportedFunctionality,
             Self::FileTooLarge { .. } => ErrorCode::FileTooLarge,
@@ -351,17 +386,14 @@ impl SdkError {
                 _ => RetryHint::NotRetryable,
             },
 
-            // Setting a timer is idempotent per step, so a transient refusal
-            // can be tried again; every other refusal is final.
-            Self::InstanceTimer { code, .. } => match code {
-                ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
-                _ => RetryHint::NotRetryable,
-            },
-
-            // A set or cancel answers a repeated step with its first result,
-            // and a list only reads, so a transient refusal can be tried
-            // again; every other refusal is final.
-            Self::InstanceCron { code, .. } => match code {
+            // A timer, a state change, a send or a cron set or cancel is
+            // named by its step, and a read or a list waits for nothing it
+            // could change, so each can be sent again after a transient
+            // refusal; every other refusal is final.
+            Self::InstanceTimer { code, .. }
+            | Self::InstanceState { code, .. }
+            | Self::InstanceMessage { code, .. }
+            | Self::InstanceCron { code, .. } => match code {
                 ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
                 _ => RetryHint::NotRetryable,
             },
@@ -374,6 +406,24 @@ impl SdkError {
             self.retry_hint(),
             RetryHint::Retryable | RetryHint::RetryableWithBackoff
         )
+    }
+}
+
+/// The code for a refused RPC a run sends about its own agent instance, a
+/// timer or a state request. `not_enabled` is the feature's code for a
+/// runtime that doesn't serve the RPC to this run.
+pub(crate) fn instance_rpc_code(status: &tonic::Status, not_enabled: ErrorCode) -> ErrorCode {
+    match status.code() {
+        tonic::Code::Unimplemented => not_enabled,
+        tonic::Code::InvalidArgument => ErrorCode::InvalidInput,
+        // The run's lease moved on: this attempt no longer speaks for it.
+        tonic::Code::FailedPrecondition => ErrorCode::StaleAuthority,
+        tonic::Code::ResourceExhausted => ErrorCode::ResourceExhausted,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => ErrorCode::ServiceUnavailable,
+        // A missing timer, a conflict or a rule's refusal is an outcome, not
+        // a status. Anything else, such as NotFound from a request routed to
+        // the wrong node, is a fault the caller's arguments can't fix.
+        _ => ErrorCode::InternalError,
     }
 }
 

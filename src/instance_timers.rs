@@ -8,7 +8,7 @@
 //! what the language bindings see; the generated protobuf types stay behind
 //! them.
 
-use crate::error::{ErrorCode, SdkError};
+use crate::error::{instance_rpc_code, ErrorCode, SdkError};
 use crate::pb;
 
 /// A timer on an agent instance, as the runtime answered it.
@@ -130,19 +130,8 @@ impl TryFrom<pb::CancelInstanceTimerResponse> for InstanceTimerCancel {
 /// Turn a refused instance-timer RPC into a typed error. Callers branch on
 /// [`SdkError::code`], never on the message.
 pub(crate) fn instance_timer_status_error(operation: &str, status: tonic::Status) -> SdkError {
-    let code = match status.code() {
-        // The runtime has instance timer keys off, or predates them.
-        tonic::Code::Unimplemented => ErrorCode::InstanceTimersNotEnabled,
-        tonic::Code::InvalidArgument => ErrorCode::InvalidInput,
-        // The run's lease moved on: this attempt no longer speaks for it.
-        tonic::Code::FailedPrecondition => ErrorCode::StaleAuthority,
-        tonic::Code::ResourceExhausted => ErrorCode::ResourceExhausted,
-        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => ErrorCode::ServiceUnavailable,
-        // The runtime answers neither RPC with NotFound: a missing timer is
-        // an outcome, not a refusal. One that arrives is a routing fault, not
-        // something the caller's key or thread can fix.
-        _ => ErrorCode::InternalError,
-    };
+    // The runtime has instance timer keys off, or predates them.
+    let code = instance_rpc_code(&status, ErrorCode::InstanceTimersNotEnabled);
     SdkError::InstanceTimer {
         message: format!("{operation} failed: {}", status.message()),
         code,

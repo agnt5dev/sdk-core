@@ -3848,10 +3848,11 @@ impl Worker {
         Ok(Some(client))
     }
 
-    /// Authority and routing for an instance timer or cron request from `run_id`:
-    /// the run's lease fields as the worker holds them, which the caller's
-    /// metadata cannot replace, and the project the request belongs to.
-    fn instance_authority(
+    /// Authority and routing for a request `run_id` makes about its own agent
+    /// instance, a timer, cron, message or state request: the run's lease fields as the
+    /// worker holds them, which the caller's metadata cannot replace, and the
+    /// project the request belongs to.
+    fn instance_run_authority(
         &self,
         run_id: &str,
         metadata: HashMap<String, String>,
@@ -3885,13 +3886,8 @@ impl Worker {
         metadata: HashMap<String, String>,
         request: crate::instance_timers::SetInstanceTimer,
     ) -> Result<crate::instance_timers::InstanceTimerInfo> {
-        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
-        let Some(mut engine) = self.ensure_engine_client().await? else {
-            return Err(SdkError::Unavailable {
-                message: "no Engine client for instance timers".into(),
-                service: Some("engine".into()),
-            });
-        };
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        let mut engine = self.instance_engine("instance timers").await?;
         let timer = engine
             .set_instance_timer(crate::pb::SetInstanceTimerRequest {
                 project_id,
@@ -3923,13 +3919,8 @@ impl Worker {
         key: String,
         step_key: String,
     ) -> Result<crate::instance_timers::InstanceTimerCancel> {
-        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
-        let Some(mut engine) = self.ensure_engine_client().await? else {
-            return Err(SdkError::Unavailable {
-                message: "no Engine client for instance timers".into(),
-                service: Some("engine".into()),
-            });
-        };
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        let mut engine = self.instance_engine("instance timers").await?;
         engine
             .cancel_instance_timer(crate::pb::CancelInstanceTimerRequest {
                 project_id,
@@ -3942,12 +3933,48 @@ impl Worker {
             .try_into()
     }
 
-    /// The Engine client for an instance-cron request, or why there is none.
-    async fn instance_cron_engine(&self) -> Result<EngineClient> {
+    /// Send a message from the agent instance of `run_id`, as that run.
+    ///
+    /// `metadata` is the run's dispatch metadata; the worker adds its own
+    /// lease authority, so the runtime records the message only from the
+    /// attempt that currently holds the run. A refusal comes back as
+    /// [`InstanceMessageOutcome::Refused`], not as an error.
+    ///
+    /// [`InstanceMessageOutcome::Refused`]: crate::instance_messages::InstanceMessageOutcome::Refused
+    pub async fn send_instance_message(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        request: crate::instance_messages::SendInstanceMessage,
+    ) -> Result<crate::instance_messages::InstanceMessageOutcome> {
+        // The lease fields the worker holds, which the caller's metadata
+        // cannot replace.
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        self.instance_engine("instance messages")
+            .await?
+            .send_instance_message(crate::pb::SendInstanceMessageRequest {
+                project_id,
+                run_id,
+                metadata,
+                text: request.text,
+                to: request.to.unwrap_or_default(),
+                key: request.key.unwrap_or_default(),
+                step_key: request.step_key,
+            })
+            .await?
+            .try_into()
+    }
+
+    /// The Engine client for a request about a run's own agent instance, or
+    /// the error a binding sees when the worker has none. `feature` names
+    /// what needed it, for the message.
+    async fn instance_engine(&self, feature: &str) -> Result<EngineClient> {
         self.ensure_engine_client()
             .await?
             .ok_or_else(|| SdkError::Unavailable {
-                message: "no Engine client for instance crons".into(),
+                message: format!(
+                    "this worker has no connection to the Engine service, which serves {feature}"
+                ),
                 service: Some("engine".into()),
             })
     }
@@ -3975,8 +4002,8 @@ impl Worker {
         metadata: HashMap<String, String>,
         request: crate::instance_crons::SetInstanceCron,
     ) -> Result<crate::instance_crons::InstanceCronSet> {
-        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
-        let mut engine = self.instance_cron_engine().await?;
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        let mut engine = self.instance_engine("instance crons").await?;
         engine
             .set_instance_cron(crate::pb::SetInstanceCronRequest {
                 project_id,
@@ -4014,8 +4041,8 @@ impl Worker {
         key: String,
         step_key: String,
     ) -> Result<crate::instance_crons::InstanceCronCancel> {
-        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
-        let mut engine = self.instance_cron_engine().await?;
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        let mut engine = self.instance_engine("instance crons").await?;
         engine
             .cancel_instance_cron(crate::pb::CancelInstanceCronRequest {
                 project_id,
@@ -4045,8 +4072,8 @@ impl Worker {
         run_id: String,
         metadata: HashMap<String, String>,
     ) -> Result<Vec<crate::instance_crons::InstanceCronInfo>> {
-        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
-        let mut engine = self.instance_cron_engine().await?;
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        let mut engine = self.instance_engine("instance crons").await?;
         let response = engine
             .list_instance_crons(crate::pb::ListInstanceCronsRequest {
                 project_id,
@@ -4055,6 +4082,149 @@ impl Worker {
             })
             .await?;
         Ok(response.crons.into_iter().map(Into::into).collect())
+    }
+
+    /// Change a value of the agent instance of `run_id`, as that run.
+    ///
+    /// `metadata` is the run's dispatch metadata; the worker adds its own
+    /// lease authority, so the runtime accepts the change only from the
+    /// attempt that currently holds the run. A durable change is written to
+    /// the instance's journal before this returns. A conflict or a refusal
+    /// comes back as the result's outcome, with the runtime's reason, not as
+    /// an error. The worker retries the exact request on a transient status;
+    /// the runtime names the change from the run and its step key, so a retry
+    /// returns the first result.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::InstanceState`], whose `code()` says why:
+    ///
+    /// - `InstanceStateNotEnabled` when the runtime doesn't serve state for
+    ///   this run, or predates it.
+    /// - `StaleAuthority` when the run's lease has moved to another attempt.
+    /// - `InvalidInput` for a request the runtime can't take, such as a value
+    ///   that isn't JSON, or kept reads past
+    ///   [`MAX_KEPT_READS_BYTES`](crate::instance_state::MAX_KEPT_READS_BYTES).
+    /// - `ServiceUnavailable`, which is retryable, when the runtime stays
+    ///   unavailable after the worker's own retries.
+    ///
+    /// Before anything is sent, [`SdkError::Unavailable`] when the worker has
+    /// no Engine client, and [`SdkError::Internal`] when the run's execution
+    /// authority was revoked on this worker.
+    pub async fn change_instance_state(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        change: crate::instance_state::ChangeInstanceState,
+    ) -> Result<crate::instance_state::InstanceStateChangeResult> {
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        let mut engine = self.instance_engine("instance state").await?;
+        engine
+            .change_instance_state(change.into_request(project_id, run_id, metadata))
+            .await?
+            .try_into()
+    }
+
+    /// Read the state of the agent instance of `run_id`, as that run: its
+    /// durable values and the run's ephemeral ones. The read waits until the
+    /// runtime has applied the run's own changes through `read.min_offset`.
+    /// A read the run has kept answers its kept result, so a later attempt
+    /// of the run sees what the first one did.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::InstanceState`], whose `code()` says why:
+    ///
+    /// - `InstanceStateNotEnabled` when the runtime doesn't serve state for
+    ///   this run, or predates it.
+    /// - `StaleAuthority` when the run's lease has moved to another attempt.
+    /// - `InvalidInput` for a request the runtime can't take.
+    /// - `ServiceUnavailable`, which is retryable, when the runtime stays
+    ///   unavailable after the worker's own retries.
+    ///
+    /// Before anything is sent, [`SdkError::Unavailable`] when the worker has
+    /// no Engine client, and [`SdkError::Internal`] when the run's execution
+    /// authority was revoked on this worker.
+    pub async fn read_instance_state(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        read: crate::instance_state::ReadInstanceState,
+    ) -> Result<crate::instance_state::InstanceStateRead> {
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        let mut engine = self.instance_engine("instance state").await?;
+        let response = engine
+            .read_instance_state(read.into_request(project_id, run_id, metadata))
+            .await?;
+        Ok(response.into())
+    }
+
+    /// Keep reads `run_id` made that no change carried, so a later attempt
+    /// of the run reads what this one did. The reads are written to the
+    /// instance's journal before this returns. Returns the record's offset,
+    /// or 0 when `reads` is empty and nothing was written.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::InstanceState`], whose `code()` says why:
+    ///
+    /// - `InstanceStateNotEnabled` when the runtime doesn't serve state for
+    ///   this run, or predates it.
+    /// - `StaleAuthority` when the run's lease has moved to another attempt.
+    /// - `InvalidInput` for a request the runtime can't take, such as a batch
+    ///   past
+    ///   [`MAX_KEPT_READS_BYTES`](crate::instance_state::MAX_KEPT_READS_BYTES).
+    /// - `ServiceUnavailable`, which is retryable, when the runtime stays
+    ///   unavailable after the worker's own retries.
+    ///
+    /// Before anything is sent, [`SdkError::Unavailable`] when the worker has
+    /// no Engine client, and [`SdkError::Internal`] when the run's execution
+    /// authority was revoked on this worker.
+    pub async fn keep_instance_state_reads(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        reads: Vec<crate::instance_state::KeptRead>,
+    ) -> Result<u64> {
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        let mut engine = self.instance_engine("instance state").await?;
+        let response = engine
+            .keep_instance_state_reads(crate::instance_state::keep_reads_request(
+                reads, project_id, run_id, metadata,
+            ))
+            .await?;
+        Ok(response.offset)
+    }
+
+    /// The change log of the agent instance of `run_id`, newest first, as
+    /// that run. It lists what changed and who changed it, not the values.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::InstanceState`], whose `code()` says why:
+    ///
+    /// - `InstanceStateNotEnabled` when the runtime doesn't serve state for
+    ///   this run, or predates it.
+    /// - `StaleAuthority` when the run's lease has moved to another attempt.
+    /// - `InvalidInput` for a request the runtime can't take.
+    /// - `ServiceUnavailable`, which is retryable, when the runtime stays
+    ///   unavailable after the worker's own retries.
+    ///
+    /// Before anything is sent, [`SdkError::Unavailable`] when the worker has
+    /// no Engine client, and [`SdkError::Internal`] when the run's execution
+    /// authority was revoked on this worker.
+    pub async fn instance_state_history(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        query: crate::instance_state::InstanceStateHistoryQuery,
+    ) -> Result<crate::instance_state::InstanceStateHistory> {
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        let mut engine = self.instance_engine("instance state").await?;
+        let response = engine
+            .instance_state_history(query.into_request(project_id, run_id, metadata))
+            .await?;
+        Ok(response.into())
     }
 
     fn start_push_lease_renewal(
@@ -9322,6 +9492,10 @@ mod pull_shutdown_tests;
 #[cfg(test)]
 #[path = "worker_instance_timer_tests.rs"]
 mod instance_timer_tests;
+
+#[cfg(test)]
+#[path = "worker_instance_state_tests.rs"]
+mod instance_state_tests;
 
 #[cfg(test)]
 #[path = "worker_instance_cron_tests.rs"]
