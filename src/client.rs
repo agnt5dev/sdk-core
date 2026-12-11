@@ -1847,6 +1847,54 @@ impl EngineClient {
         .await
     }
 
+    /// Set a cron on the agent instance that owns `request.run_id`, or
+    /// replace the one with `request.key`. The runtime keeps one set per
+    /// step, so retrying the exact request after a lost answer returns what
+    /// the first set decided, refusals included.
+    pub async fn set_instance_cron(
+        &mut self,
+        request: crate::pb::SetInstanceCronRequest,
+    ) -> Result<crate::pb::SetInstanceCronResponse> {
+        self.instance_call(
+            "SetInstanceCron",
+            request,
+            crate::instance_crons::instance_cron_status_error,
+            |client, request| Box::pin(async move { client.set_instance_cron(request).await }),
+        )
+        .await
+    }
+
+    /// Cancel the cron with `request.key` on the agent instance that owns
+    /// `request.run_id`. Retrying the exact request after a lost answer
+    /// returns what the first cancel found.
+    pub async fn cancel_instance_cron(
+        &mut self,
+        request: crate::pb::CancelInstanceCronRequest,
+    ) -> Result<crate::pb::CancelInstanceCronResponse> {
+        self.instance_call(
+            "CancelInstanceCron",
+            request,
+            crate::instance_crons::instance_cron_status_error,
+            |client, request| Box::pin(async move { client.cancel_instance_cron(request).await }),
+        )
+        .await
+    }
+
+    /// List the active crons of the agent instance that owns
+    /// `request.run_id`. It only reads, so a retry is always safe.
+    pub async fn list_instance_crons(
+        &mut self,
+        request: crate::pb::ListInstanceCronsRequest,
+    ) -> Result<crate::pb::ListInstanceCronsResponse> {
+        self.instance_call(
+            "ListInstanceCrons",
+            request,
+            crate::instance_crons::instance_cron_status_error,
+            |client, request| Box::pin(async move { client.list_instance_crons(request).await }),
+        )
+        .await
+    }
+
     /// Send a message from the agent instance that owns `request.run_id`.
     ///
     /// The runtime names the message from the run and the step, so retrying

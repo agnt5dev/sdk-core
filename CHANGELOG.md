@@ -4,6 +4,9 @@
 
 ### Added
 
+- `Worker::set_instance_cron`, `Worker::cancel_instance_cron` and `Worker::list_instance_crons` set, cancel and list recurring crons by key on the agent instance a run belongs to, through the Engine's new `SetInstanceCron`, `CancelInstanceCron` and `ListInstanceCrons` RPCs. They send the run's lease authority as the timer calls do, and a retry of the same step answers what the first set or cancel decided. `instance_crons::InstanceCronInfo` is a cron as the runtime answered it, with its next occurrence and last fire in nanoseconds since the epoch.
+- A set answers `InstanceCronSetOutcome`: `Set`, `Unchanged`, or a refusal with what the runtime said, `Invalid { reason }`, `LimitReached { limit }` or `TooLarge { size_bytes, limit_bytes }`. Refusals are outcomes, not errors, so a binding can record them as the step's result and refuse the same way on replay. A cancel answers `InstanceCronCancelOutcome`: `Cancelled`, `AlreadyCancelled` or `NotFound`. Both enums are `#[non_exhaustive]`.
+- A runtime with instance crons off answers `ErrorCode::InstanceCronsNotEnabled`. Other refusals arrive as the new `SdkError::InstanceCron` variant, with the runtime's `tonic::Status` as its `source()`.
 - `Worker::send_instance_message` sends a message from an agent instance's run, through the engine's new `SendInstanceMessage` RPC, with the run's lease authority. It answers `InstanceMessageOutcome::Sent` with the message id, `queued` status, recipient and thread once the message is recorded, or `InstanceMessageOutcome::Refused` with the runtime's code and reason; a refusal is an answer, not an error. A transient status retries the exact request, so a lost answer never records a second message.
 - `ErrorCode::InstanceSendNotEnabled`, for a runtime that has instance sends off or predates them, and `SdkError::InstanceMessage` for a send that failed.
 - Durable state for agent instances. `Worker::change_instance_state`, `read_instance_state`, `keep_instance_state_reads` and `instance_state_history` call the Engine's new instance-state RPCs as a run of the instance.
@@ -27,6 +30,7 @@
 
 ### Upgrade
 
+- `ErrorCode` gains `InstanceCronsNotEnabled` and `SdkError` gains `InstanceCron`, so an exhaustive match on either needs a new arm, as for instance state.
 - `ErrorCode` gains `InstanceStateNotEnabled` and `SdkError` gains `InstanceState`, so an exhaustive match on either needs a new arm. `SdkError` is `#[non_exhaustive]`, so outside this crate its `_` arm already catches the new variant, and `code()` there says what it is.
 - Python and TypeScript native bindings must adopt this core in their own patch releases. MCP stdio servers that relied on inherited environment variables need those variables passed in `env`.
 - `ErrorCode` has a new variant. A binding that matches it exhaustively needs an arm for it.

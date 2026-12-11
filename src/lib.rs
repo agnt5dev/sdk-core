@@ -9,6 +9,7 @@ pub mod error;
 pub mod eval;
 pub mod external_worker_identity;
 mod hosted_worker_identity;
+pub mod instance_crons;
 pub mod instance_messages;
 pub mod instance_state;
 pub mod instance_timers;
