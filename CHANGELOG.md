@@ -21,6 +21,7 @@
 
 ### Upgrade
 
+- Release this as 0.6.0, not a patch: `ErrorCode` gains `InstanceCronsNotEnabled`, so a `match` on `ErrorCode` that names every code needs an arm for it.
 - Python and TypeScript native bindings must adopt this core in their own patch releases. MCP stdio servers that relied on inherited environment variables need those variables passed in `env`.
 
 ## 0.5.0 - 2026-12-04

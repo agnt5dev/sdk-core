@@ -14,6 +14,7 @@ use crate::pb;
 /// A cron on an agent instance, as the runtime answered it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceCronInfo {
+    /// The cron's key within the instance.
     pub key: String,
     /// Five fields: minute, hour, day of month, month and day of week.
     pub cron: String,
@@ -35,6 +36,7 @@ pub struct InstanceCronInfo {
     pub last_fired_ns: Option<i64>,
     /// The run that set it; `None` when the customer's backend set it.
     pub set_by_run_id: Option<String>,
+    /// When it was set, or last replaced, in nanoseconds since the epoch.
     pub set_at_ns: i64,
     /// `active` or `cancelled`.
     pub state: String,
@@ -112,6 +114,7 @@ pub struct SetInstanceCron {
     pub content: Vec<u8>,
     /// The thread every occurrence joins; `None` starts a new one each time.
     pub thread_id: Option<String>,
+    /// What happens to occurrences that fire late.
     pub missed: MissedFire,
     /// The setting step's stable key within the run.
     pub step_key: String,
@@ -141,7 +144,9 @@ pub enum InstanceCronSetOutcome {
 /// (`None` for a refusal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceCronSet {
+    /// What the set decided.
     pub outcome: InstanceCronSetOutcome,
+    /// The cron as it now stands.
     pub cron: Option<InstanceCronInfo>,
 }
 
@@ -153,8 +158,14 @@ fn unknown_answer(message: String) -> SdkError {
     }
 }
 
-fn count(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or_default()
+/// A limit or size the runtime answered. A negative one is a broken answer,
+/// not a zero.
+fn byte_or_cron_count(field: &str, value: i64) -> Result<u64, SdkError> {
+    u64::try_from(value).map_err(|_| {
+        unknown_answer(format!(
+            "SetInstanceCron answered a negative {field} ({value})"
+        ))
+    })
 }
 
 impl TryFrom<pb::SetInstanceCronResponse> for InstanceCronSet {
@@ -169,11 +180,11 @@ impl TryFrom<pb::SetInstanceCronResponse> for InstanceCronSet {
                 reason: response.reason,
             },
             Ok(Wire::LimitReached) => InstanceCronSetOutcome::LimitReached {
-                limit: count(response.limit),
+                limit: byte_or_cron_count("limit", response.limit)?,
             },
             Ok(Wire::TooLarge) => InstanceCronSetOutcome::TooLarge {
-                size_bytes: count(response.size_bytes),
-                limit_bytes: count(response.limit_bytes),
+                size_bytes: byte_or_cron_count("size_bytes", response.size_bytes)?,
+                limit_bytes: byte_or_cron_count("limit_bytes", response.limit_bytes)?,
             },
             // An answer without an outcome can't say whether the cron is set,
             // so it must not read as either.
@@ -216,7 +227,9 @@ pub enum InstanceCronCancelOutcome {
 /// (`None` when no cron has the key).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceCronCancel {
+    /// What the cancel found.
     pub outcome: InstanceCronCancelOutcome,
+    /// The cron as it now stands.
     pub cron: Option<InstanceCronInfo>,
 }
 
@@ -437,6 +450,12 @@ mod tests {
                 ..Default::default()
             },
             set_response(pb::InstanceCronSetOutcome::Set),
+            // A negative limit or size is a broken answer, not a zero.
+            pb::SetInstanceCronResponse {
+                outcome: pb::InstanceCronSetOutcome::LimitReached as i32,
+                limit: -1,
+                ..Default::default()
+            },
         ] {
             let error = InstanceCronSet::try_from(response).unwrap_err();
             assert_eq!(error.code(), ErrorCode::InternalError);

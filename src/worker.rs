@@ -3848,10 +3848,10 @@ impl Worker {
         Ok(Some(client))
     }
 
-    /// Authority and routing for an instance-timer request from `run_id`:
+    /// Authority and routing for an instance timer or cron request from `run_id`:
     /// the run's lease fields as the worker holds them, which the caller's
     /// metadata cannot replace, and the project the request belongs to.
-    fn instance_timer_authority(
+    fn instance_authority(
         &self,
         run_id: &str,
         metadata: HashMap<String, String>,
@@ -3885,7 +3885,7 @@ impl Worker {
         metadata: HashMap<String, String>,
         request: crate::instance_timers::SetInstanceTimer,
     ) -> Result<crate::instance_timers::InstanceTimerInfo> {
-        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
         let Some(mut engine) = self.ensure_engine_client().await? else {
             return Err(SdkError::Unavailable {
                 message: "no Engine client for instance timers".into(),
@@ -3923,7 +3923,7 @@ impl Worker {
         key: String,
         step_key: String,
     ) -> Result<crate::instance_timers::InstanceTimerCancel> {
-        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
         let Some(mut engine) = self.ensure_engine_client().await? else {
             return Err(SdkError::Unavailable {
                 message: "no Engine client for instance timers".into(),
@@ -3959,13 +3959,23 @@ impl Worker {
     /// lease authority, as for [`Worker::set_instance_timer`]. A refused
     /// expression, the cron limit and content over the limit come back as
     /// the answer's outcome, not as an error.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::InstanceCron`] with
+    /// [`ErrorCode::InstanceCronsNotEnabled`](crate::error::ErrorCode::InstanceCronsNotEnabled)
+    /// when the runtime doesn't offer crons, `StaleAuthority` when the run's
+    /// lease moved on, `InvalidInput` for a request the runtime can't read
+    /// (or a run that isn't an agent instance's), `ServiceUnavailable` when
+    /// the runtime couldn't take it now, and `InternalError` for an answer
+    /// this SDK can't read.
     pub async fn set_instance_cron(
         &self,
         run_id: String,
         metadata: HashMap<String, String>,
         request: crate::instance_crons::SetInstanceCron,
     ) -> Result<crate::instance_crons::InstanceCronSet> {
-        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
         let mut engine = self.instance_cron_engine().await?;
         engine
             .set_instance_cron(crate::pb::SetInstanceCronRequest {
@@ -3987,6 +3997,16 @@ impl Worker {
     /// Cancel the cron with `key` on the agent instance of `run_id`, as that
     /// run. `step_key` is the cancelling step's stable key, which makes a
     /// retry of the same step answer what the first cancel found.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::InstanceCron`] with
+    /// [`ErrorCode::InstanceCronsNotEnabled`](crate::error::ErrorCode::InstanceCronsNotEnabled)
+    /// when the runtime doesn't offer crons, `StaleAuthority` when the run's
+    /// lease moved on, `InvalidInput` for a request the runtime can't read
+    /// (or a run that isn't an agent instance's), `ServiceUnavailable` when
+    /// the runtime couldn't take it now, and `InternalError` for an answer
+    /// this SDK can't read.
     pub async fn cancel_instance_cron(
         &self,
         run_id: String,
@@ -3994,7 +4014,7 @@ impl Worker {
         key: String,
         step_key: String,
     ) -> Result<crate::instance_crons::InstanceCronCancel> {
-        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
         let mut engine = self.instance_cron_engine().await?;
         engine
             .cancel_instance_cron(crate::pb::CancelInstanceCronRequest {
@@ -4010,12 +4030,22 @@ impl Worker {
 
     /// The active crons of the agent instance of `run_id`, by key, as that
     /// run sees them.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::InstanceCron`] with
+    /// [`ErrorCode::InstanceCronsNotEnabled`](crate::error::ErrorCode::InstanceCronsNotEnabled)
+    /// when the runtime doesn't offer crons, `StaleAuthority` when the run's
+    /// lease moved on, `InvalidInput` for a request the runtime can't read
+    /// (or a run that isn't an agent instance's), `ServiceUnavailable` when
+    /// the runtime couldn't take it now, and `InternalError` for an answer
+    /// this SDK can't read.
     pub async fn list_instance_crons(
         &self,
         run_id: String,
         metadata: HashMap<String, String>,
     ) -> Result<Vec<crate::instance_crons::InstanceCronInfo>> {
-        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let (project_id, metadata) = self.instance_authority(&run_id, metadata)?;
         let mut engine = self.instance_cron_engine().await?;
         let response = engine
             .list_instance_crons(crate::pb::ListInstanceCronsRequest {
