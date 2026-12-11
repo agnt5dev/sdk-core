@@ -68,6 +68,12 @@ pub enum ErrorCode {
     /// The runtime doesn't offer timers by key: the feature is off there, or
     /// the runtime predates it. Callers may fall back to an older path.
     InstanceTimersNotEnabled,
+
+    // Agent instance messages
+    /// The runtime doesn't offer sends from an instance's run: the feature is
+    /// off there, or the runtime predates it. Callers may fall back to an
+    /// older path.
+    InstanceSendNotEnabled,
 }
 
 /// Non-exhaustive so a new error doesn't break bindings that match on
@@ -223,6 +229,15 @@ pub enum SdkError {
         #[source]
         source: Option<Box<tonic::Status>>,
     },
+
+    #[error("Instance message error ({code:?}): {message}")]
+    InstanceMessage {
+        message: String,
+        code: ErrorCode,
+        /// The runtime's answer, when the failure came from it.
+        #[source]
+        source: Option<Box<tonic::Status>>,
+    },
 }
 
 impl SdkError {
@@ -257,6 +272,7 @@ impl SdkError {
             },
             Self::Sandbox { code, .. } => *code,
             Self::InstanceTimer { code, .. } => *code,
+            Self::InstanceMessage { code, .. } => *code,
             Self::InvalidDataContent { .. } => ErrorCode::InvalidDataContent,
             Self::UnsupportedFunctionality { .. } => ErrorCode::UnsupportedFunctionality,
             Self::FileTooLarge { .. } => ErrorCode::FileTooLarge,
@@ -339,6 +355,13 @@ impl SdkError {
             // Setting a timer is idempotent per step, so a transient refusal
             // can be tried again; every other refusal is final.
             Self::InstanceTimer { code, .. } => match code {
+                ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
+                _ => RetryHint::NotRetryable,
+            },
+
+            // A send is one message per step, so a transient failure can be
+            // tried again with the same step; every other failure is final.
+            Self::InstanceMessage { code, .. } => match code {
                 ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
                 _ => RetryHint::NotRetryable,
             },

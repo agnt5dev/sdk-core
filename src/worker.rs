@@ -3942,6 +3942,43 @@ impl Worker {
             .try_into()
     }
 
+    /// Send a message from the agent instance of `run_id`, as that run.
+    ///
+    /// `metadata` is the run's dispatch metadata; the worker adds its own
+    /// lease authority, so the runtime records the message only from the
+    /// attempt that currently holds the run. A refusal comes back as
+    /// [`InstanceMessageOutcome::Refused`], not as an error.
+    ///
+    /// [`InstanceMessageOutcome::Refused`]: crate::instance_messages::InstanceMessageOutcome::Refused
+    pub async fn send_instance_message(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        request: crate::instance_messages::SendInstanceMessage,
+    ) -> Result<crate::instance_messages::InstanceMessageOutcome> {
+        // The same authority a timer request carries: the lease fields the
+        // worker holds, which the caller's metadata cannot replace.
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let Some(mut engine) = self.ensure_engine_client().await? else {
+            return Err(SdkError::Unavailable {
+                message: "no Engine client for instance messages".into(),
+                service: Some("engine".into()),
+            });
+        };
+        engine
+            .send_instance_message(crate::pb::SendInstanceMessageRequest {
+                project_id,
+                run_id,
+                metadata,
+                text: request.text,
+                to: request.to.unwrap_or_default(),
+                key: request.key.unwrap_or_default(),
+                step_key: request.step_key,
+            })
+            .await?
+            .try_into()
+    }
+
     fn start_push_lease_renewal(
         &self,
         client: WorkerCoordinatorClient,
@@ -9207,3 +9244,7 @@ mod pull_shutdown_tests;
 #[cfg(test)]
 #[path = "worker_instance_timer_tests.rs"]
 mod instance_timer_tests;
+
+#[cfg(test)]
+#[path = "worker_instance_message_tests.rs"]
+mod instance_message_tests;

@@ -1833,6 +1833,42 @@ impl EngineClient {
         .await
     }
 
+    /// Send a message from the agent instance that owns `request.run_id`.
+    ///
+    /// The runtime names the message from the run and the step, so retrying
+    /// the exact request after a lost answer returns the message it first
+    /// recorded instead of recording a second one.
+    pub async fn send_instance_message(
+        &mut self,
+        request: crate::pb::SendInstanceMessageRequest,
+    ) -> Result<crate::pb::SendInstanceMessageResponse> {
+        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
+            match self
+                .next_client()
+                .await?
+                .send_instance_message(request.clone())
+                .await
+            {
+                Ok(response) => return Ok(response.into_inner()),
+                Err(status) if should_retry_activation_status(&status, attempt) => {
+                    debug!(
+                        attempt = attempt + 1,
+                        status = %status,
+                        "SendInstanceMessage hit a transient gRPC status; retrying the exact request"
+                    );
+                    sleep_engine_retry(attempt).await;
+                }
+                Err(status) => {
+                    return Err(crate::instance_messages::instance_message_status_error(
+                        status,
+                    ))
+                }
+            }
+        }
+        // The last attempt never retries, so the loop returns before here.
+        unreachable!("instance message retry loop always returns")
+    }
+
     /// Send an instance-timer request, retrying the exact request on a
     /// transient status: both RPCs answer a repeated step with its first
     /// result.

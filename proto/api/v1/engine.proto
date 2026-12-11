@@ -137,6 +137,15 @@ service EngineService {
   // has instance timer keys off.
   rpc CancelInstanceTimer(CancelInstanceTimerRequest) returns (CancelInstanceTimerResponse);
 
+  // --- Agent instance messages ---
+
+  // Send a message from the calling run's own agent instance, under the
+  // run's lease. Answers once the message is recorded, never waiting for a
+  // delivery. A refusal is an answer, not an error, and records nothing. A
+  // retry of the same step answers the message it first recorded. Answers
+  // UNIMPLEMENTED while the runtime has instance sends off.
+  rpc SendInstanceMessage(SendInstanceMessageRequest) returns (SendInstanceMessageResponse);
+
   // --- Jobs + Batches ---
 
   rpc GetJob(GetJobRequest) returns (GetJobResponse);
@@ -974,6 +983,49 @@ message CancelInstanceTimerResponse {
   // The timer the key named, in its state after the cancel. Unset for
   // NOT_FOUND.
   InstanceTimer timer = 2;
+}
+
+message SendInstanceMessageRequest {
+  string project_id = 1;
+  // The calling run: a run of the sending instance.
+  string run_id = 2;
+  // The worker's lease authority, as for SetInstanceTimerRequest.
+  map<string, string> metadata = 3;
+  // What the message says.
+  string text = 4;
+  // The recipient's user id. Empty sends to the instance's default
+  // recipient: a user instance's own user.
+  string to = 5;
+  // An optional name the message history shows.
+  string key = 6;
+  // The sending step's stable key within the run. A retry of the step sends
+  // the same key and gets the same message. Empty keeps the id an older SDK
+  // gets.
+  string step_key = 7;
+}
+
+// A recorded message.
+message SentInstanceMessage {
+  string message_id = 1;
+  // Always "queued": the call never waits for a delivery.
+  string status = 2;
+  string recipient = 3;
+  string thread_id = 4;
+}
+
+// Why a send was refused. Nothing is recorded for a refused send.
+message SendRefusal {
+  // A stable code, such as "waiting_limit".
+  string code = 1;
+  // One sentence saying what happened and what to do next.
+  string reason = 2;
+}
+
+message SendInstanceMessageResponse {
+  oneof outcome {
+    SentInstanceMessage sent = 1;
+    SendRefusal refused = 2;
+  }
 }
 
 // =============================================================================

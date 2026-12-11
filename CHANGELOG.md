@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Worker::send_instance_message` sends a message from an agent instance's run, through the engine's new `SendInstanceMessage` RPC, with the run's lease authority. It answers `InstanceMessageOutcome::Sent` with the message id, `queued` status, recipient and thread once the message is recorded, or `InstanceMessageOutcome::Refused` with the runtime's code and reason; a refusal is an answer, not an error. A transient status retries the exact request, so a lost answer never records a second message.
+- `ErrorCode::InstanceSendNotEnabled`, for a runtime that has instance sends off or predates them, and `SdkError::InstanceMessage` for a send that failed.
+
+### Upgrade
+
+- `ErrorCode` has a new variant. A binding that matches it exhaustively needs an arm for it.
+
 ## 0.5.0 - 2026-12-04
 
 ### Added
