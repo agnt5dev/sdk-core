@@ -1813,9 +1813,12 @@ impl EngineClient {
         &mut self,
         request: crate::pb::SetInstanceTimerRequest,
     ) -> Result<crate::pb::InstanceTimer> {
-        self.instance_timer_call("SetInstanceTimer", request, |client, request| {
-            Box::pin(async move { client.set_instance_timer(request).await })
-        })
+        self.instance_call(
+            "SetInstanceTimer",
+            request,
+            |client, request| Box::pin(async move { client.set_instance_timer(request).await }),
+            crate::instance_timers::instance_timer_status_error,
+        )
         .await
     }
 
@@ -1827,9 +1830,12 @@ impl EngineClient {
         &mut self,
         request: crate::pb::CancelInstanceTimerRequest,
     ) -> Result<crate::pb::CancelInstanceTimerResponse> {
-        self.instance_timer_call("CancelInstanceTimer", request, |client, request| {
-            Box::pin(async move { client.cancel_instance_timer(request).await })
-        })
+        self.instance_call(
+            "CancelInstanceTimer",
+            request,
+            |client, request| Box::pin(async move { client.cancel_instance_timer(request).await }),
+            crate::instance_timers::instance_timer_status_error,
+        )
         .await
     }
 
@@ -1842,41 +1848,24 @@ impl EngineClient {
         &mut self,
         request: crate::pb::SendInstanceMessageRequest,
     ) -> Result<crate::pb::SendInstanceMessageResponse> {
-        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
-            match self
-                .next_client()
-                .await?
-                .send_instance_message(request.clone())
-                .await
-            {
-                Ok(response) => return Ok(response.into_inner()),
-                Err(status) if should_retry_activation_status(&status, attempt) => {
-                    debug!(
-                        attempt = attempt + 1,
-                        status = %status,
-                        "SendInstanceMessage hit a transient gRPC status; retrying the exact request"
-                    );
-                    sleep_engine_retry(attempt).await;
-                }
-                Err(status) => {
-                    return Err(crate::instance_messages::instance_message_status_error(
-                        status,
-                    ))
-                }
-            }
-        }
-        // The last attempt never retries, so the loop returns before here.
-        unreachable!("instance message retry loop always returns")
+        self.instance_call(
+            "SendInstanceMessage",
+            request,
+            |client, request| Box::pin(async move { client.send_instance_message(request).await }),
+            |_, status| crate::instance_messages::instance_message_status_error(status),
+        )
+        .await
     }
 
-    /// Send an instance-timer request, retrying the exact request on a
-    /// transient status: both RPCs answer a repeated step with its first
-    /// result.
-    async fn instance_timer_call<Req, Resp, Call>(
+    /// Send an instance timer or message request, retrying the exact request
+    /// on a transient status: these RPCs answer a repeated step with its
+    /// first result. `error` turns any other status into the call's error.
+    async fn instance_call<Req, Resp, Call>(
         &mut self,
         operation: &'static str,
         request: Req,
         call: Call,
+        error: fn(&'static str, tonic::Status) -> crate::error::SdkError,
     ) -> Result<Resp>
     where
         Req: Clone,
@@ -1900,19 +1889,15 @@ impl EngineClient {
                         attempt = attempt + 1,
                         status = %status,
                         operation,
-                        "instance timer request hit a transient gRPC status; retrying the exact request"
+                        "instance request hit a transient gRPC status; retrying the exact request"
                     );
                     sleep_engine_retry(attempt).await;
                 }
-                Err(status) => {
-                    return Err(crate::instance_timers::instance_timer_status_error(
-                        operation, status,
-                    ))
-                }
+                Err(status) => return Err(error(operation, status)),
             }
         }
         // The last attempt never retries, so the loop returns before here.
-        unreachable!("instance timer retry loop always returns")
+        unreachable!("instance request retry loop always returns")
     }
 
     /// Make the run wait for the approval requests this attempt got from
