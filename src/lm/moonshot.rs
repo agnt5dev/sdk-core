@@ -13,11 +13,13 @@ const DEFAULT_BASE_URL: &str = "https://api.moonshot.ai/v1";
 const MODEL_PREFIX: &str = "moonshot";
 
 /// Configuration for the Moonshot AI (Kimi) provider.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MoonshotConfig {
     pub api_key: String,
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(MoonshotConfig { base_url } secret { api_key });
 
 impl MoonshotConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

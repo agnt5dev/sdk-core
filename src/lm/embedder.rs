@@ -99,7 +99,7 @@ impl Default for OpenAiEmbeddingModel {
 }
 
 /// Configuration for OpenAI Embeddings API
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenAiEmbedderConfig {
     pub api_key: String,
     pub base_url: String,
@@ -108,6 +108,8 @@ pub struct OpenAiEmbedderConfig {
     pub organization: Option<String>,
     pub project: Option<String>,
 }
+
+crate::redact::redacted_debug!(OpenAiEmbedderConfig { base_url, model, timeout, organization, project } secret { api_key });
 
 impl OpenAiEmbedderConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

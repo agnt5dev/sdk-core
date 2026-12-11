@@ -62,10 +62,15 @@ impl StdioTransport {
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args);
 
-        // Set environment variables
-        for (key, value) in &config.env {
-            cmd.env(key, value);
-        }
+        // `vars_os`, because `vars` panics on a variable that is not UTF-8.
+        let parent_env = std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        });
+        cmd.env_clear()
+            .envs(stdio_child_env(&config.env, parent_env));
+
+        // A transport dropped without `close()` must not leave the server running.
+        cmd.kill_on_drop(true);
 
         // Set working directory if specified
         if let Some(cwd) = &config.cwd {
@@ -97,6 +102,13 @@ impl StdioTransport {
             .take()
             .ok_or_else(|| McpError::Transport("Failed to get stdout handle".to_string()))?;
 
+        // Set once the server answers anything, so the stderr reader knows
+        // whether an exit happened before the server ever came up.
+        let answered = Arc::new(AtomicBool::new(false));
+        if let Some(stderr) = child.stderr.take() {
+            drain_stderr(stderr, config.command.clone(), Arc::clone(&answered));
+        }
+
         let pending_responses: Arc<Mutex<HashMap<u64, mpsc::Sender<JsonRpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_clone = Arc::clone(&pending_responses);
@@ -111,6 +123,7 @@ impl StdioTransport {
                     Ok(Some(data)) => {
                         match serde_json::from_slice::<JsonRpcResponse>(&data) {
                             Ok(response) => {
+                                answered.store(true, Ordering::SeqCst);
                                 // Route response to waiting caller
                                 if let Some(id) = extract_response_id(&response) {
                                     let mut pending = pending_clone.lock().await;
@@ -235,6 +248,110 @@ impl Transport for StdioTransport {
     fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
     }
+}
+
+/// Worker variables an MCP stdio server inherits: enough to find and run
+/// programs, and nothing that holds a credential. It is the list the official
+/// MCP SDKs use, so a server config that works with them works here.
+#[cfg(not(windows))]
+const INHERITED_ENV_VARS: &[&str] = &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"];
+#[cfg(windows)]
+const INHERITED_ENV_VARS: &[&str] = &[
+    "APPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PATH",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMFILES",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "USERNAME",
+    "USERPROFILE",
+];
+
+/// The environment for an MCP stdio server.
+///
+/// MCP servers are often third-party programs, and the worker's environment
+/// holds AGNT5 and model provider keys, so the server gets only the
+/// allowlisted variables plus what its config declares. Declared values win.
+fn stdio_child_env(
+    declared: &HashMap<String, String>,
+    parent: impl IntoIterator<Item = (String, String)>,
+) -> HashMap<String, String> {
+    merge_child_env(declared, parent, INHERITED_ENV_VARS, cfg!(windows))
+}
+
+/// `stdio_child_env` with the allowlist and name matching passed in, so the
+/// Windows rules can be tested on any platform.
+fn merge_child_env(
+    declared: &HashMap<String, String>,
+    parent: impl IntoIterator<Item = (String, String)>,
+    allowlist: &[&str],
+    names_ignore_case: bool,
+) -> HashMap<String, String> {
+    let same_name = |a: &str, b: &str| {
+        if names_ignore_case {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let mut env: HashMap<String, String> = parent
+        .into_iter()
+        .filter(|(name, _)| allowlist.iter().any(|allowed| same_name(allowed, name)))
+        // Windows treats `Path` and `PATH` as one variable. Keeping both
+        // would leave the child's value up to map order, so a declared name
+        // replaces an inherited one in any case.
+        .filter(|(name, _)| !declared.keys().any(|declared| same_name(declared, name)))
+        .collect();
+    env.extend(declared.clone());
+    env
+}
+
+/// How many of a server's last stderr lines to show when it dies early.
+const STDERR_TAIL_LINES: usize = 20;
+
+/// Read the server's stderr until it closes, logging each line at debug.
+///
+/// Nothing else reads the pipe; once its buffer fills, a server that logs to
+/// stderr blocks on the write and stops answering requests. If the server
+/// closes stderr (usually by exiting) before it ever answered, its last lines
+/// are logged at warn: that is where a missing variable or a bad argument
+/// shows up, and debug logs are off by default.
+fn drain_stderr(stderr: tokio::process::ChildStderr, command: String, answered: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut tail = std::collections::VecDeque::with_capacity(STDERR_TAIL_LINES);
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    tracing::debug!(target: "agnt5::mcp", command = %command, "MCP server stderr: {}", line);
+                    if tail.len() == STDERR_TAIL_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line);
+                }
+                Ok(None) => {
+                    if !answered.load(Ordering::SeqCst) {
+                        let tail: Vec<String> = tail.into_iter().collect();
+                        tracing::warn!(
+                            target: "agnt5::mcp",
+                            command = %command,
+                            "MCP server exited before answering. Last stderr lines:\n{}",
+                            tail.join("\n")
+                        );
+                    }
+                    break;
+                }
+                Err(e) => {
+                    tracing::debug!(target: "agnt5::mcp", command = %command, "Stopped reading MCP server stderr: {}", e);
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// Read a newline-delimited JSON-RPC message.
@@ -796,6 +913,209 @@ done"#;
         let result = response.into_result().unwrap();
         assert_eq!(result["ok"], true);
         transport.close().await.unwrap();
+    }
+
+    /// Start `sh -c script` as an MCP server and send it one request.
+    async fn ask(config: StdioConfig) -> (StdioTransport, serde_json::Value) {
+        let transport = StdioTransport::new(config).await.unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.request(JsonRpcRequest::new("ping", None, 0)),
+        )
+        .await
+        .expect("MCP server did not answer")
+        .unwrap();
+        (transport, response.into_result().unwrap())
+    }
+
+    fn sh(script: &str) -> StdioConfig {
+        StdioConfig::new("sh", vec!["-c".to_string(), script.to_string()])
+    }
+
+    #[tokio::test]
+    async fn stdio_server_gets_only_allowlisted_and_declared_env() {
+        // A variable only the worker has, standing in for AGNT5 and provider keys.
+        std::env::set_var("AGNT5_MCP_TEST_WORKER_SECRET", "worker-secret");
+        let script = r#"read -r line
+printf '{"jsonrpc":"2.0","id":1,"result":{"secret":"%s","declared":"%s","path":"%s"}}\n' "$AGNT5_MCP_TEST_WORKER_SECRET" "$DECLARED" "$PATH"
+"#;
+        let (transport, result) = ask(sh(script).with_env("DECLARED", "from-config")).await;
+        transport.close().await.unwrap();
+
+        assert_eq!(
+            result["secret"], "",
+            "worker-only variable reached the MCP server"
+        );
+        assert_eq!(result["declared"], "from-config");
+        assert_eq!(result["path"], std::env::var("PATH").unwrap());
+    }
+
+    #[test]
+    fn child_env_keeps_only_the_allowlist_plus_declared_values() {
+        let parent = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/worker"),
+            ("AGNT5_API_KEY", "agnt5-secret"),
+            ("OPENAI_API_KEY", "provider-secret"),
+            ("TERM", "xterm"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let declared = HashMap::from([
+            ("GITHUB_TOKEN".to_string(), "declared".to_string()),
+            ("HOME".to_string(), "/srv/mcp".to_string()),
+        ]);
+
+        let env = stdio_child_env(&declared, parent);
+
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(env.get("TERM").map(String::as_str), Some("xterm"));
+        assert_eq!(
+            env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("declared")
+        );
+        // A declared value wins over the inherited one.
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/srv/mcp"));
+        assert!(!env.contains_key("AGNT5_API_KEY"));
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn declared_env_wins_over_inherited_name_in_another_case_on_windows() {
+        let parent = [("PATH".to_string(), r"C:\Windows".to_string())];
+        let declared = HashMap::from([("Path".to_string(), r"C:\Tools".to_string())]);
+
+        let env = merge_child_env(&declared, parent, &["PATH"], true);
+
+        assert_eq!(
+            env,
+            HashMap::from([("Path".to_string(), r"C:\Tools".to_string())])
+        );
+    }
+
+    #[test]
+    fn unix_env_names_are_case_sensitive() {
+        let parent = [
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("path".to_string(), "/tmp".to_string()),
+        ];
+
+        let env = merge_child_env(&HashMap::new(), parent, &["PATH"], false);
+
+        assert_eq!(
+            env,
+            HashMap::from([("PATH".to_string(), "/usr/bin".to_string())])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn server_that_exits_before_answering_logs_its_stderr_at_warn() {
+        use std::io::Write;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<StdMutex<Vec<u8>>>);
+        impl Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // A current-thread runtime runs the transport's tasks on this thread,
+        // so the thread-local subscriber sees their events.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let transport = StdioTransport::new(sh(
+            "echo 'early line' >&2; echo 'error: GITHUB_TOKEN is not set' >&2; exit 1",
+        ))
+        .await
+        .unwrap();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.request(JsonRpcRequest::new("initialize", None, 0)),
+        )
+        .await;
+
+        let mut logged = String::new();
+        for _ in 0..50 {
+            logged = String::from_utf8_lossy(&captured.0.lock().unwrap()).to_string();
+            if logged.contains("GITHUB_TOKEN") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            logged.contains("WARN") && logged.contains("error: GITHUB_TOKEN is not set"),
+            "stderr of an MCP server that exited was not logged at warn: {logged:?}"
+        );
+        assert!(
+            logged.contains("early line"),
+            "earlier lines missing: {logged:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_server_that_floods_stderr_still_answers() {
+        // More than a pipe buffer of stderr before the reply: if nobody reads
+        // stderr, the server blocks on the write and never answers.
+        let script = r#"read -r line
+i=0; while [ $i -lt 2000 ]; do echo "log line $i padded to make the pipe fill up quickly" >&2; i=$((i+1)); done
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+"#;
+        let (transport, result) = ask(sh(script)).await;
+        transport.close().await.unwrap();
+        assert_eq!(result["ok"], true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropping_the_transport_kills_the_server() {
+        // The server ignores stdin closing, as a misbehaving server might.
+        let script = r#"read -r line
+printf '{"jsonrpc":"2.0","id":1,"result":{"pid":%s}}\n' $$
+trap '' HUP
+while true; do sleep 1; done
+"#;
+        let (transport, result) = ask(sh(script)).await;
+        let pid = result["pid"].as_u64().unwrap();
+        drop(transport);
+
+        let alive = |pid: u64| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| {
+                    // State is the field after the parenthesised command name.
+                    let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+                    !state.starts_with('Z') && !state.starts_with('X')
+                })
+                .unwrap_or(false)
+        };
+        let mut gone = false;
+        for _ in 0..50 {
+            if !alive(pid) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !gone {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        assert!(
+            gone,
+            "MCP server {pid} kept running after its transport was dropped"
+        );
     }
 
     #[test]

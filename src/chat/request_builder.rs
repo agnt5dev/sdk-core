@@ -2,13 +2,15 @@ use serde_json::json;
 use std::collections::HashMap;
 
 /// An HTTP request spec built by Rust, executed by the language SDK's native HTTP client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PlatformRequest {
     pub url: String,
     pub method: String,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
 }
+
+crate::redact::redacted_debug!(PlatformRequest { url, method, body } secret { headers });
 
 const SLACK_API_BASE: &str = "https://slack.com/api";
 

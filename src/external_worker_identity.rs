@@ -53,7 +53,7 @@ struct RenewRequest<'a> {
     csr_der_base64: &'a str,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Session {
     session_id: String,
     project_id: String,
@@ -79,19 +79,25 @@ struct Session {
     pending_renewal: Option<PendingRenewal>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+crate::redact::redacted_debug!(Session { session_id, project_id, environment_id, deployment_id, worker_pool_id, worker_id, spiffe_id, runtime_endpoint, certificate_der_base64, certificate_chain_der_base64, trust_bundle_der_base64, trust_bundle_version, certificate_expires_at, renew_after, token_type, token_expires_at, pending_renewal } secret { workload_token, private_key_pem });
+
+#[derive(Clone, Deserialize, Serialize)]
 struct PendingRenewal {
     request_id: String,
     private_key_pem: String,
     csr_der_base64: String,
 }
 
-#[derive(Debug, Deserialize)]
+crate::redact::redacted_debug!(PendingRenewal { request_id, csr_der_base64 } secret { private_key_pem });
+
+#[derive(Deserialize)]
 struct RefreshedToken {
     workload_token: String,
     token_type: String,
     token_expires_at: DateTime<Utc>,
 }
+
+crate::redact::redacted_debug!(RefreshedToken { token_type, token_expires_at } secret { workload_token });
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IdentityReadiness {
@@ -769,9 +775,13 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 fn bearer_metadata(token: &str) -> Result<MetadataValue<tonic::metadata::Ascii>> {
-    format!("Bearer {token}")
-        .parse()
-        .map_err(|_| connection_error("worker token cannot be encoded as authorization metadata"))
+    let mut value: MetadataValue<tonic::metadata::Ascii> =
+        format!("Bearer {token}").parse().map_err(|_| {
+            connection_error("worker token cannot be encoded as authorization metadata")
+        })?;
+    // A sensitive value prints as `Sensitive` in Debug output.
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 pub(crate) fn validate_identity_endpoint(value: &str) -> Result<()> {
@@ -818,6 +828,29 @@ fn connection_error(message: impl Into<String>) -> SdkError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_hides_tokens_and_private_keys() {
+        let secret = "SECRETTOKENVALUE";
+        let token = RefreshedToken {
+            workload_token: secret.to_string(),
+            token_type: "Bearer".to_string(),
+            token_expires_at: Utc::now(),
+        };
+        let renewal = PendingRenewal {
+            request_id: "req".to_string(),
+            private_key_pem: secret.to_string(),
+            csr_der_base64: "csr".to_string(),
+        };
+        let metadata = bearer_metadata(secret).unwrap();
+        for shown in [
+            format!("{token:?}"),
+            format!("{renewal:?}"),
+            format!("{metadata:?}"),
+        ] {
+            assert!(!shown.contains(secret), "secret printed: {shown}");
+        }
+    }
 
     #[test]
     fn rolling_opt_in_survives_restart_and_prevents_downgrade() {

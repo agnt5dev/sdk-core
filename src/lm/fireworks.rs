@@ -12,11 +12,13 @@ use super::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 const DEFAULT_BASE_URL: &str = "https://api.fireworks.ai/inference/v1";
 const MODEL_PREFIX: &str = "fireworks";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FireworksConfig {
     pub api_key: String,
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(FireworksConfig { base_url } secret { api_key });
 
 impl FireworksConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

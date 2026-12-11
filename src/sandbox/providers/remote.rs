@@ -13,7 +13,7 @@ use std::time::Duration;
 // ── Auth ────────────────────────────────────────────────────────
 
 /// Authentication strategy for connecting to a remote sandbox provider.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SandboxAuth {
     /// No authentication.
     None,
@@ -23,6 +23,26 @@ pub enum SandboxAuth {
     BearerToken(String),
     /// Custom header name and value.
     CustomHeader { name: String, value: String },
+}
+
+// Hand-written so the key or token never reaches a log through `{:?}`.
+impl std::fmt::Debug for SandboxAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::redact::Redacted;
+        match self {
+            SandboxAuth::None => f.write_str("None"),
+            SandboxAuth::ApiKey(key) => f.debug_tuple("ApiKey").field(&Redacted(key)).finish(),
+            SandboxAuth::BearerToken(token) => f
+                .debug_tuple("BearerToken")
+                .field(&Redacted(token))
+                .finish(),
+            SandboxAuth::CustomHeader { name, value } => f
+                .debug_struct("CustomHeader")
+                .field("name", name)
+                .field("value", &Redacted(value))
+                .finish(),
+        }
+    }
 }
 
 // ── Config ──────────────────────────────────────────────────────

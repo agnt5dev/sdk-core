@@ -16,11 +16,13 @@ const MODEL_PREFIX: &str = "xai";
 ///
 /// xAI provides the Grok family of language models with competitive performance
 /// and unique capabilities trained on X (Twitter) data.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct XaiConfig {
     pub api_key: String,
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(XaiConfig { base_url } secret { api_key });
 
 impl XaiConfig {
     pub fn new(api_key: impl Into<String>) -> Self {
