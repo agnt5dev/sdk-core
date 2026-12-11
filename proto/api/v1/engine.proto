@@ -146,6 +146,28 @@ service EngineService {
   // UNIMPLEMENTED while the runtime has instance sends off.
   rpc SendInstanceMessage(SendInstanceMessageRequest) returns (SendInstanceMessageResponse);
 
+  // --- Agent instance state ---
+
+  // Change one value of an agent instance's state: from a run of the
+  // instance under its lease, or from the gateway for an API edit. Answers
+  // once the change is decided. A conflict or refusal is a result with a
+  // reason, not an error. A retry of the same step, or of the same edit id,
+  // answers the first result. Answers UNIMPLEMENTED for a run that isn't
+  // stamped durable while the runtime's state mode is `run`.
+  rpc ChangeInstanceState(ChangeInstanceStateRequest) returns (ChangeInstanceStateResponse);
+
+  // Read an instance's state: its durable values and, for a run, the run's
+  // ephemeral ones. Waits until this node has applied the caller's own
+  // changes; a read the run has kept answers the kept result.
+  rpc ReadInstanceState(ReadInstanceStateRequest) returns (ReadInstanceStateResponse);
+
+  // Keep a run's reads that no change has carried yet, so a later attempt of
+  // the run reads what this one did, on any node.
+  rpc KeepInstanceStateReads(KeepInstanceStateReadsRequest) returns (KeepInstanceStateReadsResponse);
+
+  // An instance's change log, newest first.
+  rpc InstanceStateHistory(InstanceStateHistoryRequest) returns (InstanceStateHistoryResponse);
+
   // --- Jobs + Batches ---
 
   rpc GetJob(GetJobRequest) returns (GetJobResponse);
@@ -1026,6 +1048,221 @@ message SendInstanceMessageResponse {
     SentInstanceMessage sent = 1;
     SendRefusal refused = 2;
   }
+}
+
+// =============================================================================
+// Agent instance state
+// =============================================================================
+
+// The instance an API call names. A run's call names none: the run's own
+// instance is the only one it can reach.
+message InstanceStateTarget {
+  string environment_id = 1;
+  string agent_name = 2;
+  // The instance's key within the agent, such as a user id.
+  string instance_key = 3;
+  // The instance's inbox run id, which the gateway works out from the key.
+  // The call is routed by it.
+  string inbox_run_id = 4;
+}
+
+// Who makes an API edit, as the gateway authenticated them.
+message InstanceStateApiActor {
+  // The caller: a member's user id or an API key's id.
+  string caller = 1;
+  // The caller's id for this edit. A retry with the same id answers the first
+  // result; a reuse with other content is refused.
+  string edit_id = 2;
+}
+
+enum InstanceStateOp {
+  INSTANCE_STATE_OP_UNSPECIFIED = 0;
+  INSTANCE_STATE_OP_SET = 1;
+  INSTANCE_STATE_OP_DELETE = 2;
+  INSTANCE_STATE_OP_EDIT = 3;
+  INSTANCE_STATE_OP_APPEND = 4;
+  // Remove the run's ephemeral values (`ctx.state.clear()`).
+  INSTANCE_STATE_OP_CLEAR_EPHEMERAL = 5;
+}
+
+// One read a run has made, carried to the journal so a later attempt gets the
+// same answer.
+message InstanceStateKeptRead {
+  // The read's id: its parent activation, its operation, its key or prefix
+  // and its count among identical reads.
+  string read_id = 1;
+  // The answer the read got, as ReadInstanceStateResponse bytes.
+  bytes result = 2;
+}
+
+message ChangeInstanceStateRequest {
+  string project_id = 1;
+  // The calling run, for a run's change. Empty for an API edit.
+  string run_id = 2;
+  // The worker's lease authority for the run, as for SetInstanceTimerRequest.
+  map<string, string> metadata = 3;
+  // The instance, for an API edit. Unset for a run's change.
+  InstanceStateTarget target = 4;
+  // The API caller, for an API edit. Unset for a run's change.
+  InstanceStateApiActor api_actor = 5;
+
+  InstanceStateOp op = 6;
+  string key = 7;
+  // The value to set, as JSON.
+  bytes value = 8;
+  bool ephemeral = 9;
+  string old_text = 10;
+  string new_text = 11;
+  // Append's text.
+  string text = 12;
+
+  // The value version the caller read. Unset with expect_new false writes
+  // without a check, which only a run may do.
+  optional uint64 expect_version = 13;
+  // Create the key only if it has no value.
+  bool expect_new = 14;
+
+  // The change's stable step key within the run. A retry of the step sends
+  // the same key and gets the first result.
+  string step_key = 15;
+  // The step of the tool call the change was made in, if any.
+  string tool_step = 16;
+  // Whether the change was made inside a tool call the model proposed.
+  // Unset counts as the model's.
+  optional bool model_proposed = 17;
+  // Why: an API edit's caller gives it. A run's cause is the events it took.
+  string cause = 18;
+  // Reads the run made since its last change, kept with this one.
+  repeated InstanceStateKeptRead reads = 19;
+}
+
+enum InstanceStateChangeOutcome {
+  INSTANCE_STATE_CHANGE_OUTCOME_UNSPECIFIED = 0;
+  // The change committed.
+  INSTANCE_STATE_CHANGE_OUTCOME_APPLIED = 1;
+  // Nothing to change: an equal set, or a run's delete of a missing key.
+  INSTANCE_STATE_CHANGE_OUTCOME_UNCHANGED = 2;
+  // The expected version is stale, or "new" names a key with a value.
+  INSTANCE_STATE_CHANGE_OUTCOME_CONFLICT = 3;
+  // A rule or limit refused the change; `reason` says which.
+  INSTANCE_STATE_CHANGE_OUTCOME_REFUSED = 4;
+}
+
+message ChangeInstanceStateResponse {
+  InstanceStateChangeOutcome outcome = 1;
+  // For a conflict or refusal: key_rule, reserved_prefix, kind_durable,
+  // kind_ephemeral, text_not_found, text_ambiguous, no_value, not_text,
+  // value_limit, total_limit, run_change_limit, generation, stale_version,
+  // exists, edit_id_reused, expect_version_required or not_json.
+  string reason = 2;
+  string message = 3;
+  // The key the value landed under.
+  string key = 4;
+  // The key's value version after the change. Unset for an ephemeral value,
+  // a delete or a refusal.
+  optional uint64 value_version = 5;
+  // The instance's state version after the change.
+  uint64 state_version = 6;
+  // For a conflict, the key's current value version; unset when it has none.
+  optional uint64 current_version = 7;
+  // For a limit, its name: value_limit, total_limit or run_change_limit.
+  string limit = 8;
+  bool ephemeral = 9;
+  // The journal offset of the change, which the run passes as min_offset on
+  // its next read.
+  uint64 offset = 10;
+}
+
+message InstanceStateEntry {
+  string key = 1;
+  // The value, as JSON.
+  bytes value = 2;
+  // The value version; unset for an ephemeral value.
+  optional uint64 version = 3;
+  // trusted, untrusted or unknown.
+  string label = 4;
+  bool ephemeral = 5;
+  // Bytes of the value's JSON encoding.
+  uint64 size = 6;
+  // For a value stored under outside/, the key the run named.
+  string named_key = 7;
+  // Whether the value's last change was model-proposed.
+  bool model_proposed = 8;
+}
+
+message ReadInstanceStateRequest {
+  string project_id = 1;
+  // The calling run, for a run's read. Empty for an API read.
+  string run_id = 2;
+  map<string, string> metadata = 3;
+  // The instance, for an API read.
+  InstanceStateTarget target = 4;
+  // One key, or every key under a prefix.
+  oneof selector {
+    string key = 5;
+    string prefix = 6;
+  }
+  // Return values, or only the listing's sizes, versions and labels.
+  bool with_values = 7;
+  // The read's id, for a run's read. A read the run has kept answers the
+  // kept result.
+  string read_id = 8;
+  // The newest offset the run's own changes returned: the node answers once
+  // it has applied the instance's partition through it.
+  uint64 min_offset = 9;
+}
+
+message ReadInstanceStateResponse {
+  repeated InstanceStateEntry entries = 1;
+  uint64 state_version = 2;
+  // The run's starting version; unset for an API read.
+  optional uint64 starting_version = 3;
+  // Whether this is a kept read's answer.
+  bool kept = 4;
+}
+
+message KeepInstanceStateReadsRequest {
+  string project_id = 1;
+  string run_id = 2;
+  map<string, string> metadata = 3;
+  repeated InstanceStateKeptRead reads = 4;
+}
+
+message KeepInstanceStateReadsResponse {
+  uint64 offset = 1;
+}
+
+message InstanceStateVersion {
+  uint64 number = 1;
+  repeated string keys = 2;
+  // A run's change: "run:{run_id}/{step}". An API edit: "api:{caller}".
+  string actor = 3;
+  string cause = 4;
+  int64 created_at_ns = 5;
+  string edit_id = 6;
+  bool model_proposed = 7;
+  string run_id = 8;
+  // The step the change was made in: the tool call's step inside one.
+  string step = 9;
+}
+
+message InstanceStateHistoryRequest {
+  string project_id = 1;
+  string run_id = 2;
+  map<string, string> metadata = 3;
+  InstanceStateTarget target = 4;
+  // Only changes to this key.
+  string key = 5;
+  // Only changes this run made.
+  string by_run_id = 6;
+  uint32 limit = 7;
+  // Only versions before this one.
+  optional uint64 before = 8;
+}
+
+message InstanceStateHistoryResponse {
+  repeated InstanceStateVersion versions = 1;
+  uint64 state_version = 2;
 }
 
 // =============================================================================

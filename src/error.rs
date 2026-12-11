@@ -74,6 +74,10 @@ pub enum ErrorCode {
     /// off there, or the runtime predates it. Callers may fall back to an
     /// older path.
     InstanceSendNotEnabled,
+    // Agent instance state
+    /// The runtime doesn't serve durable state for this run: it isn't
+    /// stamped durable, or the runtime predates instance state.
+    InstanceStateNotEnabled,
 }
 
 /// Non-exhaustive so a new error doesn't break bindings that match on
@@ -230,6 +234,19 @@ pub enum SdkError {
         source: Option<Box<tonic::Status>>,
     },
 
+    /// A refused instance-state RPC. A conflict or a rule's refusal is not
+    /// an error: it is the change's outcome.
+    #[error("Instance state error ({code:?}): {message}")]
+    InstanceState {
+        message: String,
+        code: ErrorCode,
+        /// The runtime's answer, when the refusal came from it.
+        #[source]
+        source: Option<Box<tonic::Status>>,
+    },
+
+    /// A send from an instance's run that failed. A refusal is not an error:
+    /// it is the send's outcome.
     #[error("Instance message error ({code:?}): {message}")]
     InstanceMessage {
         message: String,
@@ -271,8 +288,9 @@ impl SdkError {
                 _ => ErrorCode::InvalidInput,
             },
             Self::Sandbox { code, .. } => *code,
-            Self::InstanceTimer { code, .. } => *code,
-            Self::InstanceMessage { code, .. } => *code,
+            Self::InstanceTimer { code, .. }
+            | Self::InstanceState { code, .. }
+            | Self::InstanceMessage { code, .. } => *code,
             Self::InvalidDataContent { .. } => ErrorCode::InvalidDataContent,
             Self::UnsupportedFunctionality { .. } => ErrorCode::UnsupportedFunctionality,
             Self::FileTooLarge { .. } => ErrorCode::FileTooLarge,
@@ -352,16 +370,12 @@ impl SdkError {
                 _ => RetryHint::NotRetryable,
             },
 
-            // Setting a timer is idempotent per step, so a transient refusal
-            // can be tried again; every other refusal is final.
-            Self::InstanceTimer { code, .. } => match code {
-                ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
-                _ => RetryHint::NotRetryable,
-            },
-
-            // A send is one message per step, so a transient failure can be
-            // tried again with the same step; every other failure is final.
-            Self::InstanceMessage { code, .. } => match code {
+            // A timer, a state change or a send is named by its step, and a
+            // read waits for the run's own changes, so each can be sent again
+            // after a transient refusal; every other refusal is final.
+            Self::InstanceTimer { code, .. }
+            | Self::InstanceState { code, .. }
+            | Self::InstanceMessage { code, .. } => match code {
                 ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
                 _ => RetryHint::NotRetryable,
             },
@@ -374,6 +388,24 @@ impl SdkError {
             self.retry_hint(),
             RetryHint::Retryable | RetryHint::RetryableWithBackoff
         )
+    }
+}
+
+/// The code for a refused RPC a run sends about its own agent instance, a
+/// timer or a state request. `not_enabled` is the feature's code for a
+/// runtime that doesn't serve the RPC to this run.
+pub(crate) fn instance_rpc_code(status: &tonic::Status, not_enabled: ErrorCode) -> ErrorCode {
+    match status.code() {
+        tonic::Code::Unimplemented => not_enabled,
+        tonic::Code::InvalidArgument => ErrorCode::InvalidInput,
+        // The run's lease moved on: this attempt no longer speaks for it.
+        tonic::Code::FailedPrecondition => ErrorCode::StaleAuthority,
+        tonic::Code::ResourceExhausted => ErrorCode::ResourceExhausted,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => ErrorCode::ServiceUnavailable,
+        // A missing timer, a conflict or a rule's refusal is an outcome, not
+        // a status. Anything else, such as NotFound from a request routed to
+        // the wrong node, is a fault the caller's arguments can't fix.
+        _ => ErrorCode::InternalError,
     }
 }
 
