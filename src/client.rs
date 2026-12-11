@@ -583,6 +583,14 @@ pub const DURABLE_SUSPENSION_V1_CAPABILITY: &str = "durable_suspension_v1";
 /// outcomes may claim it; it is advertised only with durable activation,
 /// since the outcomes arrive only through BeginActivation.
 pub const TOOL_POLICY_V1_CAPABILITY: &str = "tool_policy_v1";
+/// The worker resumes a paused run by reading earlier work back from the
+/// runtime, so a pause need not carry the results of steps the runtime has
+/// already recorded. A language binding opts in with
+/// `WorkerConfig::resume_state_by_reference_v1`, since only a binding that
+/// leaves those results out of the pause may claim it; it is advertised only
+/// with durable activation, since recorded steps replay only through
+/// BeginActivation.
+pub const RESUME_STATE_BY_REFERENCE_V1_CAPABILITY: &str = "resume_state_by_reference_v1";
 /// Lets a non-streaming pull job carry its lifecycle records inside
 /// `CompleteJob` instead of appending them one RPC at a time. Always optional;
 /// `AGNT5_PULL_COMPLETION_LIFECYCLE=disabled` stops advertising it.

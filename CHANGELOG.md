@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `WorkerConfig::resume_state_by_reference_v1`, off by default. A binding that leaves the results of runtime-recorded steps out of a pause, and reads them back from the runtime on resume, sets it to advertise the `resume_state_by_reference_v1` capability. It is advertised only with durable activation, never required, and `client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY` names it. When the runtime grants it, push and pull dispatches carry `resume_state_by_reference_v1 = "true"` in their metadata, as `durable_suspension_v1` and `tool_policy_v1` do.
+
+### Upgrade
+
+- `WorkerConfig` has a new public field. A binding that builds it with a struct literal needs `resume_state_by_reference_v1: false`; one that starts from `WorkerConfig::new` is unchanged.
+
 ## 0.6.0 - 2026-12-11
 
 ### Added
