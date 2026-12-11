@@ -9,26 +9,50 @@
 //! error from it. These types are what the language bindings see; the
 //! generated protobuf types stay behind them.
 
-use crate::error::{ErrorCode, SdkError};
+use std::collections::HashMap;
+
+use crate::error::{instance_rpc_code, ErrorCode, SdkError};
 use crate::pb;
 use prost::Message;
 
-/// One change to a value of the instance's state.
+/// The most kept reads, in bytes, that one request may carry: a
+/// [`Worker::keep_instance_state_reads`](crate::worker::Worker::keep_instance_state_reads)
+/// batch, or a change's [`ChangeInstanceState::reads`].
+///
+/// The runtime counts a batch as the sum, over its reads, of the `read_id`'s
+/// length plus the `result`'s length, and refuses a larger one with
+/// `ErrorCode::InvalidInput`. A binding sends its pending reads before
+/// adding one would pass this.
+pub const MAX_KEPT_READS_BYTES: usize = 1_048_576;
+
+/// One change to a value of the instance's state. The key it applies to is
+/// [`ChangeInstanceState::key`].
+///
+/// Non-exhaustive so a later release can add an operation without breaking
+/// a binding that matches on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StateOp {
-    /// Set `key` to `value`, JSON-encoded. `ephemeral` keeps it for the run.
+    /// Set the key to a value.
     Set {
+        /// The new value, JSON-encoded.
         value: Vec<u8>,
+        /// Keep the value only for the run that set it, outside the durable
+        /// state and its versions.
         ephemeral: bool,
     },
+    /// Remove the key's value.
     Delete,
     /// Replace the one exact occurrence of `old_text` in a text value.
     Edit {
+        /// The text to find; it must occur exactly once in the value.
         old_text: String,
+        /// The text that takes its place.
         new_text: String,
     },
     /// Add `text` to the end of a text value, creating it when there is none.
     Append {
+        /// The text to add.
         text: String,
     },
     /// Remove the run's ephemeral values. Durable values are unchanged.
@@ -36,7 +60,11 @@ pub enum StateOp {
 }
 
 /// The version a change expects the key to be at.
+///
+/// Non-exhaustive so a later release can add a kind of check without
+/// breaking a binding that matches on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Expect {
     /// No check: a run's own change without `expect_version`.
     Any,
@@ -50,6 +78,7 @@ pub enum Expect {
 /// same answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptRead {
+    /// The id the run gave the read, as sent in [`ReadInstanceState::read_id`].
     pub read_id: String,
     /// The answer the read got, as [`InstanceStateRead::encoded`] holds it.
     pub result: Vec<u8>,
@@ -64,11 +93,30 @@ impl From<KeptRead> for pb::InstanceStateKeptRead {
     }
 }
 
+/// The request that keeps `reads` for `run_id` without a change.
+pub(crate) fn keep_reads_request(
+    reads: Vec<KeptRead>,
+    project_id: String,
+    run_id: String,
+    metadata: HashMap<String, String>,
+) -> pb::KeepInstanceStateReadsRequest {
+    pb::KeepInstanceStateReadsRequest {
+        project_id,
+        run_id,
+        metadata,
+        reads: reads.into_iter().map(Into::into).collect(),
+    }
+}
+
 /// What a run asks for when it changes its own instance's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeInstanceState {
+    /// The key the change applies to. [`StateOp::ClearEphemeral`] ignores it.
     pub key: String,
+    /// What to do to the key's value.
     pub op: StateOp,
+    /// The version the key must be at for the change to apply; a mismatch
+    /// is a [`ChangeOutcome::Conflict`].
     pub expect: Expect,
     /// The change's stable step key within the run. The runtime names the
     /// change from it, so a retry of the step gets the first result.
@@ -78,7 +126,8 @@ pub struct ChangeInstanceState {
     /// Whether the change was made inside a tool call the model proposed.
     /// `None` counts as the model's.
     pub model_proposed: Option<bool>,
-    /// Reads the run made since its last change, kept with this one.
+    /// Reads the run made since its last change, kept with this one. Their
+    /// size counts toward [`MAX_KEPT_READS_BYTES`].
     pub reads: Vec<KeptRead>,
 }
 
@@ -87,7 +136,7 @@ impl ChangeInstanceState {
         self,
         project_id: String,
         run_id: String,
-        metadata: std::collections::HashMap<String, String>,
+        metadata: HashMap<String, String>,
     ) -> pb::ChangeInstanceStateRequest {
         let mut request = pb::ChangeInstanceStateRequest {
             project_id,
@@ -132,6 +181,7 @@ impl ChangeInstanceState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChangeOutcome {
+    /// The change committed.
     Applied,
     /// Nothing to change: an equal set, or a delete of a missing key.
     Unchanged,
@@ -144,21 +194,27 @@ pub enum ChangeOutcome {
 /// The runtime's answer to a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceStateChangeResult {
+    /// How the change was decided.
     pub outcome: ChangeOutcome,
     /// For a conflict or refusal, the runtime's reason, such as
     /// `stale_version` or `value_limit`.
     pub reason: Option<String>,
+    /// The runtime's explanation, for people. Branch on `outcome` and
+    /// `reason`, not on this.
     pub message: String,
     /// The key the value landed under.
     pub key: String,
     /// The key's value version after the change; `None` for an ephemeral
     /// value, a delete or a refusal.
     pub value_version: Option<u64>,
+    /// The instance's state version after the change.
     pub state_version: u64,
     /// For a conflict, the key's current value version.
     pub current_version: Option<u64>,
-    /// For a limit, its name.
+    /// For a limit, its name: `value_limit`, `total_limit` or
+    /// `run_change_limit`.
     pub limit: Option<String>,
+    /// Whether the value is ephemeral, kept only for this run.
     pub ephemeral: bool,
     /// The change's journal offset: the run's next read waits for it.
     pub offset: u64,
@@ -207,15 +263,22 @@ impl TryFrom<pb::ChangeInstanceStateResponse> for InstanceStateChangeResult {
 }
 
 /// What a read names: one key, or every key under a prefix.
+///
+/// Non-exhaustive so a later release can add a way to select keys without
+/// breaking a binding that matches on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReadSelector {
+    /// The value of this one key.
     Key(String),
+    /// Every key that starts with this prefix, such as `notes/`.
     Prefix(String),
 }
 
 /// A run's read of its own instance's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadInstanceState {
+    /// The key or keys to read.
     pub selector: ReadSelector,
     /// Values, or only the listing's sizes, versions and labels.
     pub with_values: bool,
@@ -225,9 +288,35 @@ pub struct ReadInstanceState {
     pub min_offset: u64,
 }
 
+impl ReadInstanceState {
+    pub(crate) fn into_request(
+        self,
+        project_id: String,
+        run_id: String,
+        metadata: HashMap<String, String>,
+    ) -> pb::ReadInstanceStateRequest {
+        use pb::read_instance_state_request::Selector;
+        let selector = match self.selector {
+            ReadSelector::Key(key) => Selector::Key(key),
+            ReadSelector::Prefix(prefix) => Selector::Prefix(prefix),
+        };
+        pb::ReadInstanceStateRequest {
+            project_id,
+            run_id,
+            metadata,
+            target: None,
+            selector: Some(selector),
+            with_values: self.with_values,
+            read_id: self.read_id,
+            min_offset: self.min_offset,
+        }
+    }
+}
+
 /// One value of the instance's state, or of the run's ephemeral ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceStateEntryInfo {
+    /// The value's key.
     pub key: String,
     /// The value, as JSON; empty for a listing.
     pub value: Vec<u8>,
@@ -235,10 +324,17 @@ pub struct InstanceStateEntryInfo {
     pub version: Option<u64>,
     /// `trusted`, `untrusted` or `unknown`.
     pub label: String,
+    /// Whether the value is ephemeral, kept only for the run that set it.
     pub ephemeral: bool,
+    /// The size of the value's JSON encoding, in bytes. A listing has it
+    /// even without the value.
     pub size: u64,
-    /// For a value under `outside/`, the key the run named.
+    /// The key a run asked for, when the runtime stored the value under a
+    /// key of its own choosing instead (keys under `outside/` are the
+    /// runtime's). Reserved for a later release: `None` for now.
     pub named_key: Option<String>,
+    /// Whether the value's last change was made inside a tool call the
+    /// model proposed.
     pub model_proposed: bool,
 }
 
@@ -260,7 +356,9 @@ impl From<pb::InstanceStateEntry> for InstanceStateEntryInfo {
 /// The runtime's answer to a read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceStateRead {
+    /// The values the read found, durable and the run's ephemeral ones.
     pub entries: Vec<InstanceStateEntryInfo>,
+    /// The instance's state version the read saw.
     pub state_version: u64,
     /// The run's starting version.
     pub starting_version: Option<u64>,
@@ -291,22 +389,56 @@ pub struct InstanceStateHistoryQuery {
     pub key: Option<String>,
     /// Only changes this run made.
     pub by_run_id: Option<String>,
+    /// The most versions to return. 0 asks for the runtime's default, 50;
+    /// the runtime returns at most 200 whatever this asks.
     pub limit: u32,
     /// Only versions before this one.
     pub before: Option<u64>,
 }
 
-/// One entry of the instance's change log.
+impl InstanceStateHistoryQuery {
+    pub(crate) fn into_request(
+        self,
+        project_id: String,
+        run_id: String,
+        metadata: HashMap<String, String>,
+    ) -> pb::InstanceStateHistoryRequest {
+        pb::InstanceStateHistoryRequest {
+            project_id,
+            run_id,
+            metadata,
+            target: None,
+            key: self.key.unwrap_or_default(),
+            by_run_id: self.by_run_id.unwrap_or_default(),
+            limit: self.limit,
+            before: self.before,
+        }
+    }
+}
+
+/// One entry of the instance's change log: a durable change and what made
+/// it. It holds no values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceStateVersionInfo {
+    /// The state version this change made.
     pub number: u64,
+    /// The keys the change touched.
     pub keys: Vec<String>,
+    /// Who made the change: `run:{run_id}/{step}` for a run, or
+    /// `api:{caller}` for an edit through the API.
     pub actor: String,
+    /// Why, when the change says: the caller's reason for an API edit.
     pub cause: Option<String>,
+    /// When the change was written, in nanoseconds since the Unix epoch.
     pub created_at_ns: i64,
+    /// The API edit's id; `None` for a run's change.
     pub edit_id: Option<String>,
+    /// Whether the change was made inside a tool call the model proposed.
     pub model_proposed: bool,
+    /// The run that made the change; `None` for an API edit.
     pub run_id: Option<String>,
+    /// The step the change was made in, or the tool call's step inside one;
+    /// `None` for an API edit.
     pub step: Option<String>,
 }
 
@@ -329,7 +461,9 @@ impl From<pb::InstanceStateVersion> for InstanceStateVersionInfo {
 /// The change log, newest first, and the instance's state version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceStateHistory {
+    /// The changes the query matched, newest first.
     pub versions: Vec<InstanceStateVersionInfo>,
+    /// The instance's current state version.
     pub state_version: u64,
 }
 
@@ -342,23 +476,23 @@ impl From<pb::InstanceStateHistoryResponse> for InstanceStateHistory {
     }
 }
 
-/// Turn a refused instance-state RPC into a typed error. Callers branch on
+/// Turn a refused instance-state RPC from `run_id` into a typed error,
+/// naming the key when the request was a change. Callers branch on
 /// [`SdkError::code`], never on the message.
-pub(crate) fn instance_state_status_error(operation: &str, status: tonic::Status) -> SdkError {
-    let code = match status.code() {
-        // The runtime doesn't serve state for this run, or predates it.
-        tonic::Code::Unimplemented => ErrorCode::InstanceStateNotEnabled,
-        tonic::Code::InvalidArgument => ErrorCode::InvalidInput,
-        // The run's lease moved on: this attempt no longer speaks for it.
-        tonic::Code::FailedPrecondition => ErrorCode::StaleAuthority,
-        tonic::Code::ResourceExhausted => ErrorCode::ResourceExhausted,
-        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => ErrorCode::ServiceUnavailable,
-        // A conflict or refusal is an outcome, not a status; anything else
-        // is a fault the caller's arguments can't fix.
-        _ => ErrorCode::InternalError,
+pub(crate) fn instance_state_status_error(
+    operation: &str,
+    run_id: &str,
+    key: Option<&str>,
+    status: tonic::Status,
+) -> SdkError {
+    // The runtime doesn't serve state for this run, or predates it.
+    let code = instance_rpc_code(&status, ErrorCode::InstanceStateNotEnabled);
+    let subject = match key {
+        Some(key) => format!("key {key:?} of run {run_id}"),
+        None => format!("run {run_id}"),
     };
     SdkError::InstanceState {
-        message: format!("{operation} failed: {}", status.message()),
+        message: format!("{operation} for {subject} failed: {}", status.message()),
         code,
         source: Some(Box::new(status)),
     }
@@ -505,9 +639,24 @@ mod tests {
                 false,
             ),
         ] {
-            let error = instance_state_status_error("ReadInstanceState", status);
+            let error = instance_state_status_error("ReadInstanceState", "run-1", None, status);
             assert_eq!(error.code(), code);
             assert_eq!(error.is_retryable(), retryable);
         }
+    }
+
+    #[test]
+    fn a_refusal_names_the_run_and_the_changed_key() {
+        let error = instance_state_status_error(
+            "ChangeInstanceState",
+            "run-1",
+            Some("notes"),
+            tonic::Status::invalid_argument("bad value"),
+        );
+        assert_eq!(error.code(), ErrorCode::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains("run-1"), "{message}");
+        assert!(message.contains("\"notes\""), "{message}");
+        assert!(message.contains("bad value"), "{message}");
     }
 }

@@ -1821,7 +1821,7 @@ impl EngineClient {
         &mut self,
         request: crate::pb::SetInstanceTimerRequest,
     ) -> Result<crate::pb::InstanceTimer> {
-        self.instance_timer_call(
+        self.instance_call(
             "SetInstanceTimer",
             request,
             crate::instance_timers::instance_timer_status_error,
@@ -1838,7 +1838,7 @@ impl EngineClient {
         &mut self,
         request: crate::pb::CancelInstanceTimerRequest,
     ) -> Result<crate::pb::CancelInstanceTimerResponse> {
-        self.instance_timer_call(
+        self.instance_call(
             "CancelInstanceTimer",
             request,
             crate::instance_timers::instance_timer_status_error,
@@ -1857,10 +1857,19 @@ impl EngineClient {
         &mut self,
         request: crate::pb::ChangeInstanceStateRequest,
     ) -> Result<crate::pb::ChangeInstanceStateResponse> {
-        self.instance_timer_call(
+        let (run_id, key) = (request.run_id.clone(), request.key.clone());
+        self.instance_call(
             "ChangeInstanceState",
             request,
-            crate::instance_state::instance_state_status_error,
+            |operation, status| {
+                crate::instance_state::instance_state_status_error(
+                    operation,
+                    &run_id,
+                    // Clearing ephemeral values names no key.
+                    (!key.is_empty()).then_some(key.as_str()),
+                    status,
+                )
+            },
             |client, request| Box::pin(async move { client.change_instance_state(request).await }),
         )
         .await
@@ -1873,10 +1882,13 @@ impl EngineClient {
         &mut self,
         request: crate::pb::ReadInstanceStateRequest,
     ) -> Result<crate::pb::ReadInstanceStateResponse> {
-        self.instance_timer_call(
+        let run_id = request.run_id.clone();
+        self.instance_call(
             "ReadInstanceState",
             request,
-            crate::instance_state::instance_state_status_error,
+            |operation, status| {
+                crate::instance_state::instance_state_status_error(operation, &run_id, None, status)
+            },
             |client, request| Box::pin(async move { client.read_instance_state(request).await }),
         )
         .await
@@ -1888,10 +1900,13 @@ impl EngineClient {
         &mut self,
         request: crate::pb::KeepInstanceStateReadsRequest,
     ) -> Result<crate::pb::KeepInstanceStateReadsResponse> {
-        self.instance_timer_call(
+        let run_id = request.run_id.clone();
+        self.instance_call(
             "KeepInstanceStateReads",
             request,
-            crate::instance_state::instance_state_status_error,
+            |operation, status| {
+                crate::instance_state::instance_state_status_error(operation, &run_id, None, status)
+            },
             |client, request| {
                 Box::pin(async move { client.keep_instance_state_reads(request).await })
             },
@@ -1904,10 +1919,13 @@ impl EngineClient {
         &mut self,
         request: crate::pb::InstanceStateHistoryRequest,
     ) -> Result<crate::pb::InstanceStateHistoryResponse> {
-        self.instance_timer_call(
+        let run_id = request.run_id.clone();
+        self.instance_call(
             "InstanceStateHistory",
             request,
-            crate::instance_state::instance_state_status_error,
+            |operation, status| {
+                crate::instance_state::instance_state_status_error(operation, &run_id, None, status)
+            },
             |client, request| Box::pin(async move { client.instance_state_history(request).await }),
         )
         .await
@@ -1915,12 +1933,13 @@ impl EngineClient {
 
     /// Send a request about the calling run's own agent instance, retrying
     /// the exact request on a transient status: each RPC answers a repeated
-    /// step with its first result. `to_error` types a final refusal.
-    async fn instance_timer_call<Req, Resp, Call>(
+    /// step with its first result. `to_error` types a final refusal from the
+    /// operation's name and the runtime's status.
+    async fn instance_call<Req, Resp, Call>(
         &mut self,
         operation: &'static str,
         request: Req,
-        to_error: fn(&str, tonic::Status) -> SdkError,
+        to_error: impl FnOnce(&'static str, tonic::Status) -> SdkError,
         call: Call,
     ) -> Result<Resp>
     where
@@ -1953,7 +1972,7 @@ impl EngineClient {
             }
         }
         // The last attempt never retries, so the loop returns before here.
-        unreachable!("instance timer retry loop always returns")
+        unreachable!("instance request retry loop always returns")
     }
 
     /// Make the run wait for the approval requests this attempt got from

@@ -4,7 +4,13 @@
 
 ### Added
 
-- Durable state for agent instances. `Worker::change_instance_state`, `read_instance_state`, `keep_instance_state_reads` and `instance_state_history` call the Engine's new instance-state RPCs as a run of the instance, with the run's lease authority, and retry the exact request on a transient status: the runtime names a change from the run and its step key, so a retry returns the first result. The bindings' types are in `instance_state`. A conflict or a refusal is the change's `ChangeOutcome` with the runtime's reason, not an error; a runtime that doesn't serve state for the run answers `ErrorCode::InstanceStateNotEnabled`.
+- Durable state for agent instances. `Worker::change_instance_state`, `read_instance_state`, `keep_instance_state_reads` and `instance_state_history` call the Engine's new instance-state RPCs as a run of the instance.
+- Each call carries the run's lease authority, so the runtime takes it only from the attempt that holds the run.
+- A transient status is retried with the exact request. The runtime names a change from the run and its step key, so a retry returns the first result.
+- A conflict or a refusal is not an error: it is the change's `ChangeOutcome`, with the runtime's reason.
+- A runtime that doesn't serve state for the run answers `ErrorCode::InstanceStateNotEnabled`, and a refused request is `SdkError::InstanceState`.
+- The bindings' types are in the `instance_state` module. `instance_state::MAX_KEPT_READS_BYTES` is the runtime's 1 MiB cap on the kept reads one request carries, so bindings batch reads against one value.
+- `StateOp`, `Expect`, `ReadSelector` and `ChangeOutcome` are `#[non_exhaustive]`: a binding builds their variants as usual, and a match on one needs a `_` arm.
 
 ### Security
 
@@ -19,6 +25,7 @@
 
 ### Upgrade
 
+- `ErrorCode` gains `InstanceStateNotEnabled` and `SdkError` gains `InstanceState`, so an exhaustive match on either needs a new arm. `SdkError` is `#[non_exhaustive]`, so outside this crate its `_` arm already catches the new variant, and `code()` there says what it is.
 - Python and TypeScript native bindings must adopt this core in their own patch releases. MCP stdio servers that relied on inherited environment variables need those variables passed in `env`.
 
 ## 0.5.0 - 2026-12-04
