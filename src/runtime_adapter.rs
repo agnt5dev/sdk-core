@@ -2,8 +2,8 @@ use crate::client::EngineClient;
 use crate::error::{ErrorCode, Result, SdkError};
 use crate::pb::{
     ActivationConflictReceipt, ActivationErrorCode, ActivationErrorDetail, ActivationPayload,
-    ActivationStatus, ActivationUnknownOutcomeReceipt, ActivationWaitReceipt,
-    BeginActivationOutcome, BeginActivationRequest, BeginActivationResponse,
+    ActivationSpendReceipt, ActivationStatus, ActivationUnknownOutcomeReceipt,
+    ActivationWaitReceipt, BeginActivationOutcome, BeginActivationRequest, BeginActivationResponse,
     CommitApprovalWaitRequest, CompleteActivationRequest, FailActivationRequest,
     SuspendActivationRequest,
 };
@@ -21,6 +21,11 @@ pub struct ActivationExecutionReceipt {
     pub attempt: u32,
     pub fence_token: Vec<u8>,
     pub accepted_journal_offset: u64,
+    /// The cost reservation the runtime holds for a model call on a run with
+    /// a cost cap. When it is set, the worker must send its
+    /// `max_output_tokens` to the provider, so the call can't spend more than
+    /// was reserved. `None` for other activations and uncapped runs.
+    pub spend: Option<ActivationSpendReceipt>,
 }
 
 /// Canonical output returned by an accepted REPLAY decision.
@@ -257,6 +262,7 @@ pub fn activation_decision(response: BeginActivationResponse) -> Result<Activati
                 attempt: response.attempt,
                 fence_token: response.fence_token,
                 accepted_journal_offset: response.accepted_journal_offset,
+                spend: response.spend,
             }))
         }
         BeginActivationOutcome::Replay => {
@@ -664,6 +670,7 @@ mod activation_tests {
                 attempt: 1,
                 fence_token: b"fence".to_vec(),
                 accepted_journal_offset: 7,
+                spend: None,
             })
         );
 
@@ -675,6 +682,35 @@ mod activation_tests {
         })
         .unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidState);
+    }
+
+    #[test]
+    fn execute_decision_carries_the_spend_reservation() {
+        let spend = ActivationSpendReceipt {
+            max_output_tokens: 4096,
+            reservation_micros: 61_440,
+        };
+        let decision = activation_decision(BeginActivationResponse {
+            outcome: BeginActivationOutcome::Execute as i32,
+            activation_id: "actv1_model".into(),
+            attempt: 1,
+            fence_token: b"fence".to_vec(),
+            accepted_journal_offset: 3,
+            spend: Some(spend),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(
+            decision,
+            ActivationDecision::Execute(ActivationExecutionReceipt {
+                activation_id: "actv1_model".into(),
+                attempt: 1,
+                fence_token: b"fence".to_vec(),
+                accepted_journal_offset: 3,
+                spend: Some(spend),
+            })
+        );
     }
 
     #[test]

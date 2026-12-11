@@ -43,6 +43,44 @@ enum BedrockModelFamily {
     Mistral,
 }
 
+impl BedrockModelFamily {
+    /// The output-token limit sent when the caller sets none. Claude gets the
+    /// same budget as on the Anthropic API, since thinking models need room
+    /// before they answer; the other families get a small fixed one.
+    fn default_max_tokens(self, model: &str) -> u32 {
+        match self {
+            Self::Anthropic => model_caps::claude_default_max_tokens(model),
+            Self::MetaLlama | Self::AmazonTitan | Self::Cohere | Self::Mistral => {
+                DEFAULT_MAX_TOKENS
+            }
+        }
+    }
+
+    /// The caller's output-token limit, or this family's default.
+    fn max_tokens(self, request: &GenerateRequest) -> u32 {
+        request
+            .config
+            .max_output_tokens
+            .unwrap_or_else(|| self.default_max_tokens(&request.model))
+    }
+}
+
+/// The output-token limit a Bedrock call sends when the caller sets none, for
+/// a model id with or without its `bedrock/` prefix and region. `None` for a
+/// model family Bedrock calls refuse.
+pub(super) fn default_max_tokens(model: &str) -> Option<u32> {
+    let trimmed = model.trim();
+    let rest = match trimmed.split_once('/') {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case(MODEL_PREFIX) => rest,
+        _ => trimmed,
+    };
+    // As in `extract_region_and_model`, a region may come before the id.
+    let model_id = rest.split_once('/').map_or(rest, |(_, id)| id).trim();
+    model_family(model_id)
+        .ok()
+        .map(|family| family.default_max_tokens(model))
+}
+
 #[derive(Clone)]
 pub struct AwsCredentials {
     pub access_key: String,
@@ -374,11 +412,7 @@ fn build_anthropic_payload(request: &GenerateRequest) -> SdkResult<Value> {
         });
     }
 
-    let max_tokens = request
-        .config
-        .max_output_tokens
-        .unwrap_or_else(|| model_caps::claude_default_max_tokens(&request.model))
-        .max(1);
+    let max_tokens = BedrockModelFamily::Anthropic.max_tokens(request).max(1);
 
     let mut payload = json!({
         "anthropic_version": ANTHROPIC_VERSION,
@@ -429,11 +463,7 @@ fn build_anthropic_payload(request: &GenerateRequest) -> SdkResult<Value> {
 }
 
 fn build_meta_llama_payload(request: &GenerateRequest) -> Value {
-    let max_tokens = request
-        .config
-        .max_output_tokens
-        .unwrap_or(DEFAULT_MAX_TOKENS)
-        .max(1);
+    let max_tokens = BedrockModelFamily::MetaLlama.max_tokens(request).max(1);
     let mut payload = json!({
         "prompt": format_meta_llama_prompt(request),
         "max_gen_len": max_tokens,
@@ -449,10 +479,7 @@ fn build_meta_llama_payload(request: &GenerateRequest) -> Value {
 
 fn build_amazon_titan_payload(request: &GenerateRequest) -> Value {
     let mut generation_config = json!({
-        "maxTokenCount": request
-            .config
-            .max_output_tokens
-            .unwrap_or(DEFAULT_MAX_TOKENS),
+        "maxTokenCount": BedrockModelFamily::AmazonTitan.max_tokens(request),
     });
     if let Some(temperature) = request.config.temperature {
         generation_config["temperature"] = json!(temperature);
@@ -470,10 +497,7 @@ fn build_amazon_titan_payload(request: &GenerateRequest) -> Value {
 fn build_cohere_payload(request: &GenerateRequest, streaming: bool) -> Value {
     let mut payload = json!({
         "prompt": format_plain_conversation(request, "Assistant"),
-        "max_tokens": request
-            .config
-            .max_output_tokens
-            .unwrap_or(DEFAULT_MAX_TOKENS),
+        "max_tokens": BedrockModelFamily::Cohere.max_tokens(request),
         "stream": streaming,
         "num_generations": 1,
     });
@@ -509,10 +533,7 @@ fn build_cohere_command_r_payload(request: &GenerateRequest) -> Value {
                 })
             })
             .collect::<Vec<_>>(),
-        "max_tokens": request
-            .config
-            .max_output_tokens
-            .unwrap_or(DEFAULT_MAX_TOKENS),
+        "max_tokens": BedrockModelFamily::Cohere.max_tokens(request),
     });
     let preamble = system_instructions(request).join("\n\n");
     if !preamble.is_empty() {
@@ -530,10 +551,7 @@ fn build_cohere_command_r_payload(request: &GenerateRequest) -> Value {
 fn build_mistral_payload(request: &GenerateRequest) -> Value {
     let mut payload = json!({
         "prompt": format_mistral_prompt(request),
-        "max_tokens": request
-            .config
-            .max_output_tokens
-            .unwrap_or(DEFAULT_MAX_TOKENS),
+        "max_tokens": BedrockModelFamily::Mistral.max_tokens(request),
     });
     if let Some(temperature) = request.config.temperature {
         payload["temperature"] = json!(temperature);
@@ -569,10 +587,7 @@ fn build_mistral_chat_payload(request: &GenerateRequest) -> Value {
 
     let mut payload = json!({
         "messages": messages,
-        "max_tokens": request
-            .config
-            .max_output_tokens
-            .unwrap_or(DEFAULT_MAX_TOKENS),
+        "max_tokens": BedrockModelFamily::Mistral.max_tokens(request),
     });
     if let Some(temperature) = request.config.temperature {
         payload["temperature"] = json!(temperature);
@@ -1935,6 +1950,47 @@ mod tests {
         // Subtype checks see the same foundation id as family routing.
         assert!(is_cohere_command_r("us.cohere.command-r-v1:0"));
         assert!(!is_cohere_command_r("us.cohere.command-text-v14"));
+    }
+
+    #[test]
+    fn payloads_send_the_reported_default_max_tokens() {
+        // A worker reports `default_max_tokens` as the call's bound, so each
+        // payload must send exactly that when the caller sets no limit.
+        for (model, field) in [
+            (
+                "bedrock/us-east-1/us.anthropic.claude-opus-4-7-20260115-v1:0",
+                "/max_tokens",
+            ),
+            (
+                "bedrock/us-west-2/anthropic.claude-3-5-sonnet-20241022-v2:0",
+                "/max_tokens",
+            ),
+            (
+                "bedrock/us-west-2/meta.llama3-1-70b-instruct-v1:0",
+                "/max_gen_len",
+            ),
+            (
+                "bedrock/us-east-1/amazon.titan-text-express-v1",
+                "/textGenerationConfig/maxTokenCount",
+            ),
+            ("bedrock/us-east-1/cohere.command-text-v14", "/max_tokens"),
+            ("bedrock/us-east-1/cohere.command-r-v1:0", "/max_tokens"),
+            (
+                "bedrock/us-east-1/mistral.mistral-7b-instruct-v0:2",
+                "/max_tokens",
+            ),
+            (
+                "bedrock/us-east-1/mistral.mistral-large-2407-v1:0",
+                "/max_tokens",
+            ),
+        ] {
+            let request = GenerateRequest::new(model).user_message("Hello");
+            let (_, model_id) = extract_region_and_model(model, None).unwrap();
+            let family = model_family(model_id).unwrap();
+            let payload = build_bedrock_payload(&request, model_id, family, false).unwrap();
+            let expected = default_max_tokens(model).unwrap();
+            assert_eq!(payload.pointer(field), Some(&json!(expected)), "{model}");
+        }
     }
 
     #[test]

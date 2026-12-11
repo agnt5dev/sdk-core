@@ -450,6 +450,7 @@ fn durable_timer_plan(
         display_name: timer_key.clone(),
         display_parent_correlation_id: String::new(),
         requires_confirmation: false,
+        model_bounds: None,
         input_data: serde_json::to_vec(&serde_json::json!({
             "delay_ms": delay_ms,
             "timer_key": timer_key,
@@ -731,6 +732,7 @@ mod tests {
                 attempt: 1,
                 fence_token: b"fence-1".to_vec(),
                 accepted_journal_offset: 7,
+                spend: None,
             }),
         });
         let config = durable_timer_config().with_timer_activation_client(stub.clone());
@@ -829,6 +831,7 @@ mod tests {
                 attempt: 1,
                 fence_token: b"fence-2".to_vec(),
                 accepted_journal_offset: 9,
+                spend: None,
             }),
         });
         let config = durable_timer_config()
