@@ -4,6 +4,8 @@
 
 ### Added
 
+- `Worker::send_instance_message` sends a message from an agent instance's run, through the engine's new `SendInstanceMessage` RPC, with the run's lease authority. It answers `InstanceMessageOutcome::Sent` with the message id, `queued` status, recipient and thread once the message is recorded, or `InstanceMessageOutcome::Refused` with the runtime's code and reason; a refusal is an answer, not an error. A transient status retries the exact request, so a lost answer never records a second message.
+- `ErrorCode::InstanceSendNotEnabled`, for a runtime that has instance sends off or predates them, and `SdkError::InstanceMessage` for a send that failed.
 - Durable state for agent instances. `Worker::change_instance_state`, `read_instance_state`, `keep_instance_state_reads` and `instance_state_history` call the Engine's new instance-state RPCs as a run of the instance.
 - Each call carries the run's lease authority, so the runtime takes it only from the attempt that holds the run.
 - A transient status is retried with the exact request. The runtime names a change from the run and its step key, so a retry returns the first result.
@@ -27,6 +29,7 @@
 
 - `ErrorCode` gains `InstanceStateNotEnabled` and `SdkError` gains `InstanceState`, so an exhaustive match on either needs a new arm. `SdkError` is `#[non_exhaustive]`, so outside this crate its `_` arm already catches the new variant, and `code()` there says what it is.
 - Python and TypeScript native bindings must adopt this core in their own patch releases. MCP stdio servers that relied on inherited environment variables need those variables passed in `env`.
+- `ErrorCode` has a new variant. A binding that matches it exhaustively needs an arm for it.
 
 ## 0.5.0 - 2026-12-04
 

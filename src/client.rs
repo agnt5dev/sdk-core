@@ -1847,6 +1847,24 @@ impl EngineClient {
         .await
     }
 
+    /// Send a message from the agent instance that owns `request.run_id`.
+    ///
+    /// The runtime names the message from the run and the step, so retrying
+    /// the exact request after a lost answer returns the message it first
+    /// recorded instead of recording a second one.
+    pub async fn send_instance_message(
+        &mut self,
+        request: crate::pb::SendInstanceMessageRequest,
+    ) -> Result<crate::pb::SendInstanceMessageResponse> {
+        self.instance_call(
+            "SendInstanceMessage",
+            request,
+            |_, status| crate::instance_messages::instance_message_status_error(status),
+            |client, request| Box::pin(async move { client.send_instance_message(request).await }),
+        )
+        .await
+    }
+
     /// Change a value of the agent instance that owns `request.run_id`.
     ///
     /// The runtime names the change from the run and `request.step_key`, so

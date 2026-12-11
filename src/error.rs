@@ -69,6 +69,11 @@ pub enum ErrorCode {
     /// the runtime predates it. Callers may fall back to an older path.
     InstanceTimersNotEnabled,
 
+    // Agent instance messages
+    /// The runtime doesn't offer sends from an instance's run: the feature is
+    /// off there, or the runtime predates it. Callers may fall back to an
+    /// older path.
+    InstanceSendNotEnabled,
     // Agent instance state
     /// The runtime doesn't serve durable state for this run: it isn't
     /// stamped durable, or the runtime predates instance state.
@@ -239,6 +244,17 @@ pub enum SdkError {
         #[source]
         source: Option<Box<tonic::Status>>,
     },
+
+    /// A send from an instance's run that failed. A refusal is not an error:
+    /// it is the send's outcome.
+    #[error("Instance message error ({code:?}): {message}")]
+    InstanceMessage {
+        message: String,
+        code: ErrorCode,
+        /// The runtime's answer, when the failure came from it.
+        #[source]
+        source: Option<Box<tonic::Status>>,
+    },
 }
 
 impl SdkError {
@@ -272,7 +288,9 @@ impl SdkError {
                 _ => ErrorCode::InvalidInput,
             },
             Self::Sandbox { code, .. } => *code,
-            Self::InstanceTimer { code, .. } | Self::InstanceState { code, .. } => *code,
+            Self::InstanceTimer { code, .. }
+            | Self::InstanceState { code, .. }
+            | Self::InstanceMessage { code, .. } => *code,
             Self::InvalidDataContent { .. } => ErrorCode::InvalidDataContent,
             Self::UnsupportedFunctionality { .. } => ErrorCode::UnsupportedFunctionality,
             Self::FileTooLarge { .. } => ErrorCode::FileTooLarge,
@@ -352,10 +370,12 @@ impl SdkError {
                 _ => RetryHint::NotRetryable,
             },
 
-            // A timer or a state change is named by its step, and a read
-            // waits for the run's own changes, so each can be sent again
+            // A timer, a state change or a send is named by its step, and a
+            // read waits for the run's own changes, so each can be sent again
             // after a transient refusal; every other refusal is final.
-            Self::InstanceTimer { code, .. } | Self::InstanceState { code, .. } => match code {
+            Self::InstanceTimer { code, .. }
+            | Self::InstanceState { code, .. }
+            | Self::InstanceMessage { code, .. } => match code {
                 ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
                 _ => RetryHint::NotRetryable,
             },

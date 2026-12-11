@@ -3933,6 +3933,38 @@ impl Worker {
             .try_into()
     }
 
+    /// Send a message from the agent instance of `run_id`, as that run.
+    ///
+    /// `metadata` is the run's dispatch metadata; the worker adds its own
+    /// lease authority, so the runtime records the message only from the
+    /// attempt that currently holds the run. A refusal comes back as
+    /// [`InstanceMessageOutcome::Refused`], not as an error.
+    ///
+    /// [`InstanceMessageOutcome::Refused`]: crate::instance_messages::InstanceMessageOutcome::Refused
+    pub async fn send_instance_message(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        request: crate::instance_messages::SendInstanceMessage,
+    ) -> Result<crate::instance_messages::InstanceMessageOutcome> {
+        // The lease fields the worker holds, which the caller's metadata
+        // cannot replace.
+        let (project_id, metadata) = self.instance_run_authority(&run_id, metadata)?;
+        self.instance_engine("instance messages")
+            .await?
+            .send_instance_message(crate::pb::SendInstanceMessageRequest {
+                project_id,
+                run_id,
+                metadata,
+                text: request.text,
+                to: request.to.unwrap_or_default(),
+                key: request.key.unwrap_or_default(),
+                step_key: request.step_key,
+            })
+            .await?
+            .try_into()
+    }
+
     /// The Engine client for a request about a run's own agent instance, or
     /// the error a binding sees when the worker has none. `feature` names
     /// what needed it, for the message.
