@@ -50,6 +50,7 @@ pub use media::{
     ContentPart, FileData, FilePart, FileSizeLimit, MAX_FILE_BYTES, MAX_REQUEST_MEDIA_BYTES,
 };
 pub use mistral::{MistralConfig, MistralProvider};
+pub use model_caps::default_max_output_tokens;
 pub use moonshot::{MoonshotConfig, MoonshotProvider};
 pub use ollama::{OllamaConfig, OllamaProvider};
 pub use openai::{OpenAiConfig, OpenAiProvider};
