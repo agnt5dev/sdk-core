@@ -727,6 +727,13 @@ pub struct WorkerConfig {
     /// begin. Only such a binding may advertise `tool_policy_v1`, so it is
     /// off unless the binding sets it.
     pub tool_policy_v1: bool,
+
+    /// Whether this worker's language binding leaves the results of steps
+    /// the runtime has recorded out of a pause, and reads them back from the
+    /// runtime when the run resumes. Only such a binding may advertise
+    /// `resume_state_by_reference_v1`, so it is off unless the binding sets
+    /// it.
+    pub resume_state_by_reference_v1: bool,
 }
 
 impl WorkerConfig {
@@ -773,6 +780,7 @@ impl WorkerConfig {
             engine_endpoint,
             max_concurrency,
             tool_policy_v1: false,
+            resume_state_by_reference_v1: false,
         }
     }
 
@@ -1041,6 +1049,24 @@ fn stamp_execution_authority_metadata(
         .insert("lease_attempt".to_string(), request.attempt.to_string());
 }
 
+/// Tells the language handler which capabilities this session negotiated,
+/// as `"true"` entries in the dispatch metadata. Push and pull dispatch both
+/// stamp through here, so a handler sees the same keys on either path.
+fn stamp_negotiated_protocol_capabilities(
+    runtime_message: &mut RuntimeMessage,
+    negotiated: impl Fn(&str) -> bool,
+) {
+    for capability in [
+        crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
+        crate::client::TOOL_POLICY_V1_CAPABILITY,
+        crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY,
+    ] {
+        if negotiated(capability) {
+            stamp_protocol_capability(runtime_message, capability);
+        }
+    }
+}
+
 fn stamp_protocol_capability(runtime_message: &mut RuntimeMessage, capability: &str) {
     let Some(crate::pb::runtime_message::MessageData::DispatchComponent(request)) =
         runtime_message.message_data.as_mut()
@@ -1162,19 +1188,34 @@ fn configured_deployment_artifact_sha256(metadata: &HashMap<String, String>) -> 
 
 fn worker_protocol_capabilities_for_metadata(
     metadata: &HashMap<String, String>,
-    tool_policy_v1: bool,
+    config: &WorkerConfig,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let (mut supported, required) = durable_protocol_capabilities_for_metadata(metadata)?;
-    // The policy's outcomes arrive only through BeginActivation, so only a
-    // binding that opted in and kept durable activation claims them.
-    if tool_policy_v1
-        && supported
-            .iter()
-            .any(|capability| capability == crate::client::DURABLE_ACTIVATION_V1_CAPABILITY)
-    {
+    Ok(with_binding_protocol_capabilities(
+        durable_protocol_capabilities_for_metadata(metadata)?,
+        config,
+    ))
+}
+
+/// Adds the capabilities a language binding opted into. Both depend on
+/// BeginActivation, so a worker that dropped durable activation claims
+/// neither.
+fn with_binding_protocol_capabilities(
+    (mut supported, required): (Vec<String>, Vec<String>),
+    config: &WorkerConfig,
+) -> (Vec<String>, Vec<String>) {
+    let durable = supported
+        .iter()
+        .any(|capability| capability == crate::client::DURABLE_ACTIVATION_V1_CAPABILITY);
+    // The policy's outcomes arrive only through BeginActivation.
+    if durable && config.tool_policy_v1 {
         supported.push(crate::client::TOOL_POLICY_V1_CAPABILITY.to_string());
     }
-    Ok((supported, required))
+    // A pause can leave recorded step results out only because those steps
+    // replay from the runtime through BeginActivation.
+    if durable && config.resume_state_by_reference_v1 {
+        supported.push(crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY.to_string());
+    }
+    (supported, required)
 }
 
 fn durable_protocol_capabilities_for_metadata(
@@ -3063,20 +3104,9 @@ where
                         continue;
                     }
                 }
-                if client
-                    .negotiated_protocol_capability(crate::client::DURABLE_SUSPENSION_V1_CAPABILITY)
-                {
-                    stamp_protocol_capability(
-                        &mut runtime_message,
-                        crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
-                    );
-                }
-                if client.negotiated_protocol_capability(crate::client::TOOL_POLICY_V1_CAPABILITY) {
-                    stamp_protocol_capability(
-                        &mut runtime_message,
-                        crate::client::TOOL_POLICY_V1_CAPABILITY,
-                    );
-                }
+                stamp_negotiated_protocol_capabilities(&mut runtime_message, |capability| {
+                    client.negotiated_protocol_capability(capability)
+                });
                 // Hold this run's queued lifecycle events so CompleteJob can
                 // carry them. Streaming runs keep per-event delivery so SSE
                 // viewers see boundaries live.
@@ -5525,7 +5555,7 @@ impl Worker {
 
         let capabilities = worker_capabilities(&self.components);
         let (supported_protocol_capabilities, required_protocol_capabilities) =
-            worker_protocol_capabilities_for_metadata(&metadata, self.config.tool_policy_v1)?;
+            worker_protocol_capabilities_for_metadata(&metadata, &self.config)?;
         let dispatch_worker_metadata = metadata.clone();
         let dispatch_activation_definition_configs =
             activation_definition_configs(&self.components);
@@ -5815,22 +5845,10 @@ impl Worker {
                                     break Err(error);
                                 }
                             }
-                            if client.negotiated_protocol_capability(
-                                crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
-                            ) {
-                                stamp_protocol_capability(
-                                    &mut runtime_message,
-                                    crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
-                                );
-                            }
-                            if client.negotiated_protocol_capability(
-                                crate::client::TOOL_POLICY_V1_CAPABILITY,
-                            ) {
-                                stamp_protocol_capability(
-                                    &mut runtime_message,
-                                    crate::client::TOOL_POLICY_V1_CAPABILITY,
-                                );
-                            }
+                            stamp_negotiated_protocol_capabilities(
+                                &mut runtime_message,
+                                |capability| client.negotiated_protocol_capability(capability),
+                            );
 
                             stamp_execution_authority_metadata(
                                 &mut runtime_message,
@@ -7235,9 +7253,10 @@ mod tests {
         polled_job_suspension_request, record_groups_by_run, require_engine_endpoint,
         resolve_engine_endpoint, retryable_uncommitted_records_in_reverse,
         runtime_message_from_job_assignment, stamp_activation_dispatch_metadata,
-        stamp_dispatch_mode, stamp_execution_authority_metadata, stamp_protocol_capability,
-        take_correlation_ids, try_retire_parked_slot, uncommitted_records_in_reverse,
-        valid_activation_artifact_sha256, wait_for_parked_run_events_flush, worker_capabilities,
+        stamp_dispatch_mode, stamp_execution_authority_metadata,
+        stamp_negotiated_protocol_capabilities, stamp_protocol_capability, take_correlation_ids,
+        try_retire_parked_slot, uncommitted_records_in_reverse, valid_activation_artifact_sha256,
+        wait_for_parked_run_events_flush, with_binding_protocol_capabilities, worker_capabilities,
         worker_protocol_capabilities_for_metadata, ActiveLeaseAuthority, ActiveLeaseSession,
         AppendGroupProgress, CompleteJobSender, EntityStateSender, ParkedSlotEvent,
         ParkedWorkerSessionRegistration, ParkedWorkerSessionRegistrationFailure, RunFlushLocks,
@@ -7862,8 +7881,9 @@ mod tests {
     #[test]
     fn self_hosted_deployment_keeps_durable_activation() {
         let metadata = HashMap::from([("deployment_id".to_string(), "local".to_string())]);
+        let config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
         let (supported, _required) =
-            worker_protocol_capabilities_for_metadata(&metadata, false).expect("capabilities");
+            worker_protocol_capabilities_for_metadata(&metadata, &config).expect("capabilities");
         let (default_supported, _) = crate::client::worker_protocol_capabilities();
         if default_supported
             .iter()
@@ -7938,13 +7958,15 @@ mod tests {
     #[test]
     fn only_a_binding_that_opts_in_advertises_the_tool_policy() {
         let metadata = HashMap::from([("deployment_id".to_string(), "local".to_string())]);
+        let mut config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
         let (without, _) =
-            worker_protocol_capabilities_for_metadata(&metadata, false).expect("capabilities");
+            worker_protocol_capabilities_for_metadata(&metadata, &config).expect("capabilities");
         assert!(!without
             .iter()
             .any(|capability| capability == crate::client::TOOL_POLICY_V1_CAPABILITY));
+        config.tool_policy_v1 = true;
         let (with, required) =
-            worker_protocol_capabilities_for_metadata(&metadata, true).expect("capabilities");
+            worker_protocol_capabilities_for_metadata(&metadata, &config).expect("capabilities");
         let durable = with
             .iter()
             .any(|capability| capability == crate::client::DURABLE_ACTIVATION_V1_CAPABILITY);
@@ -7975,6 +7997,143 @@ mod tests {
         };
         assert_eq!(
             request.metadata.get("tool_policy_v1").map(String::as_str),
+            Some("true")
+        );
+    }
+
+    fn advertises(capabilities: &[String], capability: &str) -> bool {
+        capabilities
+            .iter()
+            .any(|advertised| advertised == capability)
+    }
+
+    #[test]
+    fn resume_state_by_reference_is_off_unless_the_binding_opts_in() {
+        let config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+        assert!(!config.resume_state_by_reference_v1);
+        let metadata = HashMap::from([("deployment_id".to_string(), "local".to_string())]);
+        let (supported, required) =
+            worker_protocol_capabilities_for_metadata(&metadata, &config).expect("capabilities");
+        assert!(advertises(
+            &supported,
+            crate::client::DURABLE_ACTIVATION_V1_CAPABILITY
+        ));
+        assert!(!advertises(
+            &supported,
+            crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY
+        ));
+        assert!(!advertises(
+            &required,
+            crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY
+        ));
+    }
+
+    #[test]
+    fn resume_state_by_reference_is_advertised_only_with_durable_activation() {
+        let mut config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+        config.resume_state_by_reference_v1 = true;
+
+        let durable = (
+            vec![crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string()],
+            Vec::new(),
+        );
+        let (supported, required) = with_binding_protocol_capabilities(durable, &config);
+        assert!(advertises(
+            &supported,
+            crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY
+        ));
+        assert!(!advertises(
+            &required,
+            crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY
+        ));
+
+        // With durable activation off, completed steps don't replay from the
+        // runtime, so the worker must not claim it can resume without them.
+        let (supported, _) = with_binding_protocol_capabilities((Vec::new(), Vec::new()), &config);
+        assert!(!advertises(
+            &supported,
+            crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY
+        ));
+    }
+
+    #[test]
+    fn binding_opt_ins_are_independent() {
+        let durable = || {
+            (
+                vec![crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string()],
+                Vec::new(),
+            )
+        };
+        let mut config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+        config.tool_policy_v1 = true;
+        let (supported, _) = with_binding_protocol_capabilities(durable(), &config);
+        assert!(advertises(
+            &supported,
+            crate::client::TOOL_POLICY_V1_CAPABILITY
+        ));
+        assert!(!advertises(
+            &supported,
+            crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY
+        ));
+
+        config.tool_policy_v1 = false;
+        config.resume_state_by_reference_v1 = true;
+        let (supported, _) = with_binding_protocol_capabilities(durable(), &config);
+        assert!(!advertises(
+            &supported,
+            crate::client::TOOL_POLICY_V1_CAPABILITY
+        ));
+        assert!(advertises(
+            &supported,
+            crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY
+        ));
+    }
+
+    fn dispatch_metadata_after_stamping(granted: &[&str]) -> HashMap<String, String> {
+        let mut message = crate::pb::RuntimeMessage {
+            message_data: Some(runtime_message::MessageData::DispatchComponent(
+                crate::pb::DispatchComponentRequest::default(),
+            )),
+            ..Default::default()
+        };
+        stamp_negotiated_protocol_capabilities(&mut message, |capability| {
+            granted.contains(&capability)
+        });
+        let Some(runtime_message::MessageData::DispatchComponent(request)) = message.message_data
+        else {
+            panic!("dispatch request");
+        };
+        request.metadata
+    }
+
+    #[test]
+    fn granted_resume_state_by_reference_is_stamped_on_dispatch() {
+        // The push and pull dispatch paths both stamp through
+        // stamp_negotiated_protocol_capabilities.
+        let metadata = dispatch_metadata_after_stamping(&[
+            crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
+            crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY,
+        ]);
+        assert_eq!(
+            metadata
+                .get("resume_state_by_reference_v1")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            metadata.get("durable_suspension_v1").map(String::as_str),
+            Some("true")
+        );
+        assert!(!metadata.contains_key("tool_policy_v1"));
+    }
+
+    #[test]
+    fn resume_state_by_reference_is_not_stamped_unless_granted() {
+        let metadata =
+            dispatch_metadata_after_stamping(&[crate::client::DURABLE_SUSPENSION_V1_CAPABILITY]);
+        assert!(!metadata.contains_key("resume_state_by_reference_v1"));
+        assert_eq!(
+            metadata.get("durable_suspension_v1").map(String::as_str),
             Some("true")
         );
     }

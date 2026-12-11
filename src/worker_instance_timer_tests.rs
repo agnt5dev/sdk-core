@@ -115,6 +115,7 @@ async fn worker_against(engine: FakeEngine) -> (Worker, tokio::task::JoinHandle<
             engine_endpoint: Some(endpoint),
             max_retries: 0,
             tool_policy_v1: false,
+            resume_state_by_reference_v1: false,
             max_concurrency: Some(4),
         },
         vec![],
