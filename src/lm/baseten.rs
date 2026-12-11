@@ -12,12 +12,14 @@ use super::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 const DEFAULT_BASE_URL: &str = "https://inference.baseten.co/v1";
 const MODEL_PREFIX: &str = "baseten";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BasetenConfig {
     pub api_key: String,
     pub base_url: String,
     pub auth_scheme: String,
 }
+
+crate::redact::redacted_debug!(BasetenConfig { base_url, auth_scheme } secret { api_key });
 
 impl BasetenConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

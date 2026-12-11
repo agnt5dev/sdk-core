@@ -30,7 +30,7 @@ const DEFAULT_MODEL_PREFIX: &str = "openai";
 /// Configuration for OpenAI Responses API.
 /// This is the default and recommended provider for OpenAI's official API.
 /// For third-party OpenAI-compatible APIs, use `OpenAiChatProvider`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenAiConfig {
     pub api_key: String,
     pub base_url: String,
@@ -42,6 +42,8 @@ pub struct OpenAiConfig {
     pub model_prefix: Option<String>,
     pub retry_config: http::RetryConfig,
 }
+
+crate::redact::redacted_debug!(OpenAiConfig { base_url, responses_path, organization, project, timeout, model_prefix, retry_config } secret { api_key, extra_headers });
 
 impl OpenAiConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

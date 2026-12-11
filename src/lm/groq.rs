@@ -12,11 +12,13 @@ use super::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 const DEFAULT_BASE_URL: &str = "https://api.groq.com/openai/v1";
 const MODEL_PREFIX: &str = "groq";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GroqConfig {
     pub api_key: String,
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(GroqConfig { base_url } secret { api_key });
 
 impl GroqConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

@@ -27,7 +27,7 @@ const DEFAULT_MODEL_PREFIX: &str = "openai_chat";
 /// This provider uses the legacy Chat Completions API and is primarily for
 /// third-party OpenAI-compatible APIs (e.g., Together AI, Groq, etc.).
 /// For OpenAI's official API, use `OpenAiProvider` which uses the Responses API.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenAiChatConfig {
     pub api_key: String,
     pub base_url: String,
@@ -40,6 +40,8 @@ pub struct OpenAiChatConfig {
     pub model_prefix: Option<String>,
     pub retry_config: http::RetryConfig,
 }
+
+crate::redact::redacted_debug!(OpenAiChatConfig { base_url, chat_path, auth_scheme, organization, project, timeout, model_prefix, retry_config } secret { api_key, extra_headers });
 
 impl OpenAiChatConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

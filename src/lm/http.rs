@@ -132,8 +132,39 @@ pub(crate) fn to_sdk_error(info: &ApiErrorInfo, provider: &str) -> SdkError {
     }
 }
 
+/// Query parameters that carry credentials in some provider APIs.
+const SECRET_QUERY_PARAMS: &[&str] = &["key", "api_key", "apikey", "api-key", "access_token"];
+
+/// Replace credential values in the URL a `reqwest::Error` carries.
+///
+/// reqwest prints the request URL in its errors, and those errors end up in
+/// run failure events, spans and logs. Providers should send credentials in
+/// headers, so this is a backstop for any URL that still has one in its query.
+pub(crate) fn redact_url_secrets(mut err: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = err.url_mut() {
+        let has_secret = url
+            .query_pairs()
+            .any(|(name, _)| SECRET_QUERY_PARAMS.contains(&name.to_ascii_lowercase().as_str()));
+        if has_secret {
+            let pairs: Vec<(String, String)> = url
+                .query_pairs()
+                .map(|(name, value)| {
+                    if SECRET_QUERY_PARAMS.contains(&name.to_ascii_lowercase().as_str()) {
+                        (name.into_owned(), "REDACTED".to_string())
+                    } else {
+                        (name.into_owned(), value.into_owned())
+                    }
+                })
+                .collect();
+            url.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+    }
+    err
+}
+
 /// Classify a `reqwest::Error` (transport-level) into an appropriate `SdkError`.
 pub(crate) fn classify_reqwest_error(err: reqwest::Error, provider: &str) -> SdkError {
+    let err = redact_url_secrets(err);
     if err.is_timeout() {
         SdkError::Timeout {
             message: format!("{provider} API request timed out: {err}"),
@@ -485,6 +516,31 @@ mod tests {
         assert_eq!(
             parse_error_message(body, "test"),
             Some("Unauthorized".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_errors_redact_credentials_in_the_url_query() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = format!(
+            "http://127.0.0.1:{port}/v1/models:stream?alt=sse&key=SECRET123&api_key=SECRET456"
+        );
+
+        let err = Client::new().get(&url).send().await.unwrap_err();
+        let sdk_err = classify_reqwest_error(err, "google");
+
+        let shown = format!(
+            "{sdk_err} | {sdk_err:?} | {:?}",
+            std::error::Error::source(&sdk_err).map(|s| s.to_string())
+        );
+        assert!(!shown.contains("SECRET123"), "key leaked: {shown}");
+        assert!(!shown.contains("SECRET456"), "api_key leaked: {shown}");
+        assert!(shown.contains("alt=sse"), "non-secret query lost: {shown}");
+        assert!(
+            shown.contains("key=REDACTED"),
+            "redaction marker missing: {shown}"
         );
     }
 

@@ -24,13 +24,15 @@ const MODEL_PREFIX: &str = "ollama";
 /// - Phi-2/3
 /// - Gemma
 /// - And many more community models
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OllamaConfig {
     /// API key (optional for Ollama, but may be needed for remote deployments)
     pub api_key: Option<String>,
     /// Base URL for the Ollama API (default: http://localhost:11434/v1)
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(OllamaConfig { base_url } secret { api_key });
 
 impl OllamaConfig {
     /// Create a new Ollama configuration with default local settings.

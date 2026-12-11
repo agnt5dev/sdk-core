@@ -33,7 +33,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 ///
 /// Google's Gemini models offer strong multimodal capabilities,
 /// long context windows, and excellent cost-efficiency with Flash models.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GoogleConfig {
     pub api_key: String,
     pub base_url: String,
@@ -41,6 +41,8 @@ pub struct GoogleConfig {
     pub timeout: Duration,
     pub retry_config: http::RetryConfig,
 }
+
+crate::redact::redacted_debug!(GoogleConfig { base_url, version, timeout, retry_config } secret { api_key });
 
 impl GoogleConfig {
     pub fn new(api_key: impl Into<String>) -> Self {
@@ -144,46 +146,44 @@ impl GoogleProvider {
     fn generate_endpoint(&self, model: &str) -> String {
         let base = self.config.base_url.trim_end_matches('/');
         format!(
-            "{base}/{}/models/{}:generateContent?key={}",
-            self.config.version, model, self.config.api_key
+            "{base}/{}/models/{}:generateContent",
+            self.config.version, model
         )
     }
 
     fn stream_endpoint(&self, model: &str) -> String {
         let base = self.config.base_url.trim_end_matches('/');
         format!(
-            "{base}/{}/models/{}:streamGenerateContent?alt=sse&key={}",
-            self.config.version, model, self.config.api_key
+            "{base}/{}/models/{}:streamGenerateContent?alt=sse",
+            self.config.version, model
         )
     }
 
     fn cached_contents_endpoint(&self) -> String {
         let base = self.config.base_url.trim_end_matches('/');
-        format!(
-            "{base}/{}/cachedContents?key={}",
-            self.config.version, self.config.api_key
-        )
+        format!("{base}/{}/cachedContents", self.config.version)
     }
 
     fn cached_content_resource_endpoint(&self, name: &str) -> String {
         let base = self.config.base_url.trim_end_matches('/');
         let name = name.trim_start_matches('/');
-        format!(
-            "{base}/{}/{}?key={}",
-            self.config.version, name, self.config.api_key
-        )
+        format!("{base}/{}/{}", self.config.version, name)
     }
 
+    // The key goes in a header, never the URL: HTTP client errors print the
+    // URL, and those errors reach run events, spans and logs.
     fn request(&self, url: &str) -> reqwest::RequestBuilder {
         self.http
             .post(url)
             .header("content-type", "application/json")
+            .header("x-goog-api-key", &self.config.api_key)
     }
 
     fn delete_request(&self, url: &str) -> reqwest::RequestBuilder {
         self.http
             .delete(url)
             .header("content-type", "application/json")
+            .header("x-goog-api-key", &self.config.api_key)
     }
 
     pub async fn generate(&self, request: GenerateRequest) -> SdkResult<GenerateResponse> {
@@ -475,7 +475,7 @@ fn build_stream(
         let mut block_started = false;
 
         while let Some(chunk) = bytes_stream.next().await {
-            let chunk = chunk.map_err(|err| SdkError::Other(anyhow!("error reading streaming chunk: {err}")))?;
+            let chunk = chunk.map_err(|err| SdkError::Other(anyhow!("error reading streaming chunk: {}", http::redact_url_secrets(err))))?;
             for event in decoder.ingest(chunk.as_ref())? {
                 let trimmed = event.trim();
                 if trimmed.is_empty() {
@@ -1815,6 +1815,95 @@ mod tests {
         assert_eq!(
             value["contents"][1]["parts"][0]["functionResponse"]["response"],
             json!({"result": 345})
+        );
+    }
+
+    const TEST_KEY: &str = "AIzaTESTKEYshouldNeverAppear";
+
+    fn provider_at(base_url: &str) -> GoogleProvider {
+        let mut config = GoogleConfig::new(TEST_KEY).with_base_url(base_url);
+        config.retry_config = http::RetryConfig::disabled();
+        GoogleProvider::new(config).unwrap()
+    }
+
+    /// A base URL nothing listens on, so the request fails at connect time
+    /// and reqwest's error carries the request URL.
+    fn unreachable_base_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn connection_errors_do_not_contain_the_api_key() {
+        let provider = provider_at(&unreachable_base_url());
+
+        let generate_err = provider
+            .generate(GenerateRequest::new("google/gemini-2.5-flash").user_message("hi"))
+            .await
+            .unwrap_err();
+        let stream_err = match provider
+            .stream(GenerateRequest::new("google/gemini-2.5-flash").user_message("hi"))
+            .await
+        {
+            Ok(_) => panic!("stream to an unreachable host should fail"),
+            Err(err) => err,
+        };
+        let cache_err = provider
+            .create_cached_content("gemini-2.5-flash", None, vec!["doc".to_string()], None)
+            .await
+            .unwrap_err();
+        let delete_err = provider
+            .delete_cached_content("cachedContents/abc")
+            .await
+            .unwrap_err();
+
+        for err in [generate_err, stream_err, cache_err, delete_err] {
+            let shown = format!(
+                "{err} | {err:?} | {:?}",
+                std::error::Error::source(&err).map(|s| s.to_string())
+            );
+            assert!(
+                !shown.contains(TEST_KEY),
+                "API key leaked into error: {shown}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_key_is_sent_in_a_header_not_the_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16 * 1024];
+            let n = socket.read(&mut buf).await.unwrap();
+            let body = r#"{"error":{"message":"bad request"}}"#;
+            let reply = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+
+        let _ = provider_at(&base_url)
+            .generate(GenerateRequest::new("google/gemini-2.5-flash").user_message("hi"))
+            .await;
+        let raw = server.await.unwrap();
+        let request_line = raw.lines().next().unwrap_or_default().to_string();
+
+        assert!(
+            !request_line.contains(TEST_KEY),
+            "API key in request URL: {request_line}"
+        );
+        assert!(
+            raw.lines()
+                .any(|line| line.eq_ignore_ascii_case(&format!("x-goog-api-key: {TEST_KEY}"))),
+            "x-goog-api-key header missing from request:\n{raw}"
         );
     }
 }

@@ -11,11 +11,13 @@ use super::interface::{
 
 const DEFAULT_BASE_URL: &str = "https://router.huggingface.co/v1";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HuggingFaceConfig {
     pub api_key: String,
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(HuggingFaceConfig { base_url } secret { api_key });
 
 impl HuggingFaceConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

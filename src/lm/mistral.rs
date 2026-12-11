@@ -17,11 +17,13 @@ const MODEL_PREFIX: &str = "mistral";
 /// Mistral AI offers high-performance open-weight and commercial models.
 /// Notable models include Mistral Large, Mistral Medium, Mistral Small,
 /// Codestral, and the open-weight Mistral 7B and Mixtral series.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MistralConfig {
     pub api_key: String,
     pub base_url: String,
 }
+
+crate::redact::redacted_debug!(MistralConfig { base_url } secret { api_key });
 
 impl MistralConfig {
     pub fn new(api_key: impl Into<String>) -> Self {

@@ -11,13 +11,15 @@ use super::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 
 const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenRouterConfig {
     pub api_key: String,
     pub base_url: String,
     pub referer: Option<String>,
     pub app_id: Option<String>,
 }
+
+crate::redact::redacted_debug!(OpenRouterConfig { base_url, referer, app_id } secret { api_key });
 
 impl OpenRouterConfig {
     pub fn new(api_key: impl Into<String>) -> Self {
