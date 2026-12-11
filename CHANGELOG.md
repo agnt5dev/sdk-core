@@ -4,6 +4,7 @@
 
 ### Added
 
+- The runtime's timer limits reach bindings as typed errors. A set it refuses answers `ErrorCode::TimerTooFar` (due later than the longest delay), `ErrorCode::TimerLimitReached` (the instance has its pending limit pending) or `ErrorCode::TimerTooLarge` (content over the content limit), none retryable. `instance_timers::InstanceTimerRefusal::of(&error)` gives the numbers the limit's error names: `limit`, `size_bytes` and `limit_bytes`, or `due_at_ns` and `longest_delay_ms`. A runtime that predates the limits answers as before.
 - Model calls can carry their cost bounds, for runs with a cost cap. `BeginActivationRequest` gains `model_bounds`, a `ModelCallBounds` with the call's `provider`, `model`, `max_output_tokens` (0 when the provider picks the limit) and `input_bytes` (UTF-8 bytes of the messages, system prompt and tool schemas). A runtime that caps a run's cost reserves the call's largest cost before it runs, and refuses a `MODEL` begin without bounds on a capped run.
 - `ActivationExecutionReceipt` gains `spend`, the `ActivationSpendReceipt` the runtime returns for a model call on a capped run. When it is set, send its `max_output_tokens` to the provider, so the call can't spend more than the runtime reserved. It is `None` for other activations, for uncapped runs and from a runtime that predates the cap.
 - `FailActivationRequest` gains `usage`, what a failed model call billed when the provider reported it, so a capped run counts it.
