@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The runtime's timer limits reach bindings as typed errors. A set it refuses answers `ErrorCode::TimerTooFar` (due later than the longest delay), `ErrorCode::TimerLimitReached` (the instance has its pending limit pending) or `ErrorCode::TimerTooLarge` (content over the content limit), none retryable. `instance_timers::InstanceTimerRefusal::of(&error)` gives the numbers the limit's error names: `limit`, `size_bytes` and `limit_bytes`, or `due_at_ns` and `longest_delay_ms`. A runtime that predates the limits answers as before.
+
 ## 0.6.0 - 2026-12-11
 
 ### Added

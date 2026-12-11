@@ -128,7 +128,10 @@ service EngineService {
   // Set a timer on the calling run's own agent instance, under the run's
   // lease. The runtime fixes the due time from its own clock. A retry of the
   // same step answers the timer it first set, whatever its state now. Answers
-  // UNIMPLEMENTED while the runtime has instance timer keys off.
+  // UNIMPLEMENTED while the runtime has instance timer keys off. A set the
+  // timer limits refuse answers INVALID_ARGUMENT with an InstanceTimerRefusal
+  // in the status details, and sets nothing; a retry of the step answers the
+  // same.
   rpc SetInstanceTimer(SetInstanceTimerRequest) returns (InstanceTimer);
 
   // Cancel a timer of the calling run's own instance by its key, whichever
@@ -992,6 +995,35 @@ message SetInstanceTimerRequest {
   string step_key = 7;
   // The thread the timer's event joins: the run's own.
   string thread_id = 8;
+}
+
+// Why SetInstanceTimer refused a set, carried in the details of its
+// INVALID_ARGUMENT status so an SDK can raise the limit's own error. A status,
+// not an outcome in InstanceTimer, so an SDK that predates the limits refuses
+// the set too instead of reading it as a timer.
+message InstanceTimerRefusal {
+  InstanceTimerRefusalReason reason = 1;
+  string message = 2;
+  // LIMIT_REACHED: how many timers an instance may have pending.
+  int64 limit = 3;
+  // TOO_LARGE: the content's size and the content limit, in bytes.
+  int64 size_bytes = 4;
+  int64 limit_bytes = 5;
+  // TOO_FAR: when the timer would have been due, by the runtime's clock in
+  // nanoseconds since the epoch, and the longest delay a timer takes.
+  int64 due_at_ns = 6;
+  int64 longest_delay_ms = 7;
+}
+
+enum InstanceTimerRefusalReason {
+  INSTANCE_TIMER_REFUSAL_REASON_UNSPECIFIED = 0;
+  // TIMER_TOO_FAR: due later than the longest delay; see longest_delay_ms.
+  INSTANCE_TIMER_REFUSAL_REASON_TOO_FAR = 1;
+  // TIMER_LIMIT_REACHED: the instance has the pending limit pending; see limit.
+  INSTANCE_TIMER_REFUSAL_REASON_LIMIT_REACHED = 2;
+  // TIMER_TOO_LARGE: the content is over the limit; see size_bytes and
+  // limit_bytes.
+  INSTANCE_TIMER_REFUSAL_REASON_TOO_LARGE = 3;
 }
 
 message CancelInstanceTimerRequest {

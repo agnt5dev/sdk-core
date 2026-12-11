@@ -127,11 +127,86 @@ impl TryFrom<pb::CancelInstanceTimerResponse> for InstanceTimerCancel {
     }
 }
 
+/// Why the runtime refused a set under its timer limits, with the numbers the
+/// limit's error names. Only the fields of its own reason are set.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstanceTimerRefusal {
+    /// `TimerLimitReached`: how many timers an instance may have pending.
+    pub limit: i64,
+    /// `TimerTooLarge`: the content's size and the limit, in bytes.
+    pub size_bytes: i64,
+    pub limit_bytes: i64,
+    /// `TimerTooFar`: when the timer would have been due, in nanoseconds
+    /// since the epoch by the runtime's clock, and the longest delay.
+    pub due_at_ns: i64,
+    pub longest_delay_ms: i64,
+}
+
+impl InstanceTimerRefusal {
+    /// The refusal a timer error carries, when the runtime refused a set
+    /// under its limits. `None` for any other error.
+    pub fn of(error: &SdkError) -> Option<Self> {
+        match error {
+            SdkError::InstanceTimer {
+                source: Some(status),
+                ..
+            } => decode_refusal(status.details()).map(|(_, refusal)| refusal),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct GoogleRpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<prost_types::Any>,
+}
+
+const INSTANCE_TIMER_REFUSAL_TYPE_URL: &str = "type.googleapis.com/api.v1.InstanceTimerRefusal";
+
+/// The limit's code and numbers from a refused set's status details. A
+/// reason this SDK doesn't know reads as no refusal, so the status maps by
+/// its code as before.
+fn decode_refusal(details: &[u8]) -> Option<(ErrorCode, InstanceTimerRefusal)> {
+    use pb::InstanceTimerRefusalReason as Reason;
+    use prost::Message;
+    let envelope = GoogleRpcStatus::decode(details).ok()?;
+    let detail = envelope
+        .details
+        .into_iter()
+        .find(|detail| detail.type_url == INSTANCE_TIMER_REFUSAL_TYPE_URL)?;
+    let refusal = pb::InstanceTimerRefusal::decode(detail.value.as_slice()).ok()?;
+    let code = match Reason::try_from(refusal.reason).ok()? {
+        Reason::TooFar => ErrorCode::TimerTooFar,
+        Reason::LimitReached => ErrorCode::TimerLimitReached,
+        Reason::TooLarge => ErrorCode::TimerTooLarge,
+        Reason::Unspecified => return None,
+    };
+    Some((
+        code,
+        InstanceTimerRefusal {
+            limit: refusal.limit,
+            size_bytes: refusal.size_bytes,
+            limit_bytes: refusal.limit_bytes,
+            due_at_ns: refusal.due_at_ns,
+            longest_delay_ms: refusal.longest_delay_ms,
+        },
+    ))
+}
+
 /// Turn a refused instance-timer RPC into a typed error. Callers branch on
 /// [`SdkError::code`], never on the message.
 pub(crate) fn instance_timer_status_error(operation: &str, status: tonic::Status) -> SdkError {
-    // The runtime has instance timer keys off, or predates them.
-    let code = instance_rpc_code(&status, ErrorCode::InstanceTimersNotEnabled);
+    // A set the timer limits refused carries its reason; otherwise the
+    // runtime has instance timer keys off, or predates them.
+    let code = match decode_refusal(status.details()) {
+        Some((code, _)) => code,
+        None => instance_rpc_code(&status, ErrorCode::InstanceTimersNotEnabled),
+    };
     SdkError::InstanceTimer {
         message: format!("{operation} failed: {}", status.message()),
         code,
@@ -187,6 +262,99 @@ mod tests {
             assert_eq!(error.code(), code);
             assert!(!error.is_retryable());
         }
+    }
+
+    /// A refused set as the runtime answers it: INVALID_ARGUMENT with the
+    /// refusal in a google.rpc.Status's details.
+    fn refused(refusal: pb::InstanceTimerRefusal) -> tonic::Status {
+        use prost::Message;
+        let envelope = GoogleRpcStatus {
+            code: tonic::Code::InvalidArgument as i32,
+            message: refusal.message.clone(),
+            details: vec![prost_types::Any {
+                type_url: INSTANCE_TIMER_REFUSAL_TYPE_URL.into(),
+                value: refusal.encode_to_vec(),
+            }],
+        };
+        tonic::Status::with_details(
+            tonic::Code::InvalidArgument,
+            refusal.message,
+            envelope.encode_to_vec().into(),
+        )
+    }
+
+    #[test]
+    fn each_refusal_maps_to_its_code_and_numbers() {
+        use pb::InstanceTimerRefusalReason as Reason;
+        for (refusal, code, expected) in [
+            (
+                pb::InstanceTimerRefusal {
+                    reason: Reason::TooFar as i32,
+                    message: "too far".into(),
+                    due_at_ns: 7,
+                    longest_delay_ms: 34_560_000_000,
+                    ..Default::default()
+                },
+                ErrorCode::TimerTooFar,
+                InstanceTimerRefusal {
+                    due_at_ns: 7,
+                    longest_delay_ms: 34_560_000_000,
+                    ..Default::default()
+                },
+            ),
+            (
+                pb::InstanceTimerRefusal {
+                    reason: Reason::LimitReached as i32,
+                    message: "limit".into(),
+                    limit: 100,
+                    ..Default::default()
+                },
+                ErrorCode::TimerLimitReached,
+                InstanceTimerRefusal {
+                    limit: 100,
+                    ..Default::default()
+                },
+            ),
+            (
+                pb::InstanceTimerRefusal {
+                    reason: Reason::TooLarge as i32,
+                    message: "large".into(),
+                    size_bytes: 17_000,
+                    limit_bytes: 16_384,
+                    ..Default::default()
+                },
+                ErrorCode::TimerTooLarge,
+                InstanceTimerRefusal {
+                    size_bytes: 17_000,
+                    limit_bytes: 16_384,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let error = instance_timer_status_error("SetInstanceTimer", refused(refusal));
+            assert_eq!(error.code(), code);
+            assert!(!error.is_retryable());
+            assert_eq!(InstanceTimerRefusal::of(&error), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_status_without_a_refusal_maps_by_its_code() {
+        let error = instance_timer_status_error(
+            "SetInstanceTimer",
+            tonic::Status::invalid_argument("bad key"),
+        );
+        assert_eq!(error.code(), ErrorCode::InvalidInput);
+        assert_eq!(InstanceTimerRefusal::of(&error), None);
+        // A reason this SDK doesn't know maps as the bare status does.
+        let unknown = instance_timer_status_error(
+            "SetInstanceTimer",
+            refused(pb::InstanceTimerRefusal {
+                reason: 99,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(unknown.code(), ErrorCode::InvalidInput);
     }
 
     #[test]
