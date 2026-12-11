@@ -68,6 +68,11 @@ pub enum ErrorCode {
     /// The runtime doesn't offer timers by key: the feature is off there, or
     /// the runtime predates it. Callers may fall back to an older path.
     InstanceTimersNotEnabled,
+
+    // Agent instance state
+    /// The runtime doesn't serve durable state for this run: it isn't
+    /// stamped durable, or the runtime predates instance state.
+    InstanceStateNotEnabled,
 }
 
 /// Non-exhaustive so a new error doesn't break bindings that match on
@@ -223,6 +228,17 @@ pub enum SdkError {
         #[source]
         source: Option<Box<tonic::Status>>,
     },
+
+    /// A refused instance-state RPC. A conflict or a rule's refusal is not
+    /// an error: it is the change's outcome.
+    #[error("Instance state error ({code:?}): {message}")]
+    InstanceState {
+        message: String,
+        code: ErrorCode,
+        /// The runtime's answer, when the refusal came from it.
+        #[source]
+        source: Option<Box<tonic::Status>>,
+    },
 }
 
 impl SdkError {
@@ -257,6 +273,7 @@ impl SdkError {
             },
             Self::Sandbox { code, .. } => *code,
             Self::InstanceTimer { code, .. } => *code,
+            Self::InstanceState { code, .. } => *code,
             Self::InvalidDataContent { .. } => ErrorCode::InvalidDataContent,
             Self::UnsupportedFunctionality { .. } => ErrorCode::UnsupportedFunctionality,
             Self::FileTooLarge { .. } => ErrorCode::FileTooLarge,
@@ -339,6 +356,13 @@ impl SdkError {
             // Setting a timer is idempotent per step, so a transient refusal
             // can be tried again; every other refusal is final.
             Self::InstanceTimer { code, .. } => match code {
+                ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
+                _ => RetryHint::NotRetryable,
+            },
+
+            // A change is named by its step, and a read waits for the run's
+            // own changes, so both can be sent again after a transient one.
+            Self::InstanceState { code, .. } => match code {
                 ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
                 _ => RetryHint::NotRetryable,
             },

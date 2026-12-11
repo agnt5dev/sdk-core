@@ -3848,7 +3848,8 @@ impl Worker {
         Ok(Some(client))
     }
 
-    /// Authority and routing for an instance-timer request from `run_id`:
+    /// Authority and routing for an instance-timer or instance-state request
+    /// from `run_id`:
     /// the run's lease fields as the worker holds them, which the caller's
     /// metadata cannot replace, and the project the request belongs to.
     fn instance_timer_authority(
@@ -3940,6 +3941,112 @@ impl Worker {
             })
             .await?
             .try_into()
+    }
+
+    /// The Engine client for an instance-state request, or the error a
+    /// binding sees when the worker has none.
+    async fn instance_state_engine(&self) -> Result<EngineClient> {
+        self.ensure_engine_client()
+            .await?
+            .ok_or_else(|| SdkError::Unavailable {
+                message: "no Engine client for instance state".into(),
+                service: Some("engine".into()),
+            })
+    }
+
+    /// Change a value of the agent instance of `run_id`, as that run.
+    ///
+    /// `metadata` is the run's dispatch metadata; the worker adds its own
+    /// lease authority, so the runtime accepts the change only from the
+    /// attempt that currently holds the run. A conflict or a refusal comes
+    /// back as the result's outcome, with the runtime's reason.
+    pub async fn change_instance_state(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        change: crate::instance_state::ChangeInstanceState,
+    ) -> Result<crate::instance_state::InstanceStateChangeResult> {
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let mut engine = self.instance_state_engine().await?;
+        engine
+            .change_instance_state(change.into_request(project_id, run_id, metadata))
+            .await?
+            .try_into()
+    }
+
+    /// Read the state of the agent instance of `run_id`, as that run: its
+    /// durable values and the run's ephemeral ones.
+    pub async fn read_instance_state(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        read: crate::instance_state::ReadInstanceState,
+    ) -> Result<crate::instance_state::InstanceStateRead> {
+        use crate::pb::read_instance_state_request::Selector;
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let mut engine = self.instance_state_engine().await?;
+        let selector = match read.selector {
+            crate::instance_state::ReadSelector::Key(key) => Selector::Key(key),
+            crate::instance_state::ReadSelector::Prefix(prefix) => Selector::Prefix(prefix),
+        };
+        let response = engine
+            .read_instance_state(crate::pb::ReadInstanceStateRequest {
+                project_id,
+                run_id,
+                metadata,
+                target: None,
+                selector: Some(selector),
+                with_values: read.with_values,
+                read_id: read.read_id,
+                min_offset: read.min_offset,
+            })
+            .await?;
+        Ok(response.into())
+    }
+
+    /// Keep reads `run_id` made that no change carried, so a later attempt
+    /// of the run reads what this one did. Returns the record's offset.
+    pub async fn keep_instance_state_reads(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        reads: Vec<crate::instance_state::KeptRead>,
+    ) -> Result<u64> {
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let mut engine = self.instance_state_engine().await?;
+        let response = engine
+            .keep_instance_state_reads(crate::pb::KeepInstanceStateReadsRequest {
+                project_id,
+                run_id,
+                metadata,
+                reads: reads.into_iter().map(Into::into).collect(),
+            })
+            .await?;
+        Ok(response.offset)
+    }
+
+    /// The change log of the agent instance of `run_id`, newest first.
+    pub async fn instance_state_history(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        query: crate::instance_state::InstanceStateHistoryQuery,
+    ) -> Result<crate::instance_state::InstanceStateHistory> {
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let mut engine = self.instance_state_engine().await?;
+        let response = engine
+            .instance_state_history(crate::pb::InstanceStateHistoryRequest {
+                project_id,
+                run_id,
+                metadata,
+                target: None,
+                key: query.key.unwrap_or_default(),
+                by_run_id: query.by_run_id.unwrap_or_default(),
+                limit: query.limit,
+                before: query.before,
+            })
+            .await?;
+        Ok(response.into())
     }
 
     fn start_push_lease_renewal(
@@ -9207,3 +9314,7 @@ mod pull_shutdown_tests;
 #[cfg(test)]
 #[path = "worker_instance_timer_tests.rs"]
 mod instance_timer_tests;
+
+#[cfg(test)]
+#[path = "worker_instance_state_tests.rs"]
+mod instance_state_tests;

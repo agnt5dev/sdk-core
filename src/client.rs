@@ -1813,9 +1813,12 @@ impl EngineClient {
         &mut self,
         request: crate::pb::SetInstanceTimerRequest,
     ) -> Result<crate::pb::InstanceTimer> {
-        self.instance_timer_call("SetInstanceTimer", request, |client, request| {
-            Box::pin(async move { client.set_instance_timer(request).await })
-        })
+        self.instance_timer_call(
+            "SetInstanceTimer",
+            request,
+            crate::instance_timers::instance_timer_status_error,
+            |client, request| Box::pin(async move { client.set_instance_timer(request).await }),
+        )
         .await
     }
 
@@ -1827,19 +1830,89 @@ impl EngineClient {
         &mut self,
         request: crate::pb::CancelInstanceTimerRequest,
     ) -> Result<crate::pb::CancelInstanceTimerResponse> {
-        self.instance_timer_call("CancelInstanceTimer", request, |client, request| {
-            Box::pin(async move { client.cancel_instance_timer(request).await })
-        })
+        self.instance_timer_call(
+            "CancelInstanceTimer",
+            request,
+            crate::instance_timers::instance_timer_status_error,
+            |client, request| Box::pin(async move { client.cancel_instance_timer(request).await }),
+        )
         .await
     }
 
-    /// Send an instance-timer request, retrying the exact request on a
-    /// transient status: both RPCs answer a repeated step with its first
-    /// result.
+    /// Change a value of the agent instance that owns `request.run_id`.
+    ///
+    /// The runtime names the change from the run and `request.step_key`, so
+    /// retrying the exact request after a lost answer returns the first
+    /// result instead of changing the value twice. A conflict or refusal is
+    /// the answer's outcome, not an error.
+    pub async fn change_instance_state(
+        &mut self,
+        request: crate::pb::ChangeInstanceStateRequest,
+    ) -> Result<crate::pb::ChangeInstanceStateResponse> {
+        self.instance_timer_call(
+            "ChangeInstanceState",
+            request,
+            crate::instance_state::instance_state_status_error,
+            |client, request| Box::pin(async move { client.change_instance_state(request).await }),
+        )
+        .await
+    }
+
+    /// Read the state of the agent instance that owns `request.run_id`. A
+    /// node that hasn't applied the run's own changes yet answers
+    /// UNAVAILABLE, and the same read is sent again.
+    pub async fn read_instance_state(
+        &mut self,
+        request: crate::pb::ReadInstanceStateRequest,
+    ) -> Result<crate::pb::ReadInstanceStateResponse> {
+        self.instance_timer_call(
+            "ReadInstanceState",
+            request,
+            crate::instance_state::instance_state_status_error,
+            |client, request| Box::pin(async move { client.read_instance_state(request).await }),
+        )
+        .await
+    }
+
+    /// Keep a run's reads that no change has carried. Keeping the same reads
+    /// again changes nothing, so the exact request can be retried.
+    pub async fn keep_instance_state_reads(
+        &mut self,
+        request: crate::pb::KeepInstanceStateReadsRequest,
+    ) -> Result<crate::pb::KeepInstanceStateReadsResponse> {
+        self.instance_timer_call(
+            "KeepInstanceStateReads",
+            request,
+            crate::instance_state::instance_state_status_error,
+            |client, request| {
+                Box::pin(async move { client.keep_instance_state_reads(request).await })
+            },
+        )
+        .await
+    }
+
+    /// The change log of the agent instance that owns `request.run_id`.
+    pub async fn instance_state_history(
+        &mut self,
+        request: crate::pb::InstanceStateHistoryRequest,
+    ) -> Result<crate::pb::InstanceStateHistoryResponse> {
+        self.instance_timer_call(
+            "InstanceStateHistory",
+            request,
+            crate::instance_state::instance_state_status_error,
+            |client, request| Box::pin(async move { client.instance_state_history(request).await }),
+        )
+        .await
+    }
+
+    /// Send a request about the calling run's own agent instance, retrying
+    /// the exact request on a transient status: each RPC answers a repeated
+    /// step with its first result. `to_error` types a final refusal.
     async fn instance_timer_call<Req, Resp, Call>(
         &mut self,
         operation: &'static str,
         request: Req,
+        to_error: fn(&str, tonic::Status) -> SdkError,
         call: Call,
     ) -> Result<Resp>
     where
@@ -1864,15 +1937,11 @@ impl EngineClient {
                         attempt = attempt + 1,
                         status = %status,
                         operation,
-                        "instance timer request hit a transient gRPC status; retrying the exact request"
+                        "instance request hit a transient gRPC status; retrying the exact request"
                     );
                     sleep_engine_retry(attempt).await;
                 }
-                Err(status) => {
-                    return Err(crate::instance_timers::instance_timer_status_error(
-                        operation, status,
-                    ))
-                }
+                Err(status) => return Err(to_error(operation, status)),
             }
         }
         // The last attempt never retries, so the loop returns before here.

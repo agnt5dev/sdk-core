@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Durable state for agent instances. `Worker::change_instance_state`, `read_instance_state`, `keep_instance_state_reads` and `instance_state_history` call the Engine's new instance-state RPCs as a run of the instance, with the run's lease authority, and retry the exact request on a transient status: the runtime names a change from the run and its step key, so a retry returns the first result. The bindings' types are in `instance_state`. A conflict or a refusal is the change's `ChangeOutcome` with the runtime's reason, not an error; a runtime that doesn't serve state for the run answers `ErrorCode::InstanceStateNotEnabled`.
+
 ## 0.5.0 - 2026-12-04
 
 ### Added
