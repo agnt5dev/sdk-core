@@ -1821,9 +1821,12 @@ impl EngineClient {
         &mut self,
         request: crate::pb::SetInstanceTimerRequest,
     ) -> Result<crate::pb::InstanceTimer> {
-        self.instance_timer_call("SetInstanceTimer", request, |client, request| {
-            Box::pin(async move { client.set_instance_timer(request).await })
-        })
+        self.instance_call(
+            "SetInstanceTimer",
+            request,
+            crate::instance_timers::instance_timer_status_error,
+            |client, request| Box::pin(async move { client.set_instance_timer(request).await }),
+        )
         .await
     }
 
@@ -1835,19 +1838,72 @@ impl EngineClient {
         &mut self,
         request: crate::pb::CancelInstanceTimerRequest,
     ) -> Result<crate::pb::CancelInstanceTimerResponse> {
-        self.instance_timer_call("CancelInstanceTimer", request, |client, request| {
-            Box::pin(async move { client.cancel_instance_timer(request).await })
-        })
+        self.instance_call(
+            "CancelInstanceTimer",
+            request,
+            crate::instance_timers::instance_timer_status_error,
+            |client, request| Box::pin(async move { client.cancel_instance_timer(request).await }),
+        )
         .await
     }
 
-    /// Send an instance-timer request, retrying the exact request on a
-    /// transient status: both RPCs answer a repeated step with its first
-    /// result.
-    async fn instance_timer_call<Req, Resp, Call>(
+    /// Set a cron on the agent instance that owns `request.run_id`, or
+    /// replace the one with `request.key`. The runtime keeps one set per
+    /// step, so retrying the exact request after a lost answer returns what
+    /// the first set decided, refusals included.
+    pub async fn set_instance_cron(
+        &mut self,
+        request: crate::pb::SetInstanceCronRequest,
+    ) -> Result<crate::pb::SetInstanceCronResponse> {
+        self.instance_call(
+            "SetInstanceCron",
+            request,
+            crate::instance_crons::instance_cron_status_error,
+            |client, request| Box::pin(async move { client.set_instance_cron(request).await }),
+        )
+        .await
+    }
+
+    /// Cancel the cron with `request.key` on the agent instance that owns
+    /// `request.run_id`. Retrying the exact request after a lost answer
+    /// returns what the first cancel found.
+    pub async fn cancel_instance_cron(
+        &mut self,
+        request: crate::pb::CancelInstanceCronRequest,
+    ) -> Result<crate::pb::CancelInstanceCronResponse> {
+        self.instance_call(
+            "CancelInstanceCron",
+            request,
+            crate::instance_crons::instance_cron_status_error,
+            |client, request| Box::pin(async move { client.cancel_instance_cron(request).await }),
+        )
+        .await
+    }
+
+    /// List the active crons of the agent instance that owns
+    /// `request.run_id`. It only reads, so a retry is always safe.
+    pub async fn list_instance_crons(
+        &mut self,
+        request: crate::pb::ListInstanceCronsRequest,
+    ) -> Result<crate::pb::ListInstanceCronsResponse> {
+        self.instance_call(
+            "ListInstanceCrons",
+            request,
+            crate::instance_crons::instance_cron_status_error,
+            |client, request| Box::pin(async move { client.list_instance_crons(request).await }),
+        )
+        .await
+    }
+
+    /// Send a request about a run's own agent instance, retrying the exact
+    /// request on a transient status: each of these RPCs answers a repeated
+    /// step with its first result, or only reads. `refusal` turns a final
+    /// status into the feature's typed error.
+    async fn instance_call<Req, Resp, Call>(
         &mut self,
         operation: &'static str,
         request: Req,
+        refusal: fn(&str, tonic::Status) -> SdkError,
         call: Call,
     ) -> Result<Resp>
     where
@@ -1872,19 +1928,15 @@ impl EngineClient {
                         attempt = attempt + 1,
                         status = %status,
                         operation,
-                        "instance timer request hit a transient gRPC status; retrying the exact request"
+                        "instance request hit a transient gRPC status; retrying the exact request"
                     );
                     sleep_engine_retry(attempt).await;
                 }
-                Err(status) => {
-                    return Err(crate::instance_timers::instance_timer_status_error(
-                        operation, status,
-                    ))
-                }
+                Err(status) => return Err(refusal(operation, status)),
             }
         }
         // The last attempt never retries, so the loop returns before here.
-        unreachable!("instance timer retry loop always returns")
+        unreachable!("instance request retry loop always returns")
     }
 
     /// Make the run wait for the approval requests this attempt got from

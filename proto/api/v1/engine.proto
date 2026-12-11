@@ -137,6 +137,25 @@ service EngineService {
   // has instance timer keys off.
   rpc CancelInstanceTimer(CancelInstanceTimerRequest) returns (CancelInstanceTimerResponse);
 
+  // --- Agent instance crons ---
+
+  // Set a cron on the calling run's own agent instance, under the run's
+  // lease, or replace the cron with its key from the first occurrence after
+  // the set. The runtime computes occurrences from its own clock. A retry of
+  // the same step answers the first outcome. Answers UNIMPLEMENTED while the
+  // runtime has instance crons off.
+  rpc SetInstanceCron(SetInstanceCronRequest) returns (SetInstanceCronResponse);
+
+  // Cancel a cron of the calling run's own instance by its key: no later
+  // occurrence fires, and its events still waiting are withdrawn. A retry of
+  // the same step answers the first outcome. Answers UNIMPLEMENTED while the
+  // runtime has instance crons off.
+  rpc CancelInstanceCron(CancelInstanceCronRequest) returns (CancelInstanceCronResponse);
+
+  // List the crons of the calling run's own instance. Answers UNIMPLEMENTED
+  // while the runtime has instance crons off.
+  rpc ListInstanceCrons(ListInstanceCronsRequest) returns (ListInstanceCronsResponse);
+
   // --- Jobs + Batches ---
 
   rpc GetJob(GetJobRequest) returns (GetJobResponse);
@@ -974,6 +993,124 @@ message CancelInstanceTimerResponse {
   // The timer the key named, in its state after the cancel. Unset for
   // NOT_FOUND.
   InstanceTimer timer = 2;
+}
+
+// A recurring cron on an agent instance, named by its key within the
+// instance. Cron keys and timer keys are apart.
+message InstanceCron {
+  string key = 1;
+  // Five fields: minute, hour, day of month, month and day of week.
+  string cron = 2;
+  // An IANA time zone, such as Europe/Berlin.
+  string timezone = 3;
+  // The content each occurrence's event carries, as JSON.
+  bytes content = 4;
+  // The thread every occurrence joins. Empty: each starts its own.
+  string thread_id = 5;
+  // What happens to missed occurrences: fire_once or skip.
+  string missed = 6;
+  // Goes up by one on each replacement; an identical set keeps it.
+  int64 version = 7;
+  // The next occurrence, in nanoseconds since the epoch. 0 when the
+  // expression has no occurrence ahead, or the cron is cancelled.
+  int64 next_occurrence_ns = 8;
+  // When the cron last added an event, by its first scheduled occurrence.
+  // 0 before its first fire.
+  int64 last_fired_ns = 9;
+  // The run that set it. Empty when the customer's backend set it.
+  string set_by_run_id = 10;
+  int64 set_at_ns = 11;
+  // active or cancelled.
+  string state = 12;
+}
+
+message SetInstanceCronRequest {
+  string project_id = 1;
+  // The calling run: a run of the instance the cron is set on.
+  string run_id = 2;
+  // The worker's lease authority, as for SetInstanceTimerRequest.
+  map<string, string> metadata = 3;
+  string key = 4;
+  string cron = 5;
+  string timezone = 6;
+  // The content each occurrence's event carries, as JSON.
+  bytes content = 7;
+  // The thread every occurrence joins. Empty: each starts its own.
+  string thread_id = 8;
+  // fire_once (the default when empty) or skip.
+  string missed = 9;
+  // The setting step's stable key within the run. A retry of the step sends
+  // the same key and gets the same outcome.
+  string step_key = 10;
+}
+
+enum InstanceCronSetOutcome {
+  INSTANCE_CRON_SET_OUTCOME_UNSPECIFIED = 0;
+  // A new cron, or a replacement at the next version.
+  INSTANCE_CRON_SET_OUTCOME_SET = 1;
+  // The cron already had this definition; nothing changed.
+  INSTANCE_CRON_SET_OUTCOME_UNCHANGED = 2;
+  // INVALID_CRON: the expression, time zone or key is refused; see reason.
+  INSTANCE_CRON_SET_OUTCOME_INVALID = 3;
+  // CRON_LIMIT_REACHED: the instance has the cron limit; see limit.
+  INSTANCE_CRON_SET_OUTCOME_LIMIT_REACHED = 4;
+  // CRON_TOO_LARGE: the content is over the limit; see size_bytes and
+  // limit_bytes.
+  INSTANCE_CRON_SET_OUTCOME_TOO_LARGE = 5;
+}
+
+message SetInstanceCronResponse {
+  InstanceCronSetOutcome outcome = 1;
+  // The cron as it stands. Set for SET and UNCHANGED.
+  InstanceCron cron = 2;
+  // Why the set was refused: INVALID, LIMIT_REACHED or TOO_LARGE.
+  string reason = 3;
+  // The cron limit, for LIMIT_REACHED.
+  int64 limit = 4;
+  // The content's size and the limit, for TOO_LARGE.
+  int64 size_bytes = 5;
+  int64 limit_bytes = 6;
+}
+
+message CancelInstanceCronRequest {
+  string project_id = 1;
+  // The calling run: a run of the instance whose cron is cancelled.
+  string run_id = 2;
+  // The worker's lease authority, as for SetInstanceTimerRequest.
+  map<string, string> metadata = 3;
+  string key = 4;
+  // The cancelling step's stable key within the run.
+  string step_key = 5;
+}
+
+enum InstanceCronCancelOutcome {
+  INSTANCE_CRON_CANCEL_OUTCOME_UNSPECIFIED = 0;
+  // It was active; no later occurrence fires, and its waiting events are
+  // withdrawn.
+  INSTANCE_CRON_CANCEL_OUTCOME_CANCELLED = 1;
+  // It was already cancelled; nothing changed.
+  INSTANCE_CRON_CANCEL_OUTCOME_ALREADY_CANCELLED = 2;
+  // No cron of the instance has the key; nothing changed.
+  INSTANCE_CRON_CANCEL_OUTCOME_NOT_FOUND = 3;
+}
+
+message CancelInstanceCronResponse {
+  InstanceCronCancelOutcome outcome = 1;
+  // The cron, cancelled. Unset for NOT_FOUND.
+  InstanceCron cron = 2;
+}
+
+message ListInstanceCronsRequest {
+  string project_id = 1;
+  // The calling run: a run of the instance whose crons are listed.
+  string run_id = 2;
+  // The worker's lease authority, as for SetInstanceTimerRequest.
+  map<string, string> metadata = 3;
+}
+
+message ListInstanceCronsResponse {
+  // The instance's active crons, by key.
+  repeated InstanceCron crons = 1;
 }
 
 // =============================================================================

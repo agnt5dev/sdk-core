@@ -68,6 +68,11 @@ pub enum ErrorCode {
     /// The runtime doesn't offer timers by key: the feature is off there, or
     /// the runtime predates it. Callers may fall back to an older path.
     InstanceTimersNotEnabled,
+
+    // Agent instance crons
+    /// The runtime doesn't offer crons on an instance: the feature is off
+    /// there, or the runtime predates it.
+    InstanceCronsNotEnabled,
 }
 
 /// Non-exhaustive so a new error doesn't break bindings that match on
@@ -223,6 +228,15 @@ pub enum SdkError {
         #[source]
         source: Option<Box<tonic::Status>>,
     },
+
+    #[error("Instance cron error ({code:?}): {message}")]
+    InstanceCron {
+        message: String,
+        code: ErrorCode,
+        /// The runtime's answer, when the refusal came from it.
+        #[source]
+        source: Option<Box<tonic::Status>>,
+    },
 }
 
 impl SdkError {
@@ -257,6 +271,7 @@ impl SdkError {
             },
             Self::Sandbox { code, .. } => *code,
             Self::InstanceTimer { code, .. } => *code,
+            Self::InstanceCron { code, .. } => *code,
             Self::InvalidDataContent { .. } => ErrorCode::InvalidDataContent,
             Self::UnsupportedFunctionality { .. } => ErrorCode::UnsupportedFunctionality,
             Self::FileTooLarge { .. } => ErrorCode::FileTooLarge,
@@ -339,6 +354,14 @@ impl SdkError {
             // Setting a timer is idempotent per step, so a transient refusal
             // can be tried again; every other refusal is final.
             Self::InstanceTimer { code, .. } => match code {
+                ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
+                _ => RetryHint::NotRetryable,
+            },
+
+            // A set or cancel answers a repeated step with its first result,
+            // and a list only reads, so a transient refusal can be tried
+            // again; every other refusal is final.
+            Self::InstanceCron { code, .. } => match code {
                 ErrorCode::ServiceUnavailable => RetryHint::RetryableWithBackoff,
                 _ => RetryHint::NotRetryable,
             },

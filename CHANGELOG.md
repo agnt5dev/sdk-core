@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `Worker::set_instance_cron`, `Worker::cancel_instance_cron` and `Worker::list_instance_crons` set, cancel and list recurring crons by key on the agent instance a run belongs to, through the Engine's new `SetInstanceCron`, `CancelInstanceCron` and `ListInstanceCrons` RPCs. They send the run's lease authority as the timer calls do, and a retry of the same step answers what the first set or cancel decided. `instance_crons::InstanceCronInfo` is a cron as the runtime answered it, with its next occurrence and last fire in nanoseconds since the epoch.
+- A set answers `InstanceCronSetOutcome`: `Set`, `Unchanged`, or a refusal with what the runtime said, `Invalid { reason }`, `LimitReached { limit }` or `TooLarge { size_bytes, limit_bytes }`. Refusals are outcomes, not errors, so a binding can record them as the step's result and refuse the same way on replay. A cancel answers `InstanceCronCancelOutcome`: `Cancelled`, `AlreadyCancelled` or `NotFound`. Both enums are `#[non_exhaustive]`.
+- A runtime with instance crons off answers `ErrorCode::InstanceCronsNotEnabled`. Other refusals arrive as the new `SdkError::InstanceCron` variant, with the runtime's `tonic::Status` as its `source()`.
+
 ### Security
 
 - Send the Google Gemini API key in the `x-goog-api-key` header instead of the request URL. Connection and timeout errors used to print the URL, key included, into error messages, run events, spans and logs. Transport errors from every LM provider now also redact credential query parameters such as `key=`.

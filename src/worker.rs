@@ -3942,6 +3942,91 @@ impl Worker {
             .try_into()
     }
 
+    /// The Engine client for an instance-cron request, or why there is none.
+    async fn instance_cron_engine(&self) -> Result<EngineClient> {
+        self.ensure_engine_client()
+            .await?
+            .ok_or_else(|| SdkError::Unavailable {
+                message: "no Engine client for instance crons".into(),
+                service: Some("engine".into()),
+            })
+    }
+
+    /// Set a cron on the agent instance of `run_id`, as that run, or
+    /// replace the one with the request's key from its next occurrence.
+    ///
+    /// `metadata` is the run's dispatch metadata; the worker adds its own
+    /// lease authority, as for [`Worker::set_instance_timer`]. A refused
+    /// expression, the cron limit and content over the limit come back as
+    /// the answer's outcome, not as an error.
+    pub async fn set_instance_cron(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        request: crate::instance_crons::SetInstanceCron,
+    ) -> Result<crate::instance_crons::InstanceCronSet> {
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let mut engine = self.instance_cron_engine().await?;
+        engine
+            .set_instance_cron(crate::pb::SetInstanceCronRequest {
+                project_id,
+                run_id,
+                metadata,
+                key: request.key,
+                cron: request.cron,
+                timezone: request.timezone,
+                content: request.content,
+                thread_id: request.thread_id.unwrap_or_default(),
+                missed: request.missed.as_str().to_string(),
+                step_key: request.step_key,
+            })
+            .await?
+            .try_into()
+    }
+
+    /// Cancel the cron with `key` on the agent instance of `run_id`, as that
+    /// run. `step_key` is the cancelling step's stable key, which makes a
+    /// retry of the same step answer what the first cancel found.
+    pub async fn cancel_instance_cron(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        key: String,
+        step_key: String,
+    ) -> Result<crate::instance_crons::InstanceCronCancel> {
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let mut engine = self.instance_cron_engine().await?;
+        engine
+            .cancel_instance_cron(crate::pb::CancelInstanceCronRequest {
+                project_id,
+                run_id,
+                metadata,
+                key,
+                step_key,
+            })
+            .await?
+            .try_into()
+    }
+
+    /// The active crons of the agent instance of `run_id`, by key, as that
+    /// run sees them.
+    pub async fn list_instance_crons(
+        &self,
+        run_id: String,
+        metadata: HashMap<String, String>,
+    ) -> Result<Vec<crate::instance_crons::InstanceCronInfo>> {
+        let (project_id, metadata) = self.instance_timer_authority(&run_id, metadata)?;
+        let mut engine = self.instance_cron_engine().await?;
+        let response = engine
+            .list_instance_crons(crate::pb::ListInstanceCronsRequest {
+                project_id,
+                run_id,
+                metadata,
+            })
+            .await?;
+        Ok(response.crons.into_iter().map(Into::into).collect())
+    }
+
     fn start_push_lease_renewal(
         &self,
         client: WorkerCoordinatorClient,
@@ -9207,3 +9292,7 @@ mod pull_shutdown_tests;
 #[cfg(test)]
 #[path = "worker_instance_timer_tests.rs"]
 mod instance_timer_tests;
+
+#[cfg(test)]
+#[path = "worker_instance_cron_tests.rs"]
+mod instance_cron_tests;
