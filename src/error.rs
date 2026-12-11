@@ -68,6 +68,12 @@ pub enum ErrorCode {
     /// The runtime doesn't offer timers by key: the feature is off there, or
     /// the runtime predates it. Callers may fall back to an older path.
     InstanceTimersNotEnabled,
+    /// The timer would be due later than the longest delay a timer takes.
+    TimerTooFar,
+    /// The instance already has as many timers pending as it may.
+    TimerLimitReached,
+    /// The timer's content is over the content limit.
+    TimerTooLarge,
 
     // Agent instance messages
     /// The runtime doesn't offer sends from an instance's run: the feature is

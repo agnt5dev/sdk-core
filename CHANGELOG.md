@@ -9,6 +9,15 @@
 ### Upgrade
 
 - `WorkerConfig` has a new public field. A binding that builds it with a struct literal needs `resume_state_by_reference_v1: false`; one that starts from `WorkerConfig::new` is unchanged.
+- The runtime's timer limits reach bindings as typed errors. A set it refuses answers `ErrorCode::TimerTooFar` (due later than the longest delay), `ErrorCode::TimerLimitReached` (the instance has its pending limit pending) or `ErrorCode::TimerTooLarge` (content over the content limit), none retryable. `instance_timers::InstanceTimerRefusal::of(&error)` gives the numbers the limit's error names: `limit`, `size_bytes` and `limit_bytes`, or `due_at_ns` and `longest_delay_ms`. A runtime that predates the limits answers as before.
+- Model calls can carry their cost bounds, for runs with a cost cap. `BeginActivationRequest` gains `model_bounds`, a `ModelCallBounds` with the call's `provider`, `model`, `max_output_tokens` (0 when the provider picks the limit) and `input_bytes` (UTF-8 bytes of the messages, system prompt and tool schemas). A runtime that caps a run's cost reserves the call's largest cost before it runs, and refuses a `MODEL` begin without bounds on a capped run.
+- `ActivationExecutionReceipt` gains `spend`, the `ActivationSpendReceipt` the runtime returns for a model call on a capped run. When it is set, send its `max_output_tokens` to the provider, so the call can't spend more than the runtime reserved. It is `None` for other activations, for uncapped runs and from a runtime that predates the cap.
+- `FailActivationRequest` gains `usage`, what a failed model call billed when the provider reported it, so a capped run counts it.
+- `lm::default_max_output_tokens(provider, model)` returns the output-token limit sdk-core sends when the caller sets none: 16384 for Claude models newer than Opus 4.6, Sonnet 4.6 and Haiku 4.5, 4096 for those and older Claude models, on Anthropic and on Bedrock, and 1024 for Bedrock's other model families. It returns `None` for providers where sdk-core sends no limit, such as OpenAI and Google. Provider names match without regard to case. Use it to fill `ModelCallBounds.max_output_tokens` when the caller set no limit.
+
+### Upgrade
+
+- `ActivationExecutionReceipt` has a new public field, so code that builds one with a struct literal needs `spend: None`. Code that builds `BeginActivationRequest` or `FailActivationRequest` field by field needs `model_bounds: None` or `usage: None`, or `..Default::default()`.
 
 ## 0.6.0 - 2026-12-11
 
