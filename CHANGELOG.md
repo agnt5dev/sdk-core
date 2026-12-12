@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Worker::runtime_lag_reporter()` returns a `RuntimeLagReporter`, exported from the crate root. A binding takes it before `run` and calls `report(Duration)` several times a second with how late its event loop ran a callback it had scheduled. It is cheap to clone and safe to use from any thread.
+- A pull worker can grow past its base limit, `min(AGNT5_MAX_CONCURRENCY, AGNT5_MAX_SLOTS)`, toward a ceiling of `min(AGNT5_CONCURRENCY_CEILING, AGNT5_MAX_SLOTS, 100)`, while its binding reports event-loop lag under `AGNT5_RUNTIME_LAG_LIMIT_MS` (default 50 ms).
+  - It grows a step at a time: a quarter of the base (at least one slot) after three reports in a row under the limit, and at most one step a second. Each report counts for at most twice the lag limit, so one long pause does not drop the limit.
+  - When the average lag reaches the limit, or the binding goes two seconds without a report, the limit drops straight to the base and stays there for five seconds. Slots above it retire as their jobs finish, and slots waiting in a poll leave it at once instead of claiming more work.
+  - Only a binding that took a lag reporter before `run` registers the ceiling with the runtime as its session's `max_slots`; any other worker registers its base, exactly as before. A `max_concurrency` set in code stays a hard cap.
+  - The worker logs each limit change at info with the previous and new limit, the lag and the reason, and exports `agnt5.worker.runtime_lag.average`, `agnt5.worker.runtime_lag.state` (`keeping_up`, `lagging`, `stale` or `never_reported`) and `agnt5.worker.slots.limit`, labelled with the worker id. The `Parked polling started` line says why a ceiling does not apply and shows the raw settings.
+- `WorkerConfig::resolved_max_concurrency()` returns the budget that applies: `max_concurrency`, else `AGNT5_MAX_CONCURRENCY`, else 100.
+
+### Changed
+
+- A pull worker's capacity reports carry the slot limit that applies now, so the runtime's scale-up hints follow it.
+- `WorkerConfig::new` leaves `max_concurrency` as `None` instead of copying `AGNT5_MAX_CONCURRENCY` into it; the variable is read when the worker runs. `Some` now always means the worker's code set it.
+
+### Upgrade
+
+- Code that read `WorkerConfig::max_concurrency` expecting the environment's value should call `resolved_max_concurrency()`. The Python and TypeScript bindings only write the field, and only when the user passed a value, so they need no change.
+
 ## 0.6.2 - 2026-12-12
 
 ### Changed

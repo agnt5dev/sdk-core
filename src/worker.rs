@@ -644,8 +644,12 @@ fn runtime_message_from_job_assignment(
     ))
 }
 
-fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name).ok().and_then(|v| v.parse().ok())
+/// `max_concurrency` if set, else `AGNT5_MAX_CONCURRENCY` read through `env`,
+/// else 100.
+fn resolve_max_concurrency(explicit: Option<u32>, env: impl Fn(&str) -> Option<String>) -> u32 {
+    explicit
+        .or_else(|| env("AGNT5_MAX_CONCURRENCY").and_then(|v| v.parse().ok()))
+        .unwrap_or(100)
 }
 
 fn current_time_ms() -> i64 {
@@ -720,7 +724,9 @@ pub struct WorkerConfig {
     /// `max_concurrency` reported at registration (the coordinator's
     /// per-priority headroom denominator). Language bindings can set this
     /// directly; otherwise it falls back to the `AGNT5_MAX_CONCURRENCY` env
-    /// var and finally a default of 100. `None` = "not explicitly set".
+    /// var and finally a default of 100, read when the worker runs.
+    /// `Some` means the worker's code set it, and it then stays a hard cap:
+    /// pull slots never grow past it toward `AGNT5_CONCURRENCY_CEILING`.
     pub max_concurrency: Option<u32>,
 
     /// Whether this worker's language binding handles the runtime's tool
@@ -739,6 +745,12 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
+    /// The concurrency budget that applies: `max_concurrency` if the worker's
+    /// code set it, else `AGNT5_MAX_CONCURRENCY`, else 100.
+    pub fn resolved_max_concurrency(&self) -> u32 {
+        resolve_max_concurrency(self.max_concurrency, |name| std::env::var(name).ok())
+    }
+
     pub fn new(service_name: String, service_version: String, service_type: String) -> Self {
         // Generate a default worker ID, but allow override from environment
         let default_worker_id = Uuid::new_v4().to_string();
@@ -765,12 +777,6 @@ impl WorkerConfig {
             &coordinator_endpoint,
         );
 
-        // Concurrency budget: seed from the env var so existing deployments
-        // keep working; language bindings may overwrite before `run()`.
-        let max_concurrency = std::env::var("AGNT5_MAX_CONCURRENCY")
-            .ok()
-            .and_then(|v| v.parse().ok());
-
         Self {
             service_name,
             service_version,
@@ -780,7 +786,9 @@ impl WorkerConfig {
             ee_endpoint,
             max_retries,
             engine_endpoint,
-            max_concurrency,
+            // Left unset so `Some` always means the worker's code chose it;
+            // AGNT5_MAX_CONCURRENCY is read where the budget is used.
+            max_concurrency: None,
             tool_policy_v1: false,
             resume_state_by_reference_v1: false,
         }
@@ -907,6 +915,9 @@ fn with_project_metadata(
 #[derive(Clone)]
 pub struct Worker {
     config: WorkerConfig,
+    /// The live pull-slot limit, moved by the event-loop lag the language
+    /// binding reports. Slots grow past the base only while it stays low.
+    slot_limit: Arc<crate::slot_limit::SlotLimit>,
     components: Vec<ComponentInfo>,
     metadata: HashMap<String, String>,
     /// Project-bound authority learned during external worker discovery.
@@ -1406,6 +1417,52 @@ async fn wait_for_poll_or_shutdown<T>(
         biased;
         result = poll => Some(result),
         _ = wait_for_pull_stop(stop) => None,
+    }
+}
+
+enum ParkedPollWait<T> {
+    Reply(T),
+    Stopped,
+    /// The slot limit dropped below the live slot count while this slot was
+    /// parked, and this slot took one of the places to give up.
+    Retired,
+}
+
+/// Wait for a poll reply, unless the worker stops or the slot limit drops
+/// below the number of live slots. A parked poll waits up to 30 seconds for
+/// work, so without this a slot above a dropped limit would keep claiming
+/// work for that long after the event loop fell behind.
+///
+/// Leaving a poll has the same edge as shutdown: a reply that has already
+/// arrived wins, and an assignment the runtime granted in the instant the
+/// request was cancelled waits out its claim timeout. Limits drop at most once
+/// per hold-down, so that edge is rare.
+async fn wait_for_poll_stop_or_retire<T>(
+    poll: impl Future<Output = T>,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    slot_limit: &mut tokio::sync::watch::Receiver<usize>,
+    total_slots: &std::sync::atomic::AtomicUsize,
+) -> ParkedPollWait<T> {
+    tokio::pin!(poll);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut poll => return ParkedPollWait::Reply(result),
+            _ = wait_for_pull_stop(stop) => return ParkedPollWait::Stopped,
+            changed = slot_limit.changed() => {
+                if changed.is_err() {
+                    // The limit can no longer change; wait as before.
+                    return match wait_for_poll_or_shutdown(poll, stop).await {
+                        Some(result) => ParkedPollWait::Reply(result),
+                        None => ParkedPollWait::Stopped,
+                    };
+                }
+                let limit = *slot_limit.borrow_and_update();
+                if crate::slot_limit::try_retire_above_limit(total_slots, limit) {
+                    return ParkedPollWait::Retired;
+                }
+            }
+        }
     }
 }
 
@@ -2535,6 +2592,80 @@ async fn report_worker_capacity_with_client(
     }
 }
 
+/// Resolved settings for a run of parked pull slots.
+#[derive(Clone, Debug)]
+struct ParkedSlotSettings {
+    bounds: crate::slot_limit::SlotBounds,
+    min_slots: usize,
+    claim_timeout_ms: i64,
+    retire_empty_polls: usize,
+    capacity_report_interval: Duration,
+}
+
+impl ParkedSlotSettings {
+    /// Read the settings through `env`, so tests can pass their own.
+    fn resolve(
+        max_concurrency: usize,
+        explicit_max_concurrency: bool,
+        lag_reporter_taken: bool,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let usize_var = |name: &str| env(name).and_then(|v| v.parse::<usize>().ok());
+        let bounds = crate::slot_limit::SlotBounds::resolve(
+            max_concurrency,
+            explicit_max_concurrency,
+            lag_reporter_taken,
+            &env,
+        );
+        let min_slots = usize_var("AGNT5_MIN_SLOTS")
+            .unwrap_or(1)
+            .clamp(1, bounds.base);
+        Self {
+            min_slots,
+            claim_timeout_ms: claim_timeout_ms_from(env("AGNT5_CLAIM_TIMEOUT_MS").as_deref()),
+            retire_empty_polls: usize_var("AGNT5_SLOT_RETIRE_EMPTY_POLLS")
+                .filter(|v| *v > 0)
+                .unwrap_or(2),
+            capacity_report_interval: Duration::from_millis(
+                usize_var("AGNT5_CAPACITY_REPORT_INTERVAL_MS")
+                    .unwrap_or(5_000)
+                    .clamp(1_000, 60_000) as u64,
+            ),
+            bounds,
+        }
+    }
+}
+
+/// While the limit is above the base, drop it if the binding goes quiet. At
+/// the base there is nothing to drop, so the task sleeps until the limit grows.
+fn spawn_slot_limit_stale_watch(
+    slot_limit: Arc<crate::slot_limit::SlotLimit>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut changes = slot_limit.subscribe();
+        loop {
+            if slot_limit.current() > slot_limit.base() {
+                tokio::select! {
+                    _ = wait_for_pull_stop(&mut shutdown_rx) => return,
+                    _ = tokio::time::sleep(crate::slot_limit::STALE_CHECK_INTERVAL) => {
+                        slot_limit.check_stale();
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = wait_for_pull_stop(&mut shutdown_rx) => return,
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn spawn_parked_capacity_reporter(
     mut client: WorkerCoordinatorClient,
     worker_id: String,
@@ -2542,12 +2673,10 @@ fn spawn_parked_capacity_reporter(
     open_poll_slots: Arc<std::sync::atomic::AtomicUsize>,
     active_slots: Arc<std::sync::atomic::AtomicUsize>,
     desired_slots: Arc<std::sync::atomic::AtomicUsize>,
-    effective_max_slots: usize,
+    slot_limit: Arc<crate::slot_limit::SlotLimit>,
+    interval: Duration,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    let interval_ms = env_usize("AGNT5_CAPACITY_REPORT_INTERVAL_MS")
-        .unwrap_or(5_000)
-        .clamp(1_000, 60_000) as u64;
     tokio::spawn(async move {
         // One sampler for the reporter's life: CPU use is measured from one
         // report to the next.
@@ -2560,17 +2689,27 @@ fn spawn_parked_capacity_reporter(
             open_poll_slots.clone(),
             active_slots.clone(),
             desired_slots.clone(),
-            effective_max_slots,
+            slot_limit.current(),
             &mut resources,
         )
         .await;
 
-        let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
+        let mut interval = tokio::time::interval(interval);
         loop {
             tokio::select! {
                 _ = wait_for_pull_stop(&mut shutdown_rx) => return,
                 _ = interval.tick() => {
+                    // The limit that applies now, so the runtime's scale-up
+                    // hints stop at the base while the event loop lags.
+                    let effective_max_slots = slot_limit.current();
                     crate::core_metrics::configured(&worker_id, effective_max_slots);
+                    let (average, lag_state) = slot_limit.lag_snapshot();
+                    crate::telemetry::record_worker_runtime_lag(
+                        &worker_id,
+                        average.map(|lag| lag.as_secs_f64() * 1_000.0),
+                        lag_state.as_str(),
+                        effective_max_slots as u64,
+                    );
                     let current_session_id = worker_session_id.lock().await.clone();
                     report_worker_capacity_with_client(
                         &mut client,
@@ -2854,6 +2993,7 @@ struct ParkedPollContext {
     claim_timeout_ms: i64,
     min_slots: usize,
     retire_empty_polls: usize,
+    slot_limit: Arc<crate::slot_limit::SlotLimit>,
     server_slot_scaling: Arc<ServerSlotScalingGate>,
 }
 
@@ -2917,6 +3057,24 @@ fn parked_ramp_spawn_count(total_slots: usize, busy_slots: usize, max_slots: usi
         .saturating_mul(2)
         .min(max_slots)
         .saturating_sub(total_slots)
+}
+
+/// How many slots the supervisor spawns when a slot starts a job, under the
+/// slot limit that applies now. A runtime scale-up hint is throttled and never
+/// takes the worker past that limit.
+fn parked_supervisor_spawn_count(
+    total_slots: usize,
+    active_started: usize,
+    limit: usize,
+    slot_scaling: Option<ServerSlotScalingHint>,
+    try_scale_change: impl FnOnce() -> bool,
+) -> usize {
+    if matches!(slot_scaling, Some(ServerSlotScalingHint::ScaleUp(_)))
+        && (total_slots >= limit || !try_scale_change())
+    {
+        return 0;
+    }
+    parked_hint_spawn_count(total_slots, active_started, limit, slot_scaling)
 }
 
 fn parked_hint_spawn_count(
@@ -2993,13 +3151,25 @@ where
     let retire_threshold = ctx.retire_empty_polls + (slot_id % 2);
     let mut consecutive_empty = 0usize;
     let mut stop_polling = ctx.stop_polling.clone();
+    let mut slot_limit = ctx.slot_limit.subscribe();
     loop {
         if *stop_polling.borrow() {
             return;
         }
+        // When the event loop falls behind, the limit drops back to the base
+        // and a slot above it retires when its job finishes, before it asks
+        // for another.
+        // Reading the limit here also marks it seen, so the poll below wakes
+        // only for a drop that happens while it waits.
+        let limit = *slot_limit.borrow_and_update();
+        if crate::slot_limit::try_retire_above_limit(&ctx.total_slots, limit) {
+            debug!("Parked poll slot {} retiring above the slot limit", slot_id);
+            let _ = ctx.events_tx.send(ParkedSlotEvent::Retired);
+            return;
+        }
         let current_session_id = ctx.worker_session_id.lock().await.clone();
         let poll_guard = InFlightGuard::enter(&ctx.open_poll_slots);
-        let poll_result = wait_for_poll_or_shutdown(
+        let poll_result = wait_for_poll_stop_or_retire(
             client.poll_job(PollJobRequest {
                 worker_id: ctx.worker_id.clone(),
                 worker_session_id: current_session_id.clone(),
@@ -3007,11 +3177,22 @@ where
                 claim_timeout_ms: ctx.claim_timeout_ms,
             }),
             &mut stop_polling,
+            &mut slot_limit,
+            &ctx.total_slots,
         )
         .await;
         drop(poll_guard);
-        let Some(poll_result) = poll_result else {
-            return;
+        let poll_result = match poll_result {
+            ParkedPollWait::Reply(result) => result,
+            ParkedPollWait::Stopped => return,
+            ParkedPollWait::Retired => {
+                debug!(
+                    "Parked poll slot {} left its poll above a dropped slot limit",
+                    slot_id
+                );
+                let _ = ctx.events_tx.send(ParkedSlotEvent::Retired);
+                return;
+            }
         };
 
         match poll_result {
@@ -3487,6 +3668,11 @@ impl Worker {
 
         Self {
             config,
+            slot_limit: Arc::new(crate::slot_limit::SlotLimit::new(
+                crate::slot_limit::lag_limit_from(
+                    std::env::var("AGNT5_RUNTIME_LAG_LIMIT_MS").ok().as_deref(),
+                ),
+            )),
             components,
             metadata,
             connection_authority: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -3511,6 +3697,14 @@ impl Worker {
     /// Get a clone of the journal event queue for use by language SDKs
     pub fn journal_queue(&self) -> JournalEventQueue {
         self.journal_queue.clone()
+    }
+
+    /// A handle for the language binding to report its event loop's lag.
+    /// Take it before `run`: only a worker whose binding took one registers
+    /// `AGNT5_CONCURRENCY_CEILING` with the runtime and may grow past its base
+    /// limit. A worker that never takes one behaves exactly as before.
+    pub fn runtime_lag_reporter(&self) -> crate::RuntimeLagReporter {
+        self.slot_limit.reporter()
     }
 
     /// Flush every queued event for `run_id` before an independently-authored
@@ -5559,7 +5753,7 @@ impl Worker {
         // config (set by a language binding or seeded from the
         // `AGNT5_MAX_CONCURRENCY` env var in `WorkerConfig::new`), default
         // 100. Drives both the local pool size and the registration field.
-        let max_concurrency: u32 = self.config.max_concurrency.unwrap_or(100);
+        let max_concurrency: u32 = self.config.resolved_max_concurrency();
 
         let capabilities = worker_capabilities(&self.components);
         let (supported_protocol_capabilities, required_protocol_capabilities) =
@@ -6868,8 +7062,53 @@ impl Worker {
         &self,
         response_tx: flume::Sender<ServiceMessage>,
         message_handler: F,
-        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
         max_concurrency: usize,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        supported_protocol_capabilities: Vec<String>,
+        required_protocol_capabilities: Vec<String>,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(RuntimeMessage, flume::Sender<ServiceMessage>) -> Fut + Send + Clone + 'static,
+        Fut: std::future::Future<Output = Result<Option<ServiceMessage>>> + Send + 'static,
+    {
+        let settings = self.parked_slot_settings(max_concurrency, |name| std::env::var(name).ok());
+        self.spawn_parked_poll_task_with(
+            settings,
+            response_tx,
+            message_handler,
+            shutdown_rx,
+            in_flight,
+            supported_protocol_capabilities,
+            required_protocol_capabilities,
+        )
+    }
+
+    /// Resolve this worker's parked slot settings, reading the environment
+    /// through `env`. Only a `max_concurrency` the worker's code set pins the
+    /// ceiling to the base, and only a binding that took a lag reporter can
+    /// grow.
+    fn parked_slot_settings(
+        &self,
+        max_concurrency: usize,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> ParkedSlotSettings {
+        ParkedSlotSettings::resolve(
+            max_concurrency,
+            self.config.max_concurrency.is_some(),
+            self.slot_limit.reporter_taken(),
+            env,
+        )
+    }
+
+    /// `spawn_parked_poll_task` with its settings already resolved, so tests
+    /// can run real slots without changing the process environment.
+    fn spawn_parked_poll_task_with<F, Fut>(
+        &self,
+        settings: ParkedSlotSettings,
+        response_tx: flume::Sender<ServiceMessage>,
+        message_handler: F,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
         in_flight: Arc<std::sync::atomic::AtomicUsize>,
         supported_protocol_capabilities: Vec<String>,
         required_protocol_capabilities: Vec<String>,
@@ -6903,17 +7142,17 @@ impl Worker {
         let cancel_tokens = self.cancel_tokens.clone();
         let cancel_hook = self.cancel_hook.clone();
         let revoked_executions = self.revoked_executions.clone();
-        let configured_max_slots = env_usize("AGNT5_MAX_SLOTS").unwrap_or(max_concurrency);
-        let max_slots = configured_max_slots
-            .clamp(1, max_concurrency.max(1))
-            .min(100);
-        let configured_min_slots = env_usize("AGNT5_MIN_SLOTS").unwrap_or(1);
-        let min_slots = configured_min_slots.clamp(1, max_slots);
-        let claim_timeout_ms =
-            claim_timeout_ms_from(std::env::var("AGNT5_CLAIM_TIMEOUT_MS").ok().as_deref());
-        let retire_empty_polls = env_usize("AGNT5_SLOT_RETIRE_EMPTY_POLLS")
-            .filter(|v| *v > 0)
-            .unwrap_or(2);
+        let ParkedSlotSettings {
+            bounds,
+            min_slots,
+            claim_timeout_ms,
+            retire_empty_polls,
+            capacity_report_interval,
+        } = settings;
+        // The base is what the worker ran before growth existed. It may grow
+        // past it, toward the ceiling, while its event loop keeps up.
+        let slot_limit = self.slot_limit.clone();
+        slot_limit.configure(bounds.base, bounds.ceiling);
 
         tokio::spawn(async move {
             if *shutdown_rx.borrow() {
@@ -6952,7 +7191,11 @@ impl Worker {
                 project_id: project_id.clone(),
                 deployment_id: deployment_id.clone(),
                 min_slots,
-                max_slots,
+                // The runtime bounds its scale-up hints by this policy, so it
+                // is the most the worker may grow to; the capacity reports
+                // carry the limit that applies now. A worker that cannot grow
+                // registers its base, exactly as before growth existed.
+                max_slots: bounds.ceiling,
                 capabilities,
                 components,
                 service_name,
@@ -6990,17 +7233,19 @@ impl Worker {
             let worker_session_id = Arc::new(TokioMutex::new(initial_session_id));
 
             eprintln!(
-                "[INFO] Parked polling started (deployment={}, min_slots={}, max_slots={}, server_slot_scaling={})",
+                "[INFO] Parked polling started (deployment={}, min_slots={}, max_slots={}, concurrency_ceiling={}, runtime_lag_limit_ms={}, server_slot_scaling={})",
                 deployment_id,
                 min_slots,
-                max_slots,
+                bounds.base,
+                bounds.describe(),
+                slot_limit.lag_limit().as_millis(),
                 client.negotiated_protocol_capability(
                     crate::client::SERVER_SLOT_SCALING_V1_CAPABILITY
                 )
             );
 
             let open_poll_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            slot_phases.configure(&worker_id, max_slots);
+            slot_phases.configure(&worker_id, slot_limit.current());
             let total_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let busy_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let capacity_reporter = spawn_parked_capacity_reporter(
@@ -7010,11 +7255,18 @@ impl Worker {
                 open_poll_slots.clone(),
                 busy_slots.clone(),
                 total_slots.clone(),
-                max_slots,
+                slot_limit.clone(),
+                capacity_report_interval,
                 shutdown_rx.clone(),
             );
 
             let _capacity_abort = AbortTaskOnDrop(capacity_reporter.abort_handle());
+            // A binding too busy to report is the case the brake is for, and
+            // no report arrives to notice it; check while grown.
+            let stale_watch = bounds
+                .grows()
+                .then(|| spawn_slot_limit_stale_watch(slot_limit.clone(), shutdown_rx.clone()));
+            let _stale_abort = stale_watch.map(|task| AbortTaskOnDrop(task.abort_handle()));
             let (events_tx, mut events_rx) =
                 tokio::sync::mpsc::unbounded_channel::<ParkedSlotEvent>();
             slot_phases.set_started_notifier(events_tx.clone());
@@ -7046,6 +7298,7 @@ impl Worker {
                 claim_timeout_ms,
                 min_slots,
                 retire_empty_polls,
+                slot_limit: slot_limit.clone(),
                 server_slot_scaling: Arc::new(ServerSlotScalingGate::new(Duration::from_millis(
                     PARKED_SLOT_RAMP_THROTTLE_MS,
                 ))),
@@ -7079,20 +7332,15 @@ impl Worker {
                             slot_scaling,
                         }) = event {
                             let total = total_slots.load(std::sync::atomic::Ordering::Relaxed);
-                            let spawn = if matches!(
+                            // Grows past the base only while the event loop
+                            // keeps up; the runtime's hints are bounded the same.
+                            let spawn = parked_supervisor_spawn_count(
+                                total,
+                                active_started,
+                                ctx.slot_limit.current(),
                                 slot_scaling,
-                                Some(ServerSlotScalingHint::ScaleUp(_))
-                            ) && (total >= max_slots || !ctx.server_slot_scaling.try_change())
-                            {
-                                0
-                            } else {
-                                parked_hint_spawn_count(
-                                    total,
-                                    active_started,
-                                    max_slots,
-                                    slot_scaling,
-                                )
-                            };
+                                || ctx.server_slot_scaling.try_change(),
+                            );
                             for _ in 0..spawn {
                                 spawn_parked_slot(
                                     &mut slots,
@@ -7261,13 +7509,14 @@ mod tests {
         is_parked_worker_session_registration_rejection, is_terminal_worker_response,
         is_worker_session_refresh_required_error, negotiated_slot_scaling_hint,
         parked_hint_spawn_count, parked_ramp_spawn_count, parked_runtime_service_response,
-        parked_worker_session_was_refreshed, polled_job_completion_from_service_message,
-        polled_job_suspension_request, record_groups_by_run, require_engine_endpoint,
-        resolve_engine_endpoint, retryable_uncommitted_records_in_reverse,
-        runtime_message_from_job_assignment, stamp_activation_dispatch_metadata,
-        stamp_dispatch_mode, stamp_execution_authority_metadata,
-        stamp_negotiated_protocol_capabilities, stamp_protocol_capability, take_correlation_ids,
-        try_retire_parked_slot, uncommitted_records_in_reverse, valid_activation_artifact_sha256,
+        parked_supervisor_spawn_count, parked_worker_session_was_refreshed,
+        polled_job_completion_from_service_message, polled_job_suspension_request,
+        record_groups_by_run, require_engine_endpoint, resolve_engine_endpoint,
+        retryable_uncommitted_records_in_reverse, runtime_message_from_job_assignment,
+        stamp_activation_dispatch_metadata, stamp_dispatch_mode,
+        stamp_execution_authority_metadata, stamp_negotiated_protocol_capabilities,
+        stamp_protocol_capability, take_correlation_ids, try_retire_parked_slot,
+        uncommitted_records_in_reverse, valid_activation_artifact_sha256,
         wait_for_parked_run_events_flush, with_binding_protocol_capabilities, worker_capabilities,
         worker_protocol_capabilities_for_metadata, ActiveLeaseAuthority, ActiveLeaseSession,
         AppendGroupProgress, CompleteJobSender, EntityStateSender, ParkedSlotEvent,
@@ -9392,6 +9641,117 @@ mod tests {
         ));
     }
 
+    /// A worker whose binding took a lag reporter, with its slot limit
+    /// configured between 16 and 64.
+    fn growable_worker() -> (Worker, crate::RuntimeLagReporter) {
+        let worker = Worker::new(
+            WorkerConfig::new("svc".into(), "v1".into(), "function".into()),
+            vec![],
+            HashMap::new(),
+        );
+        let reporter = worker.runtime_lag_reporter();
+        worker.slot_limit.configure(16, 64);
+        (worker, reporter)
+    }
+
+    /// Every slot is busy and jobs keep arriving: ramp until nothing spawns.
+    fn ramp_under_sustained_demand(
+        limit: &crate::slot_limit::SlotLimit,
+        mut total: usize,
+    ) -> usize {
+        loop {
+            let spawn = parked_supervisor_spawn_count(total, total, limit.current(), None, || true);
+            if spawn == 0 {
+                return total;
+            }
+            total += spawn;
+        }
+    }
+
+    #[test]
+    fn a_binding_that_reports_no_lag_never_grows_past_the_base() {
+        let (worker, _reporter) = growable_worker();
+        assert_eq!(ramp_under_sustained_demand(&worker.slot_limit, 1), 16);
+    }
+
+    #[test]
+    fn a_binding_whose_event_loop_keeps_up_ramps_to_the_live_limit() {
+        let (worker, _reporter) = growable_worker();
+        crate::slot_limit::tests::grow_fully(&worker.slot_limit, 0);
+        assert_eq!(ramp_under_sustained_demand(&worker.slot_limit, 1), 64);
+    }
+
+    #[test]
+    fn a_lagging_event_loop_retires_slots_back_to_the_base() {
+        let (worker, _reporter) = growable_worker();
+        let at = crate::slot_limit::tests::grow_fully(&worker.slot_limit, 0);
+        let total =
+            std::sync::atomic::AtomicUsize::new(ramp_under_sustained_demand(&worker.slot_limit, 1));
+        assert_eq!(total.load(std::sync::atomic::Ordering::Relaxed), 64);
+        crate::slot_limit::tests::lag_until_dropped(&worker.slot_limit, at);
+        while crate::slot_limit::try_retire_above_limit(&total, worker.slot_limit.current()) {}
+        assert_eq!(total.load(std::sync::atomic::Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn a_runtime_scale_up_hint_stops_at_the_limit_that_applies_now() {
+        let hint = Some(ServerSlotScalingHint::ScaleUp(80));
+        let (worker, _reporter) = growable_worker();
+        let limit = &worker.slot_limit;
+        assert_eq!(
+            parked_supervisor_spawn_count(16, 16, limit.current(), hint, || true),
+            0
+        );
+        // One growth step: the hint fills up to the stepped limit, no further.
+        for at in 0..3 {
+            limit.report_at(Duration::from_millis(2), at);
+        }
+        assert_eq!(limit.current(), 20);
+        assert_eq!(
+            parked_supervisor_spawn_count(16, 16, limit.current(), hint, || true),
+            4
+        );
+        // The throttle still applies.
+        assert_eq!(
+            parked_supervisor_spawn_count(16, 16, limit.current(), hint, || false),
+            0
+        );
+    }
+
+    #[test]
+    fn worker_config_leaves_max_concurrency_unset_for_the_environment() {
+        let config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+        assert_eq!(config.max_concurrency, None);
+        let env = |value: &'static str| {
+            move |name: &str| (name == "AGNT5_MAX_CONCURRENCY").then(|| value.to_string())
+        };
+        assert_eq!(super::resolve_max_concurrency(None, env("16")), 16);
+        assert_eq!(super::resolve_max_concurrency(Some(32), env("16")), 32);
+        assert_eq!(super::resolve_max_concurrency(None, |_| None), 100);
+        assert_eq!(super::resolve_max_concurrency(None, env("junk")), 100);
+    }
+
+    #[test]
+    fn an_explicit_max_concurrency_equal_to_the_environment_still_pins_the_ceiling() {
+        let env = |name: &str| match name {
+            "AGNT5_MAX_CONCURRENCY" => Some("16".to_string()),
+            "AGNT5_CONCURRENCY_CEILING" => Some("64".to_string()),
+            _ => None,
+        };
+        let settings = |max_concurrency: Option<u32>| {
+            let mut config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+            config.max_concurrency = max_concurrency;
+            let worker = Worker::new(config, vec![], HashMap::new());
+            let _reporter = worker.runtime_lag_reporter();
+            let budget = worker.config.max_concurrency;
+            worker.parked_slot_settings(super::resolve_max_concurrency(budget, env) as usize, env)
+        };
+        let explicit = settings(Some(16));
+        assert_eq!((explicit.bounds.base, explicit.bounds.ceiling), (16, 16));
+        let from_env = settings(None);
+        assert_eq!((from_env.bounds.base, from_env.bounds.ceiling), (16, 64));
+    }
+
     #[test]
     fn parked_ramp_spawn_count_doubles_demand_within_max_slots() {
         // One busy slot out of one total: spawn one more (1 -> 2).
@@ -9690,6 +10050,10 @@ mod checkpoint_contract_tests;
 #[cfg(test)]
 #[path = "worker_pull_shutdown_tests.rs"]
 mod pull_shutdown_tests;
+
+#[cfg(test)]
+#[path = "worker_slot_growth_tests.rs"]
+mod slot_growth_tests;
 
 #[cfg(test)]
 #[path = "worker_instance_timer_tests.rs"]
