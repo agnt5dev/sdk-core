@@ -879,6 +879,14 @@ mod tests {
         })
     }
 
+    /// Await `future`, failing instead of hanging if it never finishes.
+    /// Paused test time runs ahead to the deadline, so this costs nothing.
+    async fn within<F: std::future::Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(60), future)
+            .await
+            .expect("the flusher never woke")
+    }
+
     fn event_for(run_id: &str) -> JournalEventMessage {
         JournalEventMessage {
             run_id: run_id.to_string(),
@@ -913,12 +921,22 @@ mod tests {
         let queued_at = tokio::time::Instant::now();
         queue.push(event_for("run-1")).unwrap();
 
-        let woke_at = waiter.await.unwrap();
+        let woke_at = within(waiter).await.unwrap();
         assert!(woke_at - queued_at < Duration::from_millis(1));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_event_queued_before_the_flusher_waits_is_not_missed() {
+    async fn a_signal_raised_before_anyone_waits_is_kept() {
+        let queue = queue_with_interval(10_000);
+        queue.push(event_for("run-1")).unwrap();
+
+        let woke = tokio::time::timeout(Duration::from_millis(1), queue.wait_for_work()).await;
+
+        assert!(woke.is_ok(), "a push made before the wait was lost");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_queued_before_the_flusher_waits_is_drained_at_once() {
         let queue = queue_with_interval(10_000);
         queue.push(event_for("run-1")).unwrap();
         let mut pacer = FlushPacer::new(10_000);
@@ -933,24 +951,26 @@ mod tests {
         let queue = queue_with_interval(50);
         let mut pacer = FlushPacer::new(50);
         queue.push(event_for("run-1")).unwrap();
-        pacer.wait(&queue).await;
+        within(pacer.wait(&queue)).await;
         queue.drain_batch(100);
         pacer.drained(true);
         queue.push(event_for("run-1")).unwrap();
 
         let started = tokio::time::Instant::now();
-        pacer.wait(&queue).await;
+        within(pacer.wait(&queue)).await;
 
         assert!(started.elapsed() >= Duration::from_millis(50));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_queue_holding_only_held_runs_does_not_wake_the_flusher_until_release() {
-        let queue = queue_with_interval(50);
-        let mut pacer = FlushPacer::new(50);
+        // An interval far longer than the probes below, so only the release's
+        // own signal can wake the flusher in time.
+        let queue = queue_with_interval(10_000);
+        let mut pacer = FlushPacer::new(10_000);
         queue.hold_run("run-1");
         queue.push(event_for("run-1")).unwrap();
-        pacer.wait(&queue).await;
+        within(pacer.wait(&queue)).await;
         // The flusher can't send a held run's events.
         pacer.drained(false);
 
@@ -970,7 +990,7 @@ mod tests {
         let queue = queue_with_interval(50);
         let mut pacer = FlushPacer::new(50);
         queue.push(event_for("run-a")).unwrap();
-        pacer.wait(&queue).await;
+        within(pacer.wait(&queue)).await;
         let drained = queue.drain_batch(10);
         pacer.drained(true);
 
@@ -982,7 +1002,7 @@ mod tests {
         queue.flush_soon();
 
         let started = tokio::time::Instant::now();
-        pacer.wait(&queue).await;
+        within(pacer.wait(&queue)).await;
         assert!(
             started.elapsed() >= Duration::from_millis(50),
             "a retry after a failed send went out after {:?}, before the interval",
@@ -995,7 +1015,7 @@ mod tests {
         let queue = queue_with_interval(10_000);
         let mut pacer = FlushPacer::new(10_000);
         queue.push(event_for("run-1")).unwrap();
-        pacer.wait(&queue).await;
+        within(pacer.wait(&queue)).await;
         pacer.drained(true);
         queue.push(event_for("run-1")).unwrap();
 
