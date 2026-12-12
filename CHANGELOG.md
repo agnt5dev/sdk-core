@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The journal flusher sleeps until an event is queued instead of waking every `AGNT5_JOURNAL_FLUSH_INTERVAL_MS`. The first event after a quiet spell goes out at once, events that keep arriving are batched one drain per interval, and a released run's events, or those a completion waits on, go out without waiting for the interval. A send that fails is retried after a full interval, as before. A completion now wakes when its run's events leave the queue instead of sleeping in interval steps. The queue raises the signal itself, so a binding that calls `JournalEventQueue::push` directly wakes the flusher too.
+- Core-metric observations are built only when the `agnt5.core_metrics` log target is enabled (`AGNT5_CORE_METRICS_LOGS=1`). The timing histograms are unchanged.
+
 ## 0.6.1 - 2026-12-12
 
 ### Added

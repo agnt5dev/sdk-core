@@ -46,6 +46,7 @@
 //! ```
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
@@ -247,6 +248,10 @@ pub struct JournalEventQueue {
     /// Counts drains, so a caller waiting for a run's events to leave the
     /// queue wakes when they may have, instead of sleeping in steps.
     drained: Arc<watch::Sender<u64>>,
+    /// Set when events are put back at the front, which happens when a send
+    /// failed. The flusher then waits a full interval before trying again,
+    /// so a down engine is retried at the interval, not as fast as it refuses.
+    requeued: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -339,19 +344,20 @@ impl JournalEventQueue {
             work: Arc::new(Notify::new()),
             urgent: Arc::new(Notify::new()),
             drained: Arc::new(watch::channel(0).0),
+            requeued: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Wait until an event is queued, or a held run is released. A signal
     /// raised while nobody waits is kept, so one raised just before this call
     /// isn't lost.
-    pub async fn wait_for_work(&self) {
+    pub(crate) async fn wait_for_work(&self) {
         self.work.notified().await;
     }
 
     /// Ask the flusher to send what it can now instead of at the end of its
     /// current batching interval, for a caller that is waiting on it.
-    pub fn flush_soon(&self) {
+    pub(crate) fn flush_soon(&self) {
         self.urgent.notify_one();
         self.work.notify_one();
     }
@@ -359,8 +365,13 @@ impl JournalEventQueue {
     /// A receiver that changes each time events leave the queue. Subscribe
     /// before checking the queue, then await `changed()`, so a drain between
     /// the check and the wait still wakes the caller.
-    pub fn subscribe_drained(&self) -> watch::Receiver<u64> {
+    pub(crate) fn subscribe_drained(&self) -> watch::Receiver<u64> {
         self.drained.subscribe()
+    }
+
+    /// Whether events were put back since the last call, clearing the mark.
+    fn take_requeued(&self) -> bool {
+        self.requeued.swap(false, Ordering::AcqRel)
     }
 
     fn signal_drained(&self) {
@@ -370,7 +381,7 @@ impl JournalEventQueue {
 
     /// Whether any queued event belongs to a run that isn't held, which is
     /// what the background flusher can send.
-    pub fn has_unheld_events(&self) -> bool {
+    pub(crate) fn has_unheld_events(&self) -> bool {
         let held = self.held_runs_snapshot();
         let Ok(queue) = self.queue.lock() else {
             return false;
@@ -482,6 +493,7 @@ impl JournalEventQueue {
 
         queue.insert(event, true);
         drop(queue);
+        self.requeued.store(true, Ordering::Release);
         self.work.notify_one();
         Ok(())
     }
@@ -827,6 +839,14 @@ impl FlushPacer {
 
     /// Wait until the next drain is due.
     pub(crate) async fn wait(&mut self, queue: &JournalEventQueue) {
+        if queue.take_requeued() {
+            // The last send failed and put its events back. Wait a full
+            // interval, whatever asked for a flush, so a completion waiting
+            // on those events can't turn the retry into a tight loop.
+            self.interval.reset();
+            self.interval.tick().await;
+            return;
+        }
         if self.idle && !queue.has_unheld_events() {
             queue.wait_for_work().await;
             // Batch whatever follows this event behind a full interval.
@@ -942,6 +962,31 @@ mod tests {
         assert!(
             woke.is_ok(),
             "a released run's events waited for the interval"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_send_waits_a_full_interval_even_when_a_flush_is_asked_for() {
+        let queue = queue_with_interval(50);
+        let mut pacer = FlushPacer::new(50);
+        queue.push(event_for("run-a")).unwrap();
+        pacer.wait(&queue).await;
+        let drained = queue.drain_batch(10);
+        pacer.drained(true);
+
+        // The send failed: the events go back, and a parked completion keeps
+        // asking for them.
+        for event in drained.into_iter().rev() {
+            queue.push_front(event).unwrap();
+        }
+        queue.flush_soon();
+
+        let started = tokio::time::Instant::now();
+        pacer.wait(&queue).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "a retry after a failed send went out after {:?}, before the interval",
+            started.elapsed()
         );
     }
 
