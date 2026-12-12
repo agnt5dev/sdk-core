@@ -1,6 +1,8 @@
 use crate::client::{self, EngineClient, WorkerCoordinatorClient};
 use crate::error::{Result, SdkError};
-use crate::journal_queue::{JournalEventMessage, JournalEventQueue, JournalQueueConfig};
+use crate::journal_queue::{
+    FlushPacer, JournalEventMessage, JournalEventQueue, JournalQueueConfig,
+};
 use crate::pb::{
     execution_engine_service_client::ExecutionEngineServiceClient, runtime_message,
     runtime_service_request, runtime_service_response, service_message, CompleteJobRequest,
@@ -1917,6 +1919,9 @@ async fn wait_for_parked_run_events_flush(
     run_id: &str,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + PARKED_COMPLETION_FLUSH_TIMEOUT;
+    // Subscribed before the first check, so a drain between the check and
+    // the wait still wakes us.
+    let mut drained = journal_queue.subscribe_drained();
     loop {
         {
             // The periodic sender holds this run's barrier until its drained
@@ -1927,13 +1932,16 @@ async fn wait_for_parked_run_events_flush(
                 return true;
             }
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return false;
         }
-        tokio::time::sleep(Duration::from_millis(
-            journal_queue.flush_interval_ms().max(1),
-        ))
-        .await;
+        // The completion is waiting on this run's events, so ask for them
+        // now, then wake when events leave the queue. Rechecking after an
+        // interval anyway keeps a drain the signal missed from stranding us.
+        journal_queue.flush_soon();
+        let recheck = now + Duration::from_millis(journal_queue.flush_interval_ms().max(1));
+        let _ = tokio::time::timeout_at(recheck.min(deadline), drained.changed()).await;
     }
 }
 
@@ -6357,8 +6365,10 @@ impl Worker {
                 let authoritative_project_id = authoritative_project_id_outer.clone();
 
                 let inner = tokio::spawn(async move {
-                    let mut interval =
-                        tokio::time::interval(Duration::from_millis(flush_interval_ms));
+                    // Sleeps while nothing is queued instead of waking every
+                    // interval: on an idle worker those wakeups and empty
+                    // drains were most of the process's CPU.
+                    let mut pacer = FlushPacer::new(flush_interval_ms);
 
                     // Lazily-connected EE client for boundary event writes.
                     // Separate from the Worker's ee_client to avoid lock contention with emit_checkpoint_sync.
@@ -6368,7 +6378,7 @@ impl Worker {
                     let mut engine: Option<EngineClient> = None;
 
                     loop {
-                        interval.tick().await;
+                        pacer.wait(&journal_queue).await;
 
                         // Drain more than one nominal batch when backlog is already present.
                         // This preserves the normal small-batch latency path while allowing
@@ -6393,8 +6403,10 @@ impl Worker {
                             })
                             .collect();
                         if batch.is_empty() {
+                            pacer.drained(false);
                             continue;
                         }
+                        pacer.drained(true);
 
                         // ── Engine path: transient stream + durable AppendBatch ──
                         if let Some(ref ep) = engine_endpoint {
@@ -9197,6 +9209,37 @@ mod tests {
         assert!(wait_for_parked_run_events_flush(&queue, &flush_locks, "run-1").await);
         sender.await.unwrap();
         assert!(!queue.contains_run("run-1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_completion_wakes_as_soon_as_its_run_events_drain() {
+        // A long interval: the completion must not wait for it once the
+        // run's events have left the queue.
+        let queue = JournalEventQueue::new(JournalQueueConfig {
+            flush_interval_ms: 10_000,
+            ..Default::default()
+        });
+        queue
+            .push(JournalEventMessage {
+                run_id: "run-1".to_string(),
+                event_type: "function.completed".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let flush_locks = RunFlushLocks::default();
+        let queue_for_sender = queue.clone();
+        let locks_for_sender = flush_locks.clone();
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let _guard = locks_for_sender.lock_run("run-1").await;
+            queue_for_sender.drain_run_events("run-1");
+        });
+
+        let started = tokio::time::Instant::now();
+        assert!(wait_for_parked_run_events_flush(&queue, &flush_locks, "run-1").await);
+
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        sender.await.unwrap();
     }
 
     #[tokio::test]

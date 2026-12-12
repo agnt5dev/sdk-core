@@ -46,8 +46,10 @@
 //! ```
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Notify};
 
 /// Configuration for the journal event queue
 #[derive(Debug, Clone)]
@@ -56,7 +58,9 @@ pub struct JournalQueueConfig {
     pub max_size: usize,
     /// Maximum batch size for drain_batch
     pub batch_size: usize,
-    /// Flush interval in milliseconds (for reference, not enforced by queue)
+    /// The longest an event waits for the next batch once queued. The
+    /// background flusher sleeps until an event arrives, so an idle worker
+    /// spends nothing on it.
     pub flush_interval_ms: u64,
 }
 
@@ -234,6 +238,20 @@ pub struct JournalEventQueue {
     /// The periodic flusher never selects a held run; an explicit per-run
     /// drain (an inline checkpoint, the completion itself) still takes them.
     held_runs: Arc<Mutex<HashSet<String>>>,
+    /// Raised when an event is queued. Lives in the queue, not in one caller,
+    /// so every path that queues an event wakes the flusher, whichever
+    /// binding or worker path it comes from.
+    work: Arc<Notify>,
+    /// Raised when a released run's events should go out now rather than at
+    /// the end of the current batching interval.
+    urgent: Arc<Notify>,
+    /// Counts drains, so a caller waiting for a run's events to leave the
+    /// queue wakes when they may have, instead of sleeping in steps.
+    drained: Arc<watch::Sender<u64>>,
+    /// Set when events are put back at the front, which happens when a send
+    /// failed. The flusher then waits a full interval before trying again,
+    /// so a down engine is retried at the interval, not as fast as it refuses.
+    requeued: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -323,7 +341,52 @@ impl JournalEventQueue {
             config,
             metrics: Arc::new(Mutex::new(JournalQueueMetrics::default())),
             held_runs: Arc::new(Mutex::new(HashSet::new())),
+            work: Arc::new(Notify::new()),
+            urgent: Arc::new(Notify::new()),
+            drained: Arc::new(watch::channel(0).0),
+            requeued: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Wait until an event is queued, or a held run is released. A signal
+    /// raised while nobody waits is kept, so one raised just before this call
+    /// isn't lost.
+    pub(crate) async fn wait_for_work(&self) {
+        self.work.notified().await;
+    }
+
+    /// Ask the flusher to send what it can now instead of at the end of its
+    /// current batching interval, for a caller that is waiting on it.
+    pub(crate) fn flush_soon(&self) {
+        self.urgent.notify_one();
+        self.work.notify_one();
+    }
+
+    /// A receiver that changes each time events leave the queue. Subscribe
+    /// before checking the queue, then await `changed()`, so a drain between
+    /// the check and the wait still wakes the caller.
+    pub(crate) fn subscribe_drained(&self) -> watch::Receiver<u64> {
+        self.drained.subscribe()
+    }
+
+    /// Whether events were put back since the last call, clearing the mark.
+    fn take_requeued(&self) -> bool {
+        self.requeued.swap(false, Ordering::AcqRel)
+    }
+
+    fn signal_drained(&self) {
+        self.drained
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Whether any queued event belongs to a run that isn't held, which is
+    /// what the background flusher can send.
+    pub(crate) fn has_unheld_events(&self) -> bool {
+        let held = self.held_runs_snapshot();
+        let Ok(queue) = self.queue.lock() else {
+            return false;
+        };
+        queue.by_run.keys().any(|run_id| !held.contains(run_id))
     }
 
     /// Push an event to the queue
@@ -397,6 +460,7 @@ impl JournalEventQueue {
         if let Ok(mut metrics) = self.metrics.lock() {
             metrics.events_queued += 1;
         }
+        self.work.notify_one();
 
         Ok(())
     }
@@ -406,6 +470,8 @@ impl JournalEventQueue {
         let mut queue = self.queue.lock().ok()?;
         while let Some(id) = queue.order.pop_front() {
             if let Some(event) = queue.remove_event(id) {
+                drop(queue);
+                self.signal_drained();
                 return Some(event);
             }
         }
@@ -426,6 +492,9 @@ impl JournalEventQueue {
         );
 
         queue.insert(event, true);
+        drop(queue);
+        self.requeued.store(true, Ordering::Release);
+        self.work.notify_one();
         Ok(())
     }
 
@@ -456,6 +525,8 @@ impl JournalEventQueue {
                 batch.len(),
                 queue.events.len()
             );
+            drop(queue);
+            self.signal_drained();
         }
 
         batch
@@ -502,11 +573,18 @@ impl JournalEventQueue {
     }
 
     /// Return the run to normal periodic flushing. Returns whether it was held.
+    /// A released run has finished, so whatever of it is still queued goes
+    /// out without waiting for the batching interval.
     pub fn release_run(&self, run_id: &str) -> bool {
-        self.held_runs
+        let was_held = self
+            .held_runs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(run_id)
+            .remove(run_id);
+        if was_held && self.contains_run(run_id) {
+            self.flush_soon();
+        }
+        was_held
     }
 
     pub fn is_held(&self, run_id: &str) -> bool {
@@ -568,6 +646,8 @@ impl JournalEventQueue {
                 batch.len(),
                 queue.events.len()
             );
+            drop(queue);
+            self.signal_drained();
         }
         batch
     }
@@ -590,8 +670,12 @@ impl JournalEventQueue {
         }
         queue.by_run.clear();
         queue.events.clear();
+        drop(queue);
 
         log::debug!("Drained {} events from journal queue", events.len());
+        if !events.is_empty() {
+            self.signal_drained();
+        }
         events
     }
 
@@ -622,6 +706,8 @@ impl JournalEventQueue {
                 run_id,
                 queue.events.len()
             );
+            drop(queue);
+            self.signal_drained();
         }
 
         matched
@@ -729,9 +815,227 @@ impl JournalEventQueue {
     }
 }
 
+/// Decides when the background flusher next drains the queue.
+///
+/// While nothing it can send is queued, the flusher sleeps until an event
+/// arrives, so an idle worker wakes for nothing. The first event after that
+/// goes out at once; while events keep arriving they are batched, one drain
+/// per interval, which keeps the interval as the longest an event waits. A
+/// released run's events go out without waiting for the interval.
+pub(crate) struct FlushPacer {
+    interval: tokio::time::Interval,
+    idle: bool,
+}
+
+impl FlushPacer {
+    pub(crate) fn new(flush_interval_ms: u64) -> Self {
+        let mut interval = tokio::time::interval(Duration::from_millis(flush_interval_ms.max(1)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            interval,
+            idle: true,
+        }
+    }
+
+    /// Wait until the next drain is due.
+    pub(crate) async fn wait(&mut self, queue: &JournalEventQueue) {
+        if queue.take_requeued() {
+            // The last send failed and put its events back. Wait a full
+            // interval, whatever asked for a flush, so a completion waiting
+            // on those events can't turn the retry into a tight loop.
+            self.interval.reset();
+            self.interval.tick().await;
+            return;
+        }
+        if self.idle && !queue.has_unheld_events() {
+            queue.wait_for_work().await;
+            // Batch whatever follows this event behind a full interval.
+            self.interval.reset();
+            return;
+        }
+        // Events are waiting: pace drains by the interval, so a signal missed
+        // while the flusher was busy costs at most one interval, as before.
+        tokio::select! {
+            _ = self.interval.tick() => {}
+            _ = queue.urgent.notified() => {}
+        }
+    }
+
+    /// Record whether the last drain sent anything. A drain that found
+    /// nothing returns the flusher to sleeping until work arrives.
+    pub(crate) fn drained(&mut self, sent_any: bool) {
+        self.idle = !sent_any;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue_with_interval(flush_interval_ms: u64) -> JournalEventQueue {
+        JournalEventQueue::new(JournalQueueConfig {
+            flush_interval_ms,
+            ..Default::default()
+        })
+    }
+
+    /// Await `future`, failing instead of hanging if it never finishes.
+    /// Paused test time runs ahead to the deadline, so this costs nothing.
+    async fn within<F: std::future::Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(60), future)
+            .await
+            .expect("the flusher never woke")
+    }
+
+    fn event_for(run_id: &str) -> JournalEventMessage {
+        JournalEventMessage {
+            run_id: run_id.to_string(),
+            event_type: "function.started".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_flusher_waits_for_an_event_instead_of_waking_every_interval() {
+        let queue = queue_with_interval(50);
+        let mut pacer = FlushPacer::new(50);
+
+        let woke = tokio::time::timeout(Duration::from_millis(500), pacer.wait(&queue)).await;
+
+        assert!(woke.is_err(), "an empty queue made a drain due");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_event_is_drained_without_waiting_for_the_interval() {
+        let queue = queue_with_interval(10_000);
+        let waiter = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                let mut pacer = FlushPacer::new(10_000);
+                pacer.wait(&queue).await;
+                tokio::time::Instant::now()
+            })
+        };
+        tokio::task::yield_now().await;
+
+        let queued_at = tokio::time::Instant::now();
+        queue.push(event_for("run-1")).unwrap();
+
+        let woke_at = within(waiter).await.unwrap();
+        assert!(woke_at - queued_at < Duration::from_millis(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_raised_before_anyone_waits_is_kept() {
+        let queue = queue_with_interval(10_000);
+        queue.push(event_for("run-1")).unwrap();
+
+        let woke = tokio::time::timeout(Duration::from_millis(1), queue.wait_for_work()).await;
+
+        assert!(woke.is_ok(), "a push made before the wait was lost");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_queued_before_the_flusher_waits_is_drained_at_once() {
+        let queue = queue_with_interval(10_000);
+        queue.push(event_for("run-1")).unwrap();
+        let mut pacer = FlushPacer::new(10_000);
+
+        let woke = tokio::time::timeout(Duration::from_millis(1), pacer.wait(&queue)).await;
+
+        assert!(woke.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_that_keep_arriving_are_batched_by_the_interval() {
+        let queue = queue_with_interval(50);
+        let mut pacer = FlushPacer::new(50);
+        queue.push(event_for("run-1")).unwrap();
+        within(pacer.wait(&queue)).await;
+        queue.drain_batch(100);
+        pacer.drained(true);
+        queue.push(event_for("run-1")).unwrap();
+
+        let started = tokio::time::Instant::now();
+        within(pacer.wait(&queue)).await;
+
+        assert!(started.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_holding_only_held_runs_does_not_wake_the_flusher_until_release() {
+        // An interval far longer than the probes below, so only the release's
+        // own signal can wake the flusher in time.
+        let queue = queue_with_interval(10_000);
+        let mut pacer = FlushPacer::new(10_000);
+        queue.hold_run("run-1");
+        queue.push(event_for("run-1")).unwrap();
+        within(pacer.wait(&queue)).await;
+        // The flusher can't send a held run's events.
+        pacer.drained(false);
+
+        let woke = tokio::time::timeout(Duration::from_millis(500), pacer.wait(&queue)).await;
+        assert!(woke.is_err(), "held events made the flusher poll");
+
+        assert!(queue.release_run("run-1"));
+        let woke = tokio::time::timeout(Duration::from_millis(1), pacer.wait(&queue)).await;
+        assert!(
+            woke.is_ok(),
+            "a released run's events waited for the interval"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_send_waits_a_full_interval_even_when_a_flush_is_asked_for() {
+        let queue = queue_with_interval(50);
+        let mut pacer = FlushPacer::new(50);
+        queue.push(event_for("run-a")).unwrap();
+        within(pacer.wait(&queue)).await;
+        let drained = queue.drain_batch(10);
+        pacer.drained(true);
+
+        // The send failed: the events go back, and a parked completion keeps
+        // asking for them.
+        for event in drained.into_iter().rev() {
+            queue.push_front(event).unwrap();
+        }
+        queue.flush_soon();
+
+        let started = tokio::time::Instant::now();
+        within(pacer.wait(&queue)).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "a retry after a failed send went out after {:?}, before the interval",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flush_soon_cuts_the_batching_interval_short() {
+        let queue = queue_with_interval(10_000);
+        let mut pacer = FlushPacer::new(10_000);
+        queue.push(event_for("run-1")).unwrap();
+        within(pacer.wait(&queue)).await;
+        pacer.drained(true);
+        queue.push(event_for("run-1")).unwrap();
+
+        queue.flush_soon();
+        let woke = tokio::time::timeout(Duration::from_millis(1), pacer.wait(&queue)).await;
+
+        assert!(woke.is_ok());
+    }
+
+    #[test]
+    fn draining_events_tells_waiters_they_left_the_queue() {
+        let queue = queue_with_interval(50);
+        let drained = queue.subscribe_drained();
+        queue.push(event_for("run-1")).unwrap();
+        assert!(!drained.has_changed().unwrap());
+
+        queue.drain_run_events("run-1");
+
+        assert!(drained.has_changed().unwrap());
+    }
 
     fn create_test_event(event_type: &str, seq: i64) -> JournalEventMessage {
         JournalEventMessage {

@@ -42,7 +42,21 @@ fn runs() -> &'static Mutex<HashMap<String, Execution>> {
     RUNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn emit(worker_id: &str, mut observation: Value) {
+#[cfg(test)]
+thread_local! {
+    static OBSERVATIONS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Log one observation. The line is opt-in (`AGNT5_CORE_METRICS_LOGS=1`)
+/// and filtered out otherwise, yet several are built for every run, so the
+/// observation is built only when the line would be written.
+fn emit(worker_id: &str, observation: impl FnOnce() -> Value) {
+    if !tracing::enabled!(target: "agnt5.core_metrics", tracing::Level::INFO) {
+        return;
+    }
+    #[cfg(test)]
+    OBSERVATIONS_BUILT.with(|built| built.set(built.get() + 1));
+    let mut observation = observation();
     observation["schema_version"] = json!(1);
     observation["worker_id"] = json!(worker_id);
     observation["instance_id"] = json!(format!("{}:{}", clock().incarnation, worker_id));
@@ -52,7 +66,7 @@ fn emit(worker_id: &str, mut observation: Value) {
 pub(crate) fn configured(worker_id: &str, max_slots: usize) {
     emit(
         worker_id,
-        json!({"event": "configured", "at_ms": now_ms(), "max_slots": max_slots}),
+        || json!({"event": "configured", "at_ms": now_ms(), "max_slots": max_slots}),
     );
 }
 
@@ -77,11 +91,10 @@ pub(crate) fn worker_event(
                 },
             );
     }
-    emit(
-        worker_id,
+    emit(worker_id, || {
         json!({"event": event, "at_ms": at_ms, "run_id": run_id, "slot_id": slot_id,
-        "execution_id": format!("{worker_id}:{generation}")}),
-    );
+        "execution_id": format!("{worker_id}:{generation}")})
+    });
     if event == "released" {
         let mut runs = runs()
             .lock()
@@ -102,22 +115,15 @@ pub(crate) fn acknowledged(run_id: &str) {
         .get(run_id)
         .cloned();
     if let Some(execution) = execution {
-        emit(
-            &execution.worker_id,
+        emit(&execution.worker_id, || {
             json!({"event": "acknowledged", "run_id": run_id, "at_ms": now_ms(),
-            "execution_id": format!("{}:{}", execution.worker_id, execution.generation)}),
-        );
+            "execution_id": format!("{}:{}", execution.worker_id, execution.generation)})
+        });
     }
 }
 
-fn timing_observation(
-    run_id: &str,
-    phase: &str,
-    started_ms: f64,
-    ended_ms: f64,
-    outcome: &str,
-) -> Option<Value> {
-    if !matches!(phase, "business" | "begin" | "complete" | "fail")
+fn timing_is_valid(phase: &str, started_ms: f64, ended_ms: f64, outcome: &str) -> bool {
+    !(!matches!(phase, "business" | "begin" | "complete" | "fail")
         || !matches!(
             outcome,
             "success"
@@ -131,8 +137,17 @@ fn timing_observation(
         )
         || !started_ms.is_finite()
         || !ended_ms.is_finite()
-        || ended_ms < started_ms
-    {
+        || ended_ms < started_ms)
+}
+
+fn timing_observation(
+    run_id: &str,
+    phase: &str,
+    started_ms: f64,
+    ended_ms: f64,
+    outcome: &str,
+) -> Option<Value> {
+    if !timing_is_valid(phase, started_ms, ended_ms, outcome) {
         return None;
     }
     Some(
@@ -175,10 +190,10 @@ impl Drop for RpcTimer {
 /// Called by language bindings after a measured body or activation operation.
 /// Telemetry never changes the operation's result or durable retry identity.
 pub fn record_timing(run_id: &str, phase: &str, started_ms: f64, outcome: &str) {
-    let Some(mut observation) = timing_observation(run_id, phase, started_ms, now_ms(), outcome)
-    else {
+    let ended_ms = now_ms();
+    if !timing_is_valid(phase, started_ms, ended_ms, outcome) {
         return;
-    };
+    }
     let execution = runs()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -188,7 +203,6 @@ pub fn record_timing(run_id: &str, phase: &str, started_ms: f64, outcome: &str) 
         return;
     };
     let worker_id = execution.worker_id;
-    observation["execution_id"] = json!(format!("{worker_id}:{}", execution.generation));
     static BODY: OnceLock<Histogram<f64>> = OnceLock::new();
     static ACK: OnceLock<Histogram<f64>> = OnceLock::new();
     let (instrument, name) = if phase == "business" {
@@ -206,14 +220,19 @@ pub fn record_timing(run_id: &str, phase: &str, started_ms: f64, outcome: &str) 
             .build()
     });
     histogram.record(
-        observation["elapsed_ms"].as_f64().unwrap_or_default(),
+        ended_ms - started_ms,
         &[
             KeyValue::new("operation", phase.to_owned()),
             KeyValue::new("result", outcome.to_owned()),
             KeyValue::new("agnt5.worker.id", worker_id.clone()),
         ],
     );
-    emit(&worker_id, observation);
+    emit(&worker_id, || {
+        let mut observation = timing_observation(run_id, phase, started_ms, ended_ms, outcome)
+            .expect("validated above");
+        observation["execution_id"] = json!(format!("{worker_id}:{}", execution.generation));
+        observation
+    });
 }
 
 #[cfg(test)]
@@ -235,6 +254,42 @@ mod tests {
         assert!(timing_observation("run", "business", f64::NAN, 2., "success").is_none());
         assert!(timing_observation("run", "business", 3., 2., "success").is_none());
         assert!(timing_observation("run", "arbitrary_label", 1., 2., "success").is_none());
+    }
+
+    /// The run map is shared by every test thread, so each caller passes its
+    /// own run id.
+    fn observations_built_for_one_run(run_id: &str) -> usize {
+        OBSERVATIONS_BUILT.with(|built| built.set(0));
+        worker_event("claimed", "worker", run_id, 0, 1, 1.);
+        record_timing(run_id, "business", now_ms(), "success");
+        worker_event("released", "worker", run_id, 0, 1, 2.);
+        OBSERVATIONS_BUILT.with(|built| built.get())
+    }
+
+    #[test]
+    fn observations_are_not_built_when_their_log_line_is_filtered_out() {
+        let filtered = tracing_subscriber::fmt()
+            .with_env_filter("agnt5=warn")
+            .with_writer(std::io::sink)
+            .finish();
+        let built = tracing::subscriber::with_default(filtered, || {
+            observations_built_for_one_run("built-filtered")
+        });
+        assert_eq!(built, 0);
+        // The run's bookkeeping still happens, so the release removed it.
+        assert!(!runs().lock().unwrap().contains_key("built-filtered"));
+    }
+
+    #[test]
+    fn observations_are_built_when_their_log_line_is_on() {
+        let logged = tracing_subscriber::fmt()
+            .with_env_filter("agnt5.core_metrics=info")
+            .with_writer(std::io::sink)
+            .finish();
+        let built = tracing::subscriber::with_default(logged, || {
+            observations_built_for_one_run("built-logged")
+        });
+        assert_eq!(built, 3);
     }
 
     #[test]
