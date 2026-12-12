@@ -256,11 +256,13 @@ mod tests {
         assert!(timing_observation("run", "arbitrary_label", 1., 2., "success").is_none());
     }
 
-    fn observations_built_for_one_run() -> usize {
+    /// The run map is shared by every test thread, so each caller passes its
+    /// own run id.
+    fn observations_built_for_one_run(run_id: &str) -> usize {
         OBSERVATIONS_BUILT.with(|built| built.set(0));
-        worker_event("claimed", "worker", "built-test", 0, 1, 1.);
-        record_timing("built-test", "business", now_ms(), "success");
-        worker_event("released", "worker", "built-test", 0, 1, 2.);
+        worker_event("claimed", "worker", run_id, 0, 1, 1.);
+        record_timing(run_id, "business", now_ms(), "success");
+        worker_event("released", "worker", run_id, 0, 1, 2.);
         OBSERVATIONS_BUILT.with(|built| built.get())
     }
 
@@ -270,10 +272,12 @@ mod tests {
             .with_env_filter("agnt5=warn")
             .with_writer(std::io::sink)
             .finish();
-        let built = tracing::subscriber::with_default(filtered, observations_built_for_one_run);
+        let built = tracing::subscriber::with_default(filtered, || {
+            observations_built_for_one_run("built-filtered")
+        });
         assert_eq!(built, 0);
         // The run's bookkeeping still happens, so the release removed it.
-        assert!(!runs().lock().unwrap().contains_key("built-test"));
+        assert!(!runs().lock().unwrap().contains_key("built-filtered"));
     }
 
     #[test]
@@ -282,7 +286,9 @@ mod tests {
             .with_env_filter("agnt5.core_metrics=info")
             .with_writer(std::io::sink)
             .finish();
-        let built = tracing::subscriber::with_default(logged, observations_built_for_one_run);
+        let built = tracing::subscriber::with_default(logged, || {
+            observations_built_for_one_run("built-logged")
+        });
         assert_eq!(built, 3);
     }
 
