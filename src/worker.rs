@@ -2514,6 +2514,44 @@ fn revoke_execution_authority(
     }
 }
 
+/// Stop the runs a poll response says the runtime revoked, such as cancelled
+/// runs. Only the attempt holding the named lease stops: a revocation for an
+/// earlier attempt, or for a run this worker no longer holds, is ignored.
+fn revoke_polled_runs(
+    revoked_runs: &[crate::pb::RevokedRun],
+    pending_lease_ids: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+    revoked_executions: &Arc<std::sync::Mutex<HashSet<String>>>,
+    cancel_tokens: &Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
+    cancel_hook: &Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>,
+) {
+    if revoked_runs.is_empty() {
+        return;
+    }
+    // Match under the lock, but call the cancel hook outside it: the hook
+    // runs language code.
+    let held = match pending_lease_ids.lock() {
+        Ok(leases) => revoked_runs
+            .iter()
+            .filter(|revoked| {
+                !revoked.lease_id.is_empty()
+                    && leases.get(&revoked.run_id) == Some(&revoked.lease_id)
+            })
+            .map(|revoked| revoked.run_id.clone())
+            .collect::<Vec<_>>(),
+        Err(_) => return,
+    };
+    for run_id in &held {
+        if execution_is_revoked(revoked_executions, run_id) {
+            continue;
+        }
+        info!(
+            "Runtime revoked the lease of run {} on a poll response; stopping it",
+            run_id
+        );
+        revoke_execution_authority(run_id, revoked_executions, cancel_tokens, cancel_hook);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn report_worker_capacity_with_client(
     client: &mut WorkerCoordinatorClient,
@@ -3170,6 +3208,13 @@ where
 
         match poll_result {
             Ok(resp) => {
+                revoke_polled_runs(
+                    &resp.revoked_runs,
+                    &ctx.pending_lease_ids,
+                    &ctx.revoked_executions,
+                    &ctx.cancel_tokens,
+                    &ctx.cancel_hook,
+                );
                 let slot_scaling = negotiated_slot_scaling_hint(
                     client.negotiated_protocol_capability(
                         crate::client::SERVER_SLOT_SCALING_V1_CAPABILITY,
@@ -3205,7 +3250,9 @@ where
                     }
                     // A short poll above the base says little about the
                     // queue; slots there leave through the limit instead.
-                    if wait_ms < PARKED_POLL_WAIT_MS {
+                    // Nor does one the runtime ended early to carry revoked
+                    // runs.
+                    if wait_ms < PARKED_POLL_WAIT_MS || !resp.revoked_runs.is_empty() {
                         continue;
                     }
                     consecutive_empty += 1;

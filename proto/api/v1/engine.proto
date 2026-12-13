@@ -2269,6 +2269,16 @@ message PollJobResponse {
   // Present only when server_slot_scaling_v1 was negotiated. Older workers
   // ignore this additive field and retain their local slot policy.
   SlotScalingHint slot_scaling = 2;
+  // Runs this worker holds whose leases the runtime revoked, such as a
+  // cancelled run. A parked poll returns early, with no job, to carry them.
+  // The worker stops the attempt whose lease_id matches and ignores the rest.
+  // Older workers ignore this additive field and learn at lease renewal.
+  repeated RevokedRun revoked_runs = 3;
+}
+
+message RevokedRun {
+  string run_id = 1;
+  string lease_id = 2;
 }
 
 // JobAssignment represents a single job assigned to a worker.

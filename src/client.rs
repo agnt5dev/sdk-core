@@ -1252,10 +1252,7 @@ impl WorkerCoordinatorClient {
             Err(e) => {
                 if is_idle_poll_timeout(&e) {
                     debug!("PollJob idle timeout: {}", e);
-                    return Ok(PollJobResponse {
-                        job: None,
-                        slot_scaling: None,
-                    });
+                    return Ok(PollJobResponse::default());
                 }
                 debug!("PollJob RPC failed: {}", e);
                 return Err(SdkError::Connection {
@@ -2809,6 +2806,7 @@ mod tests {
                 decision: crate::pb::SlotScalingDecision::ScaleUp as i32,
                 suggested_delta: 2,
             }),
+            revoked_runs: Vec::new(),
         });
         let decoded_legacy =
             <LegacyPollJobResponse as prost::Message>::decode(new_bytes.as_slice())
