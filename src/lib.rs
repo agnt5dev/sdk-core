@@ -22,6 +22,7 @@ mod redact;
 mod resource_usage;
 pub mod runtime_adapter;
 pub mod sandbox;
+mod slot_limit;
 pub mod span_filter;
 pub mod telemetry;
 pub mod webhook;
@@ -76,6 +77,7 @@ pub use sandbox::{
 };
 #[cfg(feature = "wasm-sandbox")]
 pub use sandbox::{WasmSandbox, WasmSandboxConfig};
+pub use slot_limit::RuntimeLagReporter;
 pub use telemetry::{
     create_component_span, create_function_span, create_sandbox_span, end_span,
     extract_context_from_runtime_message, init_telemetry, record_execution_request,
