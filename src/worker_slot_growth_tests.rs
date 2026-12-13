@@ -5,7 +5,7 @@
 //! own; the stale-check test uses the real clock.
 use super::*;
 use crate::pb::*;
-use crate::slot_limit::tests::{good_reports, lag_until_dropped};
+use crate::slot_limit::tests::{good_reports, lag_until_dropped, step_reports};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use tonic::codegen::{Body, BoxFuture, Service, StdError};
@@ -22,18 +22,25 @@ struct RuntimeFixture {
     /// PollJob calls received, and the wait each asked for.
     polls: AtomicUsize,
     waits: std::sync::Mutex<Vec<i64>>,
-    /// Polls waiting for work right now.
+    /// Polls waiting for work right now, and those of them that asked for a
+    /// short wait.
     parked: Arc<AtomicUsize>,
+    parked_short: Arc<AtomicUsize>,
     /// Polls the worker abandoned before they answered.
     cancelled: Arc<AtomicUsize>,
     handler_entered: Semaphore,
     handler_release: Semaphore,
+    /// While set, CompleteJob waits for a `complete_release` permit, like a
+    /// slow runtime.
+    hold_completions: std::sync::atomic::AtomicBool,
+    complete_release: Semaphore,
 }
 
 /// Counts a poll as parked while it waits, and as cancelled if tonic drops it
 /// before it answers.
 struct Parked {
     parked: Arc<AtomicUsize>,
+    short: Option<Arc<AtomicUsize>>,
     cancelled: Arc<AtomicUsize>,
     answered: bool,
 }
@@ -41,6 +48,9 @@ struct Parked {
 impl Drop for Parked {
     fn drop(&mut self) {
         self.parked.fetch_sub(1, Ordering::SeqCst);
+        if let Some(short) = &self.short {
+            short.fetch_sub(1, Ordering::SeqCst);
+        }
         if !self.answered {
             self.cancelled.fetch_add(1, Ordering::SeqCst);
         }
@@ -57,9 +67,12 @@ impl RuntimeFixture {
             polls: AtomicUsize::new(0),
             waits: std::sync::Mutex::new(Vec::new()),
             parked: Arc::new(AtomicUsize::new(0)),
+            parked_short: Arc::new(AtomicUsize::new(0)),
             cancelled: Arc::new(AtomicUsize::new(0)),
             handler_entered: Semaphore::new(0),
             handler_release: Semaphore::new(0),
+            hold_completions: std::sync::atomic::AtomicBool::new(false),
+            complete_release: Semaphore::new(0),
         })
     }
 
@@ -108,8 +121,13 @@ impl RuntimeFixture {
         self.polls.fetch_add(1, Ordering::SeqCst);
         self.waits.lock().unwrap().push(request.wait_ms);
         self.parked.fetch_add(1, Ordering::SeqCst);
+        let short = (request.wait_ms < 30_000).then(|| {
+            self.parked_short.fetch_add(1, Ordering::SeqCst);
+            self.parked_short.clone()
+        });
         let mut parked = Parked {
             parked: self.parked.clone(),
+            short,
             cancelled: self.cancelled.clone(),
             answered: false,
         };
@@ -164,6 +182,9 @@ impl RuntimeFixture {
     }
 
     async fn complete(&self, _: CompleteJobRequest) -> CompleteJobResponse {
+        if self.hold_completions.load(Ordering::SeqCst) {
+            self.complete_release.acquire().await.unwrap().forget();
+        }
         CompleteJobResponse {
             acknowledged: true,
             ..Default::default()
@@ -305,15 +326,20 @@ impl Run {
                 "the limit stopped at {} short of {target}",
                 self.limit()
             );
-            good_reports(&self.worker.slot_limit, at);
+            step_reports(&self.worker.slot_limit, at);
             at += 1_100;
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         at
     }
 
+    fn parked_short(&self) -> usize {
+        self.fixture.parked_short.load(Ordering::SeqCst)
+    }
+
     async fn finish(self) {
         self.fixture.handler_release.add_permits(1_000);
+        self.fixture.complete_release.add_permits(1_000);
         self.stop.send(true).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
         self.server.abort();
@@ -510,6 +536,11 @@ async fn a_ceiling_and_a_lag_reporter_register_the_ceiling_and_report_the_live_l
     )
     .await;
     assert_eq!(run.fixture.registered_max_slots(), Some((8, 8)));
+    // Limit changes carry the id the worker registered with.
+    let registered_id = run.fixture.registrations.lock().unwrap()[0]
+        .worker_id
+        .clone();
+    assert_eq!(run.worker.slot_limit.worker_id(), registered_id);
     wait_until("a report at the base", || {
         run.fixture.reported_limits().contains(&4)
     })
@@ -607,6 +638,59 @@ async fn a_rising_limit_opens_slots_while_every_slot_is_busy() {
 }
 
 #[tokio::test]
+async fn a_rising_limit_opens_only_as_many_slots_as_the_new_limit() {
+    let run = start(None, true, BASE_2_CEILING_4).await;
+    run.fixture.jobs.store(4, Ordering::SeqCst);
+    handlers_entered(&run.fixture, 2).await;
+    step_reports(&run.worker.slot_limit, SYNTHETIC_START_MS);
+    assert_eq!(run.limit(), 3);
+    handlers_entered(&run.fixture, 1).await;
+    assert!(
+        !another_handler_starts(&run.fixture, Duration::from_millis(300)).await,
+        "the rise opened slots up to the ceiling, not the new limit"
+    );
+    run.finish().await;
+}
+
+#[tokio::test]
+async fn slots_waiting_on_a_slow_runtime_do_not_count_toward_growth() {
+    // Both handlers have returned and their slots wait on CompleteJob. The
+    // event loop is idle, so good reports say nothing about more runs.
+    let run = start(None, true, BASE_2_CEILING_4).await;
+    run.fixture.hold_completions.store(true, Ordering::SeqCst);
+    run.fixture.jobs.store(2, Ordering::SeqCst);
+    handlers_entered(&run.fixture, 2).await;
+    run.fixture.handler_release.add_permits(2);
+    wait_until("both slots terminalizing", || {
+        run.worker.slot_phases.snapshot().terminalizing == 2
+    })
+    .await;
+    let mut at = SYNTHETIC_START_MS;
+    for _ in 0..5 {
+        step_reports(&run.worker.slot_limit, at);
+        at += 1_100;
+    }
+    assert_eq!(run.limit(), 2);
+    run.finish().await;
+}
+
+#[tokio::test]
+async fn slots_above_the_base_stop_refilling_once_a_report_is_over_the_lag_limit() {
+    let (run, at) = four_busy_slots().await;
+    // One sample over the limit; the average is still well under it.
+    run.worker
+        .slot_limit
+        .report_at(Duration::from_millis(60), at);
+    assert_eq!(run.limit(), 4);
+    run.fixture.handler_release.add_permits(4);
+    wait_until("two slots parked", || run.parked() == 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(run.parked(), 2, "slots above the base refilled");
+    assert_eq!(run.limit(), 4);
+    run.finish().await;
+}
+
+#[tokio::test]
 async fn a_job_starting_ramps_slots_up_to_the_live_limit() {
     // Base 8, step 2. Seven jobs leave one of eight slots parked, so when the
     // limit rises to 9 not every slot is busy and the rise opens nothing.
@@ -624,7 +708,7 @@ async fn a_job_starting_ramps_slots_up_to_the_live_limit() {
     run.fixture.jobs.store(7, Ordering::SeqCst);
     handlers_entered(&run.fixture, 7).await;
     wait_until("the eighth slot parked", || run.parked() == 1).await;
-    good_reports(&run.worker.slot_limit, SYNTHETIC_START_MS);
+    step_reports(&run.worker.slot_limit, SYNTHETIC_START_MS);
     assert_eq!(run.limit(), 9);
     run.fixture.jobs.store(3, Ordering::SeqCst);
     handlers_entered(&run.fixture, 2).await;
@@ -673,9 +757,11 @@ async fn parked_slots_above_a_dropped_limit_leave_when_their_short_polls_return(
     let (run, at) = four_busy_slots().await;
     run.fixture.handler_release.add_permits(4);
     wait_until("four slots parked", || run.parked() == 4).await;
-    // Four slots on a base of two: their polls are short.
-    let waits = run.fixture.waits.lock().unwrap().clone();
-    assert_eq!(waits.iter().rev().take(4).max(), Some(&1_000));
+    // Four slots on a base of two: the two above the base poll briefly, the
+    // base slots wait the full 30 seconds.
+    wait_until("two short polls", || run.parked_short() == 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((run.parked(), run.parked_short()), (4, 2));
 
     lag_until_dropped(&run.worker.slot_limit, at);
     wait_up_to(
@@ -689,11 +775,8 @@ async fn parked_slots_above_a_dropped_limit_leave_when_their_short_polls_return(
         0,
         "no poll was abandoned, so no claimed job can be stranded"
     );
-    // Back at the base, the slots that stay wait the full 30 seconds.
-    wait_until("a long poll", || {
-        run.fixture.waits.lock().unwrap().last() == Some(&30_000)
-    })
-    .await;
+    // The slots that stay are the base's, on long polls.
+    assert_eq!(run.parked_short(), 0);
     run.fixture.jobs.store(4, Ordering::SeqCst);
     handlers_entered(&run.fixture, 2).await;
     assert!(
@@ -719,7 +802,7 @@ async fn a_grown_worker_whose_binding_goes_quiet_drops_to_its_base() {
     run.fixture.jobs.store(3, Ordering::SeqCst);
     handlers_entered(&run.fixture, 2).await;
     let reporter = run.worker.runtime_lag_reporter();
-    for _ in 0..3 {
+    for _ in 0..4 {
         reporter.report(Duration::from_millis(2));
     }
     assert_eq!(run.limit(), 3);

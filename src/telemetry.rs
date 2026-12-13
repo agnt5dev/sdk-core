@@ -982,16 +982,41 @@ pub fn record_worker_slot_phases(
 static WORKER_RUNTIME_LAG_GAUGE: OnceLock<Gauge<f64>> = OnceLock::new();
 static WORKER_RUNTIME_LAG_STATE_GAUGE: OnceLock<Gauge<u64>> = OnceLock::new();
 static WORKER_SLOT_LIMIT_GAUGE: OnceLock<Gauge<u64>> = OnceLock::new();
+static WORKER_SLOT_BASE_GAUGE: OnceLock<Gauge<u64>> = OnceLock::new();
+static WORKER_SLOT_CEILING_GAUGE: OnceLock<Gauge<u64>> = OnceLock::new();
 static WORKER_SLOT_LIMIT_CHANGES_COUNTER: OnceLock<Counter<u64>> = OnceLock::new();
 
-/// Record the event-loop lag behind pull-slot growth, labelled with the worker
-/// so a pod that stays at its base can be told apart from one whose binding
-/// never reports.
+/// The pull-slot numbers the capacity reporter records on each tick.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorkerSlotLimits {
+    pub(crate) limit: u64,
+    pub(crate) base: u64,
+    pub(crate) ceiling: u64,
+}
+
+/// One series per lag state: 1 for the state the worker is in, 0 for the
+/// others, so a dashboard sees a 0 for the states the worker left.
+fn runtime_lag_state_series(
+    state: crate::slot_limit::LagState,
+) -> [(&'static str, u64); crate::slot_limit::LagState::ALL.len()] {
+    crate::slot_limit::LagState::ALL
+        .map(|candidate| (candidate.as_str(), u64::from(candidate == state)))
+}
+
+fn worker_attrs(worker_id: &str) -> Vec<KeyValue> {
+    let mut attrs = worker_slot_attrs("pull");
+    attrs.push(KeyValue::new("agnt5.worker.id", worker_id.to_string()));
+    attrs
+}
+
+/// Record the event-loop lag behind pull-slot growth and the slot bounds it
+/// moves between, labelled with the worker so a pod that stays at its base
+/// can be told apart from one whose binding never reports.
 pub(crate) fn record_worker_runtime_lag(
     worker_id: &str,
     average_ms: Option<f64>,
     state: crate::slot_limit::LagState,
-    slot_limit: u64,
+    slots: WorkerSlotLimits,
 ) {
     let meter = global::meter("agnt5-sdk-core");
     let lag = WORKER_RUNTIME_LAG_GAUGE.get_or_init(|| {
@@ -1016,31 +1041,44 @@ pub(crate) fn record_worker_runtime_lag(
             .with_unit("slots")
             .build()
     });
-    let mut attrs = worker_slot_attrs("pull");
-    attrs.push(KeyValue::new("agnt5.worker.id", worker_id.to_string()));
+    let base = WORKER_SLOT_BASE_GAUGE.get_or_init(|| {
+        meter
+            .u64_gauge("agnt5.worker.slots.base")
+            .with_description("Pull slots the worker runs before it grows, and drops back to")
+            .with_unit("slots")
+            .build()
+    });
+    let ceiling = WORKER_SLOT_CEILING_GAUGE.get_or_init(|| {
+        meter
+            .u64_gauge("agnt5.worker.slots.ceiling")
+            .with_description("The most pull slots the worker may grow to")
+            .with_unit("slots")
+            .build()
+    });
+    let attrs = worker_attrs(worker_id);
     if let Some(average_ms) = average_ms {
         lag.record(average_ms, &attrs);
     }
-    limit.record(slot_limit, &attrs);
-    // Every state's series is written each time, so a dashboard sees a 0 for
-    // the states the worker left.
-    for candidate in crate::slot_limit::LagState::ALL {
+    limit.record(slots.limit, &attrs);
+    base.record(slots.base, &attrs);
+    ceiling.record(slots.ceiling, &attrs);
+    for (label, value) in runtime_lag_state_series(state) {
         let mut state_attrs = attrs.clone();
-        state_attrs.push(KeyValue::new("state", candidate.as_str()));
-        state_gauge.record(u64::from(candidate == state), &state_attrs);
+        state_attrs.push(KeyValue::new("state", label));
+        state_gauge.record(value, &state_attrs);
     }
 }
 
 /// Count a change of the pull-slot limit. `reason` is `keeping_up`, `idle`,
-/// `lagging` or `stale`; the last two are drops to the base.
-pub(crate) fn record_worker_slot_limit_change(reason: &'static str) {
+/// `lagging`, `stale` or `reconfigured`; the last three return to the base.
+pub(crate) fn record_worker_slot_limit_change(worker_id: &str, reason: &'static str) {
     let counter = WORKER_SLOT_LIMIT_CHANGES_COUNTER.get_or_init(|| {
         global::meter("agnt5-sdk-core")
             .u64_counter("agnt5.worker.slots.limit_changes")
             .with_description("Changes of the pull-slot limit, by reason")
             .build()
     });
-    let mut attrs = worker_slot_attrs("pull");
+    let mut attrs = worker_attrs(worker_id);
     attrs.push(KeyValue::new("reason", reason));
     counter.add(1, &attrs);
 }
@@ -1291,6 +1329,141 @@ pub fn record_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs only as the child of the test below. The growth instruments are
+    /// built once per process from the global meter provider, so the test
+    /// needs a process whose provider is in memory from the start.
+    #[test]
+    fn slot_limit_metrics_child_records_what_dashboards_read() {
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        if std::env::var_os("AGNT5_TEST_SLOT_METRICS_CHILD").is_none() {
+            return;
+        }
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        global::set_meter_provider(provider.clone());
+
+        record_worker_runtime_lag(
+            "worker-7",
+            Some(12.5),
+            crate::slot_limit::LagState::Lagging,
+            WorkerSlotLimits {
+                limit: 20,
+                base: 16,
+                ceiling: 64,
+            },
+        );
+        record_worker_slot_limit_change("worker-7", "stale");
+        provider.force_flush().unwrap();
+
+        let has = |attrs: Vec<&KeyValue>, key: &str, value: &str| {
+            attrs
+                .iter()
+                .any(|kv| kv.key.as_str() == key && kv.value.as_str() == value)
+        };
+        let mut u64_gauges: HashMap<String, Vec<(u64, Vec<KeyValue>)>> = HashMap::new();
+        let mut changes = Vec::new();
+        let mut lag = None;
+        for resource in exporter.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    match metric.data() {
+                        AggregatedMetrics::U64(MetricData::Gauge(gauge)) => {
+                            for point in gauge.data_points() {
+                                u64_gauges
+                                    .entry(metric.name().to_string())
+                                    .or_default()
+                                    .push((point.value(), point.attributes().cloned().collect()));
+                            }
+                        }
+                        AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                            for point in sum.data_points() {
+                                changes.push((
+                                    point.value(),
+                                    point.attributes().cloned().collect::<Vec<_>>(),
+                                ));
+                            }
+                        }
+                        AggregatedMetrics::F64(MetricData::Gauge(gauge)) => {
+                            lag = gauge.data_points().next().map(|point| point.value());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(lag, Some(12.5));
+        for (name, value) in [
+            ("agnt5.worker.slots.limit", 20),
+            ("agnt5.worker.slots.base", 16),
+            ("agnt5.worker.slots.ceiling", 64),
+        ] {
+            let points = &u64_gauges[name];
+            assert_eq!(points.len(), 1, "{name}");
+            assert_eq!(points[0].0, value, "{name}");
+            assert!(
+                has(points[0].1.iter().collect(), "agnt5.worker.id", "worker-7"),
+                "{name}"
+            );
+        }
+        // One series per state: 1 for the state the worker is in, 0 for the
+        // rest.
+        let mut states: Vec<(String, u64)> = u64_gauges["agnt5.worker.runtime_lag.state"]
+            .iter()
+            .map(|(value, attrs)| {
+                let state = attrs
+                    .iter()
+                    .find(|kv| kv.key.as_str() == "state")
+                    .unwrap()
+                    .value
+                    .as_str()
+                    .to_string();
+                (state, *value)
+            })
+            .collect();
+        states.sort();
+        assert_eq!(
+            states,
+            vec![
+                ("keeping_up".to_string(), 0),
+                ("lagging".to_string(), 1),
+                ("never_reported".to_string(), 0),
+                ("stale".to_string(), 0),
+            ]
+        );
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].0, 1);
+        assert!(has(changes[0].1.iter().collect(), "reason", "stale"));
+        assert!(has(
+            changes[0].1.iter().collect(),
+            "agnt5.worker.id",
+            "worker-7"
+        ));
+    }
+
+    #[test]
+    fn slot_limit_metrics_carry_the_worker_bounds_and_one_hot_state() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "telemetry::tests::slot_limit_metrics_child_records_what_dashboards_read",
+            ])
+            .env("AGNT5_TEST_SLOT_METRICS_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed or ran no test:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn only_sdk_spans_reach_the_span_exporter() {

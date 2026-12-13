@@ -2559,18 +2559,12 @@ struct ParkedSlotSettings {
 impl ParkedSlotSettings {
     /// Read the settings through `env`, so tests can pass their own.
     fn resolve(
-        max_concurrency: usize,
-        explicit_max_concurrency: bool,
+        budget: crate::slot_limit::ConcurrencyBudget,
         lag_reporter_taken: bool,
         env: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let usize_var = |name: &str| env(name).and_then(|v| v.parse::<usize>().ok());
-        let bounds = crate::slot_limit::SlotBounds::resolve(
-            max_concurrency,
-            explicit_max_concurrency,
-            lag_reporter_taken,
-            &env,
-        );
+        let bounds = crate::slot_limit::SlotBounds::resolve(budget, lag_reporter_taken, &env);
         let min_slots = usize_var("AGNT5_MIN_SLOTS")
             .unwrap_or(1)
             .clamp(1, bounds.base);
@@ -2588,36 +2582,6 @@ impl ParkedSlotSettings {
             bounds,
         }
     }
-}
-
-/// While the limit is above the base, drop it if the binding goes quiet. At
-/// the base there is nothing to drop, so the task sleeps until the limit grows.
-fn spawn_slot_limit_stale_watch(
-    slot_limit: Arc<crate::slot_limit::SlotLimit>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut changes = slot_limit.subscribe();
-        loop {
-            if slot_limit.current() > slot_limit.base() {
-                tokio::select! {
-                    _ = wait_for_pull_stop(&mut shutdown_rx) => return,
-                    _ = tokio::time::sleep(crate::slot_limit::STALE_CHECK_INTERVAL) => {
-                        slot_limit.check_stale();
-                    }
-                }
-            } else {
-                tokio::select! {
-                    _ = wait_for_pull_stop(&mut shutdown_rx) => return,
-                    changed = changes.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-    })
 }
 
 fn spawn_parked_capacity_reporter(
@@ -2662,7 +2626,11 @@ fn spawn_parked_capacity_reporter(
                         &worker_id,
                         average.map(|lag| lag.as_secs_f64() * 1_000.0),
                         lag_state,
-                        effective_max_slots as u64,
+                        crate::telemetry::WorkerSlotLimits {
+                            limit: effective_max_slots as u64,
+                            base: slot_limit.base() as u64,
+                            ceiling: slot_limit.ceiling() as u64,
+                        },
                     );
                     let current_session_id = worker_session_id.lock().await.clone();
                     report_worker_capacity_with_client(
@@ -2935,6 +2903,14 @@ struct ParkedPollContext {
     /// Slots currently executing a handler; drives ramp-up decisions. Kept
     /// separate from `in_flight`, which also counts stream-dispatched work.
     busy_slots: Arc<std::sync::atomic::AtomicUsize>,
+    /// Slots with a job claimed whose handler has not returned: `busy_slots`
+    /// less those waiting on the runtime to take the result. The slot limit
+    /// grows on this, since a slot waiting on a slow runtime leaves the event
+    /// loop idle and says nothing about how much more it could take.
+    running_slots: Arc<std::sync::atomic::AtomicUsize>,
+    /// Idle slots above the base whose polls wait briefly, at most
+    /// `total_slots - base` of them.
+    surplus_polls: Arc<std::sync::atomic::AtomicUsize>,
     events_tx: tokio::sync::mpsc::UnboundedSender<ParkedSlotEvent>,
     /// Single-flights worker-session re-registration. A burst of ramped slots can
     /// all observe the same inactive session at once; without this, each would
@@ -3013,17 +2989,26 @@ fn parked_ramp_spawn_count(total_slots: usize, busy_slots: usize, max_slots: usi
         .saturating_sub(total_slots)
 }
 
-/// How long a parked poll waits for work. A worker at or below its base waits
-/// the full 30 seconds. Above the base, where a drop of the limit must take
-/// effect quickly, polls wait a second: a slot above a dropped limit leaves
-/// when its poll comes back. Cancelling the poll instead could strand a job
-/// the runtime had just claimed for it until the claim timeout.
-fn parked_poll_wait_ms(total_slots: usize, base: usize) -> i64 {
-    if total_slots > base {
-        PARKED_SURPLUS_POLL_WAIT_MS
-    } else {
-        PARKED_POLL_WAIT_MS
-    }
+/// Take one of the brief polls a grown worker gives its surplus slots, if
+/// fewer than `total_slots - base` are out. A poll waits the full 30 seconds
+/// otherwise. A drop of the limit must take effect quickly, so the slots
+/// above the base wait a second and leave when their poll comes back;
+/// cancelling a poll instead could strand a job the runtime had just claimed
+/// for it until the claim timeout. The base slots keep long polls, so a grown
+/// worker does not poll the runtime every second from every idle slot.
+fn take_surplus_poll(
+    surplus_polls: &Arc<std::sync::atomic::AtomicUsize>,
+    total_slots: usize,
+    base: usize,
+) -> Option<InFlightGuard> {
+    surplus_polls
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |taken| (taken < total_slots.saturating_sub(base)).then(|| taken + 1),
+        )
+        .ok()
+        .map(|_| InFlightGuard(surplus_polls.clone()))
 }
 
 const PARKED_POLL_WAIT_MS: i64 = 30_000;
@@ -3096,6 +3081,18 @@ fn try_retire_parked_slot(
         .is_ok()
 }
 
+/// Retire one slot if the worker runs more than `limit` allows. The limit
+/// never drops below the base, so neither does this.
+fn try_retire_above_limit(total_slots: &std::sync::atomic::AtomicUsize, limit: usize) -> bool {
+    total_slots
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |current| (current > limit).then(|| current - 1),
+        )
+        .is_ok()
+}
+
 /// Spawn one more parked poll slot into the supervisor's JoinSet, bumping the
 /// live slot count.
 fn spawn_parked_slot<F, Fut>(
@@ -3136,16 +3133,23 @@ where
         }
         // When the limit drops, a slot above it retires here: after its job
         // finishes, or when its short poll comes back, before it asks for
-        // more work.
-        if crate::slot_limit::try_retire_above_limit(&ctx.total_slots, ctx.slot_limit.current()) {
+        // more work. So does a slot above the base while the latest lag
+        // report is over the limit, before the average has caught up.
+        if try_retire_above_limit(&ctx.total_slots, ctx.slot_limit.claim_limit()) {
             debug!("Parked poll slot {} retiring above the slot limit", slot_id);
             let _ = ctx.events_tx.send(ParkedSlotEvent::Retired);
             return;
         }
-        let wait_ms = parked_poll_wait_ms(
+        let surplus_poll = take_surplus_poll(
+            &ctx.surplus_polls,
             ctx.total_slots.load(std::sync::atomic::Ordering::Relaxed),
             ctx.slot_limit.base(),
         );
+        let wait_ms = if surplus_poll.is_some() {
+            PARKED_SURPLUS_POLL_WAIT_MS
+        } else {
+            PARKED_POLL_WAIT_MS
+        };
         let current_session_id = ctx.worker_session_id.lock().await.clone();
         let poll_guard = InFlightGuard::enter(&ctx.open_poll_slots);
         let poll_result = wait_for_poll_or_shutdown(
@@ -3159,6 +3163,7 @@ where
         )
         .await;
         drop(poll_guard);
+        drop(surplus_poll);
         let Some(poll_result) = poll_result else {
             return;
         };
@@ -3221,6 +3226,7 @@ where
                 // ramp decisions must see accurate demand even if the handler
                 // panics or is cancelled.
                 let _busy = InFlightGuard::enter(&ctx.busy_slots);
+                let running = InFlightGuard::enter(&ctx.running_slots);
                 let (
                     mut runtime_message,
                     is_streaming,
@@ -3387,6 +3393,7 @@ where
                 // The language handler has returned. Any remaining slot time is
                 // terminal event flushing, CompleteJob acknowledgement, or lease
                 // cleanup rather than user-code execution.
+                drop(running);
                 ctx.slot_phases.mark_terminalizing(&run_id);
 
                 let mut completed = false;
@@ -7082,8 +7089,10 @@ impl Worker {
         env: impl Fn(&str) -> Option<String>,
     ) -> ParkedSlotSettings {
         ParkedSlotSettings::resolve(
-            max_concurrency,
-            self.config.max_concurrency.is_some(),
+            crate::slot_limit::ConcurrencyBudget {
+                value: max_concurrency,
+                explicit: self.config.max_concurrency.is_some(),
+            },
             self.slot_limit.reporter_taken(),
             env,
         )
@@ -7140,10 +7149,12 @@ impl Worker {
         // The base is what the worker ran before growth existed. It may grow
         // past it, toward the ceiling, while its event loop keeps up.
         let slot_limit = self.slot_limit.clone();
-        // Slots running a job. The limit reads it to grow only while the
-        // worker uses what it has.
+        // Slots running a job, and those whose handler is still running. The
+        // limit reads the second to grow only while the worker uses what it
+        // has.
         let busy_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        slot_limit.configure(bounds.base, bounds.ceiling, busy_slots.clone());
+        let running_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        slot_limit.configure(bounds.base, bounds.ceiling, running_slots.clone());
 
         tokio::spawn(async move {
             if *shutdown_rx.borrow() {
@@ -7177,6 +7188,7 @@ impl Worker {
             // PollJob. Rewriting only RPC envelopes leaves handler-emitted
             // journal records fenced against the wrong worker.
             let worker_id = client.effective_worker_id(&worker_id).to_string();
+            slot_limit.set_worker_id(&worker_id);
             let registration = ParkedWorkerSessionRegistration {
                 worker_id: worker_id.clone(),
                 project_id: project_id.clone(),
@@ -7255,7 +7267,7 @@ impl Worker {
             // no report arrives to notice it; check while grown.
             let stale_watch = bounds
                 .grows()
-                .then(|| spawn_slot_limit_stale_watch(slot_limit.clone(), shutdown_rx.clone()));
+                .then(|| slot_limit.clone().spawn_stale_watch(shutdown_rx.clone()));
             let _stale_abort = stale_watch.map(|task| AbortTaskOnDrop(task.abort_handle()));
             let (events_tx, mut events_rx) =
                 tokio::sync::mpsc::unbounded_channel::<ParkedSlotEvent>();
@@ -7282,6 +7294,8 @@ impl Worker {
                 open_poll_slots,
                 total_slots: total_slots.clone(),
                 busy_slots: busy_slots.clone(),
+                running_slots,
+                surplus_polls: Arc::default(),
                 events_tx,
                 session_refresh_lock: Arc::new(TokioMutex::new(())),
                 stop_polling: shutdown_rx.clone(),
@@ -7354,7 +7368,7 @@ impl Worker {
                             let spawn = parked_supervisor_spawn_count(
                                 total,
                                 active_started,
-                                ctx.slot_limit.current(),
+                                ctx.slot_limit.claim_limit(),
                                 slot_scaling,
                                 || ctx.server_slot_scaling.try_change(),
                             );
@@ -9711,7 +9725,7 @@ mod tests {
             std::sync::atomic::AtomicUsize::new(ramp_under_sustained_demand(&worker.slot_limit, 1));
         assert_eq!(total.load(std::sync::atomic::Ordering::Relaxed), 64);
         crate::slot_limit::tests::lag_until_dropped(&worker.slot_limit, at);
-        while crate::slot_limit::try_retire_above_limit(&total, worker.slot_limit.current()) {}
+        while super::try_retire_above_limit(&total, worker.slot_limit.current()) {}
         assert_eq!(total.load(std::sync::atomic::Ordering::Relaxed), 16);
     }
 
@@ -9726,7 +9740,7 @@ mod tests {
         );
         // One growth step: the hint fills up to the stepped limit, no further.
         busy.store(16, std::sync::atomic::Ordering::Relaxed);
-        crate::slot_limit::tests::good_reports(limit, 0);
+        crate::slot_limit::tests::step_reports(limit, 0);
         assert_eq!(limit.current(), 20);
         assert_eq!(
             parked_supervisor_spawn_count(16, 16, limit.current(), hint, || true),
@@ -9740,10 +9754,28 @@ mod tests {
     }
 
     #[test]
-    fn polls_above_the_base_wait_briefly_so_a_dropped_limit_takes_effect() {
-        assert_eq!(super::parked_poll_wait_ms(16, 16), 30_000);
-        assert_eq!(super::parked_poll_wait_ms(1, 16), 30_000);
-        assert_eq!(super::parked_poll_wait_ms(17, 16), 1_000);
+    fn only_slots_above_the_base_poll_briefly() {
+        let surplus = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // At or below the base every poll is long.
+        assert!(super::take_surplus_poll(&surplus, 16, 16).is_none());
+        assert!(super::take_surplus_poll(&surplus, 1, 16).is_none());
+        // Two slots above the base: two brief polls, the rest long.
+        let first = super::take_surplus_poll(&surplus, 18, 16);
+        let second = super::take_surplus_poll(&surplus, 18, 16);
+        assert!(first.is_some() && second.is_some());
+        assert!(super::take_surplus_poll(&surplus, 18, 16).is_none());
+        // A brief poll that comes back frees its place.
+        drop(first);
+        assert!(super::take_surplus_poll(&surplus, 18, 16).is_some());
+    }
+
+    #[test]
+    fn slots_above_the_limit_retire_but_never_below_it() {
+        let total = std::sync::atomic::AtomicUsize::new(18);
+        assert!(super::try_retire_above_limit(&total, 16));
+        assert!(super::try_retire_above_limit(&total, 16));
+        assert!(!super::try_retire_above_limit(&total, 16));
+        assert_eq!(total.load(std::sync::atomic::Ordering::Relaxed), 16);
     }
 
     #[test]

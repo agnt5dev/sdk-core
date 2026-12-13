@@ -7,23 +7,27 @@ This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` fr
 ### Added
 
 - `Worker::runtime_lag_reporter()` returns a `RuntimeLagReporter`, exported from the crate root. A binding takes it before `run` and calls `report(Duration)` several times a second with how late its event loop ran a callback it had scheduled. It is cheap to clone and safe to use from any thread.
-- A pull worker can grow past its base limit, `min(AGNT5_MAX_CONCURRENCY, AGNT5_MAX_SLOTS)`, toward a ceiling of `min(AGNT5_CONCURRENCY_CEILING, AGNT5_MAX_SLOTS, 100)`, while its binding reports event-loop lag under `AGNT5_RUNTIME_LAG_LIMIT_MS` (default 50 ms) and it uses the slots it has.
+- A pull worker can grow past its base limit toward a ceiling while its binding reports event-loop lag under `AGNT5_RUNTIME_LAG_LIMIT_MS` (default 50 ms) and it uses the slots it has.
+  - The base is the concurrency budget, `max_concurrency` set in code, else `AGNT5_MAX_CONCURRENCY`, else 100, then the smaller of that, `AGNT5_MAX_SLOTS` and 100. The ceiling is the smallest of `AGNT5_CONCURRENCY_CEILING`, `AGNT5_MAX_SLOTS` and 100.
   - Growth is off unless `AGNT5_CONCURRENCY_CEILING` is set above the base. Unset it to turn growth off.
-  - It grows a step at a time, a quarter of the base (at least one slot), after three reports in a row under the limit and at most once a second, and only while its busy slots are within a step of the limit. The limit is never more than one step ahead of the busy slots, so an idle worker stays at its base.
-  - When busy slots fall two steps or more below the limit, it comes back to one step above them, never below the base.
+  - It grows a step at a time, a quarter of the base (at least one slot), at most once a second, and only on three reports in a row under the lag limit taken while its running slots fill the limit. Reports from before the worker filled its limit, the report that first sees it full, any report at or over the lag limit and reports during a hold-down all start the count again. The limit is never more than one step ahead of the running slots, so an idle worker stays at its base.
+  - Running slots are those whose handler has not returned. A slot waiting on the runtime to acknowledge a finished job leaves the event loop idle, so it does not count toward growth.
+  - When running slots fall two steps or more below the limit, and at least four slots below it, it comes back to one step above them, never below the base.
   - Each report counts for at most twice the lag limit, so one long pause does not drop the limit.
   - When the average lag reaches the limit, or the binding goes two seconds without a report, the limit drops straight to the base and stays there for five seconds.
-  - Slots above a dropped limit retire as their jobs finish. While the worker runs more slots than its base, polls wait one second instead of 30, so a slot above a dropped limit leaves when its poll returns, without abandoning a job the runtime may have just claimed for it.
-  - When the limit rises while every slot is busy, the worker opens slots at once.
+  - Slots above a dropped limit retire as their jobs finish. Slots above the base also stop claiming work as soon as one report is at or over the lag limit, before the average crosses it. Runs already claimed keep running, so a grown worker can hold up to its grown limit of runs through a drop while they finish.
+  - Idle slots above the base poll with a one-second wait instead of 30, so a slot above a dropped limit leaves when its poll returns, without abandoning a job the runtime may have just claimed for it. The base's slots keep 30-second polls.
+  - When the limit rises while every slot is busy, the worker opens slots at once, up to the new limit.
+  - A reconnect starts the limit again from the base.
   - Only a binding that took a lag reporter before `run` registers the ceiling with the runtime as its session's `max_slots`. Any other worker registers its base, as before. A `max_concurrency` set in code stays a hard cap.
-- Drops of the slot limit log at warn with the previous and new limit, the lag, the busy slots and the reason (`lagging` or `stale`); steps up and down log at debug. The worker counts every change in `agnt5.worker.slots.limit_changes` by `reason` (`keeping_up`, `idle`, `lagging`, `stale`), and exports `agnt5.worker.runtime_lag.average`, `agnt5.worker.runtime_lag.state` (`keeping_up`, `lagging`, `stale` or `never_reported`) and `agnt5.worker.slots.limit`, labelled with the worker id.
+- Drops of the slot limit log at warn with the previous and new limit, the lag, the running slots and the reason (`lagging` or `stale`), and so does a reconnect that resets a grown limit (`reconfigured`); steps up and down log at debug. The worker counts every change in `agnt5.worker.slots.limit_changes` by `reason` (`keeping_up`, `idle`, `lagging`, `stale`, `reconfigured`), and exports `agnt5.worker.runtime_lag.average`, `agnt5.worker.runtime_lag.state` (`keeping_up`, `lagging`, `stale` or `never_reported`), `agnt5.worker.slots.limit`, `agnt5.worker.slots.base` and `agnt5.worker.slots.ceiling`. The log lines and every metric carry the worker id as `agnt5.worker.id`.
 - `WorkerConfig::resolved_max_concurrency()` returns the budget that applies: `max_concurrency`, else `AGNT5_MAX_CONCURRENCY`, else 100.
 
 ### Changed
 
 - **Breaking:** `WorkerConfig::new` leaves `max_concurrency` as `None` instead of copying `AGNT5_MAX_CONCURRENCY` into it. The variable is read where the budget is used: the push registration, the push pool and the pull slots. `Some` now always means the worker's code set it.
 - A pull worker's capacity reports carry the slot limit that applies now, so the runtime's scale-up hints follow it.
-- The `Parked polling started` line prints the base as `base_slots=` instead of `max_slots=`, and shows the ceiling with the raw `AGNT5_CONCURRENCY_CEILING` and `AGNT5_MAX_SLOTS` and why it does or does not apply.
+- The `Parked polling started` line prints the base as `base_slots=` instead of `max_slots=`, and shows the ceiling with the raw `AGNT5_CONCURRENCY_CEILING` and `AGNT5_MAX_SLOTS`, why it does or does not apply, and which bound held it below the value asked for (`AGNT5_MAX_SLOTS` or the cap of 100).
 
 ### Upgrade
 
