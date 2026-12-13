@@ -1906,4 +1906,149 @@ mod tests {
             "x-goog-api-key header missing from request:\n{raw}"
         );
     }
+
+    #[tokio::test]
+    async fn failed_request_spans_do_not_contain_the_api_key() {
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+        let exporter = InMemorySpanExporter::default();
+        let tracer_provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        opentelemetry::global::set_tracer_provider(tracer_provider.clone());
+
+        // A model name no other test uses, so only this test's spans are checked
+        // even if other tests emit spans through the same global provider.
+        let marker = "gemini-span-key-check";
+        let provider = provider_at(&unreachable_base_url());
+        provider
+            .generate(GenerateRequest::new(format!("google/{marker}")).user_message("hi"))
+            .await
+            .unwrap_err();
+        if provider
+            .stream(GenerateRequest::new(format!("google/{marker}")).user_message("hi"))
+            .await
+            .is_ok()
+        {
+            panic!("stream to an unreachable host should fail");
+        }
+        tracer_provider.force_flush().unwrap();
+
+        let spans: Vec<String> = exporter
+            .get_finished_spans()
+            .unwrap()
+            .iter()
+            .map(|span| format!("{span:?}"))
+            .filter(|shown| shown.contains(marker))
+            .collect();
+        assert_eq!(spans.len(), 2, "expected a generate and a stream span");
+        for shown in spans {
+            assert!(shown.contains("Error"), "span has no error status: {shown}");
+            assert!(
+                !shown.contains(TEST_KEY),
+                "API key leaked into span: {shown}"
+            );
+        }
+    }
+
+    /// Answers one HTTP request per reply, in order, and returns the raw
+    /// requests it read.
+    fn serve_replies(
+        listener: tokio::net::TcpListener,
+        replies: Vec<String>,
+    ) -> tokio::task::JoinHandle<Vec<String>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = socket.read(&mut buf).await.unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            seen
+        })
+    }
+
+    fn redirect_reply(location: &str) -> String {
+        format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    fn bad_request_reply() -> String {
+        let body = r#"{"error":{"message":"bad request"}}"#;
+        format!(
+            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn sends_the_key(raw: &str) -> bool {
+        raw.lines()
+            .any(|line| line.eq_ignore_ascii_case(&format!("x-goog-api-key: {TEST_KEY}")))
+    }
+
+    #[tokio::test]
+    async fn api_key_is_not_forwarded_on_a_cross_origin_redirect() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_url = format!("http://{}", origin.local_addr().unwrap());
+        let other_url = format!("http://{}/elsewhere", other.local_addr().unwrap());
+
+        let origin_server = serve_replies(origin, vec![redirect_reply(&other_url)]);
+        let other_server = serve_replies(other, vec![bad_request_reply()]);
+
+        let result = provider_at(&origin_url)
+            .generate(GenerateRequest::new("google/gemini-2.5-flash").user_message("hi"))
+            .await;
+
+        let first = origin_server.await.unwrap();
+        assert!(
+            sends_the_key(&first[0]),
+            "first request should carry the key"
+        );
+        // reqwest would have finished the redirected request before generate
+        // returned, so a short wait is enough to tell whether one was sent.
+        match tokio::time::timeout(Duration::from_millis(500), other_server).await {
+            Err(_) => {}
+            Ok(seen) => {
+                let seen = seen.unwrap();
+                assert!(
+                    !seen[0].contains(TEST_KEY),
+                    "API key forwarded to another origin:\n{}",
+                    seen[0]
+                );
+            }
+        }
+        // The redirect comes back as an error carrying its own status.
+        match result {
+            Err(SdkError::LmApiError { status, .. }) => assert_eq!(status, 307),
+            other => panic!("expected the 307 as an API error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirects_are_still_followed() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_url = format!("http://{}", origin.local_addr().unwrap());
+        let moved = format!("{origin_url}/v1beta/models/gemini-2.5-flash:moved");
+
+        let server = serve_replies(origin, vec![redirect_reply(&moved), bad_request_reply()]);
+
+        let _ = provider_at(&origin_url)
+            .generate(GenerateRequest::new("google/gemini-2.5-flash").user_message("hi"))
+            .await;
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[1].contains(":moved"),
+            "redirect not followed:\n{}",
+            seen[1]
+        );
+        assert!(sends_the_key(&seen[1]), "same-origin redirect lost the key");
+    }
 }

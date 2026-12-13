@@ -29,6 +29,10 @@ This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` fr
 - A pull worker's capacity reports carry the slot limit that applies now, so the runtime's scale-up hints follow it.
 - The `Parked polling started` line prints the base as `base_slots=` instead of `max_slots=`, and shows the ceiling with the raw `AGNT5_CONCURRENCY_CEILING` and `AGNT5_MAX_SLOTS`, why it does or does not apply, and which bound held it below the value asked for (`AGNT5_MAX_SLOTS` or the cap of 100).
 
+### Security
+
+- LM provider requests no longer follow a redirect to another origin. reqwest strips `Authorization` and `Cookie` on such a redirect but copies other headers, so a Gemini endpoint or configured `base_url` answering with a 307 or 308 to another host would have sent it the `x-goog-api-key` header (Anthropic's `x-api-key` and Azure's `api-key` too). Redirects that keep the scheme, host and port are still followed, up to 10; a cross-origin one now comes back as an error carrying its 3xx status.
+
 ### Upgrade
 
 - Code that read `WorkerConfig::max_concurrency` expecting the environment's value gets `None` now; call `resolved_max_concurrency()` instead. Code that only sets the field is unaffected. The Python and TypeScript bindings only set it, and only when the user passed a value, so they need no change.
