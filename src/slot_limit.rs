@@ -8,12 +8,15 @@
 //! many more of them at once.
 //!
 //! So a worker may grow past the base, toward `AGNT5_CONCURRENCY_CEILING`, but
-//! only while its language binding reports that the event loop keeps up. It
-//! grows a step at a time and drops straight back to the base when the loop
-//! falls behind or goes quiet, then holds there for a few seconds. That is the
-//! shape the oversubscription history asks for: a pod handed too much CPU-bound
-//! work slows every run on it, so shedding load fast matters more than gaining
-//! it fast.
+//! only while its language binding reports that the event loop keeps up and
+//! the worker is using the slots it has. It grows a step at a time, never more
+//! than one step ahead of its busy slots, and shrinks back when they fall well
+//! below the limit, so an idle worker does not sit at its ceiling waiting for
+//! a burst of CPU-heavy runs to claim all of it at once. When the loop falls
+//! behind or goes quiet the limit drops straight to the base and holds there
+//! for a few seconds. That is the shape the oversubscription history asks for:
+//! a pod handed too much CPU-bound work slows every run on it, so shedding load
+//! fast matters more than gaining it fast.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,11 +39,11 @@ const DEFAULT_LAG_LIMIT_MS: u64 = 50;
 /// times a second.
 const STALE_AFTER_MS: u64 = 2_000;
 
-/// Consecutive reports under the lag limit needed before each growth step, so
-/// one quiet moment between bursts of work doesn't grow the worker.
+/// Consecutive reports under the lag limit needed before each step up or
+/// down, so one quiet moment between bursts of work doesn't move the limit.
 const GOOD_REPORTS_PER_STEP: u32 = 3;
 
-/// The least time between two growth steps. Each step adds runs to the event
+/// The least time between two changes. Each step up adds runs to the event
 /// loop; the next one waits until the loop has shown it copes with them.
 const GROW_INTERVAL_MS: u64 = 1_000;
 
@@ -177,8 +180,10 @@ impl SlotBounds {
     }
 }
 
+// No trimming: 0.6.2 parsed AGNT5_MAX_SLOTS exactly like this, and a value it
+// ignored must not start to count.
 fn parse_count(raw: Option<&str>) -> Option<usize> {
-    raw.and_then(|value| value.trim().parse::<usize>().ok())
+    raw.and_then(|value| value.parse::<usize>().ok())
 }
 
 /// The lag limit from `AGNT5_RUNTIME_LAG_LIMIT_MS`, or its default.
@@ -201,6 +206,13 @@ pub(crate) enum LagState {
 }
 
 impl LagState {
+    pub(crate) const ALL: [LagState; 4] = [
+        LagState::NeverReported,
+        LagState::Stale,
+        LagState::Lagging,
+        LagState::KeepingUp,
+    ];
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             LagState::NeverReported => "never_reported",
@@ -211,34 +223,112 @@ impl LagState {
     }
 }
 
+/// Why the limit moved. Exported as a metric label, so a small fixed set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LimitReason {
+    /// The loop keeps up and the worker uses its slots: one step up.
+    KeepingUp,
+    /// The worker's busy slots fell well below the limit: back toward them.
+    Idle,
+    /// The loop fell behind: straight to the base.
+    Lagging,
+    /// The binding stopped reporting: straight to the base.
+    Stale,
+}
+
+impl LimitReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            LimitReason::KeepingUp => "keeping_up",
+            LimitReason::Idle => "idle",
+            LimitReason::Lagging => "lagging",
+            LimitReason::Stale => "stale",
+        }
+    }
+}
+
+/// A limit change, logged and counted once the state lock is released.
+#[derive(Debug)]
+struct LimitChange {
+    previous: usize,
+    limit: usize,
+    reason: LimitReason,
+    lag_ms: f64,
+    busy: usize,
+    base: usize,
+    ceiling: usize,
+}
+
+impl LimitChange {
+    fn publish(self) {
+        let LimitChange {
+            previous,
+            limit,
+            reason,
+            lag_ms,
+            busy,
+            base,
+            ceiling,
+        } = self;
+        let reason_label = reason.as_str();
+        match reason {
+            // A drop means the event loop is in trouble, which an operator
+            // should see under the default `agnt5=warn` filter. Drops come at
+            // most once per hold-down: the limit has to grow again first, and
+            // growth waits the hold out.
+            LimitReason::Lagging | LimitReason::Stale => tracing::warn!(
+                previous,
+                limit,
+                lag_ms,
+                busy,
+                base,
+                ceiling,
+                reason = reason_label,
+                "Pull slot limit dropped to the base"
+            ),
+            // Steps up and down come up to once a second; the counter carries
+            // them.
+            LimitReason::KeepingUp | LimitReason::Idle => tracing::debug!(
+                previous,
+                limit,
+                lag_ms,
+                busy,
+                base,
+                ceiling,
+                reason = reason_label,
+                "Pull slot limit changed"
+            ),
+        }
+        crate::telemetry::record_worker_slot_limit_change(reason_label);
+    }
+}
+
 #[derive(Debug)]
 struct State {
     base: usize,
     ceiling: usize,
     step: usize,
+    /// Slots running a job right now, kept by the slot supervisor.
+    busy: Arc<AtomicUsize>,
     /// An exponentially weighted average of reported lag, in microseconds.
     average_micros: Option<u64>,
     last_report_ms: Option<u64>,
     good_reports: u32,
     hold_until_ms: u64,
     last_change_ms: Option<u64>,
-    last_logged_ms: Option<u64>,
 }
 
 /// The slot limit a worker applies right now, moved by its binding's lag
-/// reports. One per worker, shared by the binding's reporter, the slot
-/// supervisor, every slot, and the capacity reporter.
+/// reports and its busy slots. One per worker, shared by the binding's
+/// reporter, the slot supervisor, every slot, and the capacity reporter.
 #[derive(Debug)]
 pub(crate) struct SlotLimit {
     started: Instant,
     lag_limit: Duration,
     reporter_taken: AtomicBool,
     state: Mutex<State>,
-    /// The live limit. Slots watch it so the ones above a dropped limit stop
-    /// claiming work at once instead of at the end of a 30-second poll.
+    /// The live limit. The supervisor watches it to open slots when it rises.
     limit: watch::Sender<usize>,
-    /// Reports since the worker started, for tests that wait on them.
-    reports: AtomicUsize,
 }
 
 impl SlotLimit {
@@ -251,15 +341,14 @@ impl SlotLimit {
                 base: 1,
                 ceiling: 1,
                 step: 1,
+                busy: Arc::default(),
                 average_micros: None,
                 last_report_ms: None,
                 good_reports: 0,
                 hold_until_ms: 0,
                 last_change_ms: None,
-                last_logged_ms: None,
             }),
             limit: watch::Sender::new(1),
-            reports: AtomicUsize::new(0),
         }
     }
 
@@ -290,9 +379,10 @@ impl SlotLimit {
         self.reporter_taken.load(Ordering::Relaxed)
     }
 
-    /// Start a run of the slot supervisor between `base` and `ceiling`. The
-    /// limit starts at the base; lag already reported still counts.
-    pub(crate) fn configure(&self, base: usize, ceiling: usize) {
+    /// Start a run of the slot supervisor between `base` and `ceiling`, with
+    /// `busy` counting its slots that run a job. The limit starts at the base;
+    /// lag already reported still counts.
+    pub(crate) fn configure(&self, base: usize, ceiling: usize, busy: Arc<AtomicUsize>) {
         let base = base.max(1);
         let mut state = self.lock();
         state.base = base;
@@ -300,6 +390,7 @@ impl SlotLimit {
         // A quarter of the base per step: a worker reaches four times its base
         // in about twelve steps, each one checked against the event loop.
         state.step = (base / 4).max(1);
+        state.busy = busy;
         state.good_reports = 0;
         state.last_change_ms = None;
         self.limit.send_replace(base);
@@ -319,13 +410,15 @@ impl SlotLimit {
         self.limit.subscribe()
     }
 
-    #[cfg(test)]
-    pub(crate) fn reports(&self) -> usize {
-        self.reports.load(Ordering::Relaxed)
-    }
-
     /// Record one lag report and move the limit if it calls for it.
     pub(crate) fn report_at(&self, lag: Duration, now_ms: u64) {
+        let change = self.record(lag, now_ms);
+        if let Some(change) = change {
+            change.publish();
+        }
+    }
+
+    fn record(&self, lag: Duration, now_ms: u64) -> Option<LimitChange> {
         // One long pause, a GC or a large JSON parse, should move the average
         // by a bounded amount, not throw it far past the limit for many
         // reports after.
@@ -340,51 +433,75 @@ impl SlotLimit {
         };
         state.average_micros = Some(average);
         state.last_report_ms = Some(now_ms);
-        self.reports.fetch_add(1, Ordering::Relaxed);
         let current = self.current();
         if average >= limit_micros {
             state.good_reports = 0;
             state.hold_until_ms = now_ms.saturating_add(HOLD_DOWN_MS);
             if current > state.base {
                 let base = state.base;
-                self.change(&mut state, base, "lagging", now_ms);
+                return Some(self.change(&mut state, base, LimitReason::Lagging, now_ms));
             }
-            return;
+            return None;
         }
         state.good_reports = state.good_reports.saturating_add(1);
         let spaced = state
             .last_change_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= GROW_INTERVAL_MS);
-        if current < state.ceiling
-            && state.good_reports >= GOOD_REPORTS_PER_STEP
-            && now_ms >= state.hold_until_ms
-            && spaced
-        {
-            let next = current.saturating_add(state.step).min(state.ceiling);
-            state.good_reports = 0;
-            self.change(&mut state, next, "keeping_up", now_ms);
+        if state.good_reports < GOOD_REPORTS_PER_STEP || !spaced {
+            return None;
         }
+        let busy = state.busy.load(Ordering::Relaxed);
+        let step = state.step;
+        let next = if busy.saturating_add(step) > current {
+            // The worker uses nearly all its slots: one step up, and never
+            // more than one step ahead of the slots it keeps busy, so a burst
+            // of CPU-heavy runs can't claim far more than the loop has shown
+            // it copes with.
+            (now_ms >= state.hold_until_ms)
+                .then(|| {
+                    current
+                        .saturating_add(step)
+                        .min(busy.saturating_add(step))
+                        .min(state.ceiling)
+                })
+                .filter(|next| *next > current)
+                .map(|next| (next, LimitReason::KeepingUp))
+        } else if busy.saturating_add(step.saturating_mul(2)) <= current && current > state.base {
+            // Busy slots are well below the limit: come back to one step
+            // above them. The band between the two cases keeps the limit from
+            // flapping as jobs start and finish.
+            Some((busy.saturating_add(step).max(state.base), LimitReason::Idle))
+        } else {
+            None
+        };
+        let (next, reason) = next?;
+        state.good_reports = 0;
+        Some(self.change(&mut state, next, reason, now_ms))
     }
 
     /// Drop back to the base if the binding has gone quiet while grown.
     pub(crate) fn check_stale(&self) {
-        self.check_stale_at(self.now_ms());
+        let change = self.stale_change(self.now_ms());
+        if let Some(change) = change {
+            change.publish();
+        }
     }
 
-    fn check_stale_at(&self, now_ms: u64) {
+    fn stale_change(&self, now_ms: u64) -> Option<LimitChange> {
         let mut state = self.lock();
         if self.current() <= state.base {
-            return;
+            return None;
         }
         let quiet = state
             .last_report_ms
             .is_none_or(|last| now_ms.saturating_sub(last) > STALE_AFTER_MS);
-        if quiet {
-            state.good_reports = 0;
-            state.hold_until_ms = now_ms.saturating_add(HOLD_DOWN_MS);
-            let base = state.base;
-            self.change(&mut state, base, "stale", now_ms);
+        if !quiet {
+            return None;
         }
+        state.good_reports = 0;
+        state.hold_until_ms = now_ms.saturating_add(HOLD_DOWN_MS);
+        let base = state.base;
+        Some(self.change(&mut state, base, LimitReason::Stale, now_ms))
     }
 
     /// The recent lag average and what it says, for metrics.
@@ -404,41 +521,23 @@ impl SlotLimit {
         (average, lag_state)
     }
 
-    fn change(&self, state: &mut State, limit: usize, reason: &'static str, now_ms: u64) {
+    fn change(
+        &self,
+        state: &mut State,
+        limit: usize,
+        reason: LimitReason,
+        now_ms: u64,
+    ) -> LimitChange {
         let previous = self.limit.send_replace(limit);
         state.last_change_ms = Some(now_ms);
-        let lag_ms = state.average_micros.unwrap_or(0) as f64 / 1_000.0;
-        // Drops are at most one per hold-down: the limit must grow again
-        // first, and growth waits out the hold. Growth steps can come each
-        // second, so only the first in a hold-down window, and the one that
-        // reaches the ceiling, log at info.
-        let dropped = limit < previous;
-        let loud = dropped
-            || limit == state.ceiling
-            || state
-                .last_logged_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= HOLD_DOWN_MS);
-        if loud {
-            state.last_logged_ms = Some(now_ms);
-            tracing::info!(
-                previous,
-                limit,
-                lag_ms,
-                reason,
-                base = state.base,
-                ceiling = state.ceiling,
-                "Pull slot limit changed"
-            );
-        } else {
-            tracing::debug!(
-                previous,
-                limit,
-                lag_ms,
-                reason,
-                base = state.base,
-                ceiling = state.ceiling,
-                "Pull slot limit changed"
-            );
+        LimitChange {
+            previous,
+            limit,
+            reason,
+            lag_ms: state.average_micros.unwrap_or(0) as f64 / 1_000.0,
+            busy: state.busy.load(Ordering::Relaxed),
+            base: state.base,
+            ceiling: state.ceiling,
         }
     }
 }
@@ -493,22 +592,30 @@ pub(crate) mod tests {
         move |name| map.get(name).cloned()
     }
 
-    fn limit(base: usize, ceiling: usize) -> SlotLimit {
+    /// A limit between `base` and `ceiling`, and the busy count it reads.
+    fn limit(base: usize, ceiling: usize) -> (SlotLimit, Arc<AtomicUsize>) {
         let limit = SlotLimit::new(LAG_LIMIT);
-        limit.configure(base, ceiling);
-        limit
+        let busy = Arc::new(AtomicUsize::new(0));
+        limit.configure(base, ceiling, busy.clone());
+        (limit, busy)
     }
 
-    /// Feed low-lag reports, spaced past the growth interval, until the limit
-    /// stops moving. Returns the time after the last report.
-    pub(crate) fn grow_fully(limit: &SlotLimit, mut at: u64) -> u64 {
+    /// Three low-lag reports at `at` and just after it.
+    pub(crate) fn good_reports(limit: &SlotLimit, at: u64) {
+        for offset in 0..u64::from(GOOD_REPORTS_PER_STEP) {
+            limit.report_at(LOW, at + offset);
+        }
+    }
+
+    /// With every slot busy, feed low-lag reports spaced past the growth
+    /// interval until the limit stops moving. Returns the time after the last
+    /// report.
+    pub(crate) fn grow_fully(limit: &SlotLimit, busy: &AtomicUsize, mut at: u64) -> u64 {
         loop {
             let before = limit.current();
-            for _ in 0..GOOD_REPORTS_PER_STEP {
-                limit.report_at(LOW, at);
-                at += 1;
-            }
-            at += GROW_INTERVAL_MS;
+            busy.store(before, Ordering::Relaxed);
+            good_reports(limit, at);
+            at += GROW_INTERVAL_MS + 10;
             if limit.current() == before {
                 return at;
             }
@@ -535,6 +642,13 @@ pub(crate) mod tests {
         assert_eq!(bounds.base, 8);
         let bounds = SlotBounds::resolve(500, false, true, env(&[]));
         assert_eq!(bounds.base, MAX_SLOTS);
+    }
+
+    #[test]
+    fn max_slots_is_parsed_as_strictly_as_before() {
+        // 0.6.2 ignored a padded value; it must not start to count.
+        let bounds = SlotBounds::resolve(16, false, true, env(&[("AGNT5_MAX_SLOTS", " 8 ")]));
+        assert_eq!(bounds.base, 16);
     }
 
     #[test]
@@ -623,34 +737,60 @@ pub(crate) mod tests {
 
     #[test]
     fn a_runtime_that_never_reports_lag_stays_at_the_base() {
-        let limit = limit(16, 64);
-        limit.check_stale_at(10_000);
+        let (limit, busy) = limit(16, 64);
+        busy.store(16, Ordering::Relaxed);
+        assert!(limit.stale_change(10_000).is_none());
         assert_eq!(limit.current(), 16);
         assert_eq!(limit.lag_snapshot_at(10_000).1, LagState::NeverReported);
     }
 
     #[test]
+    fn an_idle_worker_does_not_grow_however_well_its_loop_keeps_up() {
+        let (limit, busy) = limit(16, 64);
+        busy.store(4, Ordering::Relaxed);
+        for second in 0..30 {
+            good_reports(&limit, second * 1_000);
+        }
+        assert_eq!(limit.current(), 16);
+    }
+
+    #[test]
     fn growth_takes_a_bounded_step_after_several_good_reports() {
-        let limit = limit(16, 64);
+        let (limit, busy) = limit(16, 64);
+        busy.store(16, Ordering::Relaxed);
         limit.report_at(LOW, 0);
         limit.report_at(LOW, 1);
         assert_eq!(limit.current(), 16, "two good reports are not enough");
         limit.report_at(LOW, 2);
         assert_eq!(limit.current(), 20, "a step is a quarter of the base");
-        for at in 3..6 {
-            limit.report_at(LOW, at);
-        }
+        busy.store(20, Ordering::Relaxed);
+        good_reports(&limit, 3);
         assert_eq!(limit.current(), 20, "steps are at least a second apart");
-        for at in 1_100..1_103 {
-            limit.report_at(LOW, at);
-        }
+        good_reports(&limit, 1_100);
         assert_eq!(limit.current(), 24);
     }
 
     #[test]
-    fn a_runtime_that_keeps_up_grows_to_the_ceiling_and_no_further() {
-        let limit = limit(16, 64);
-        grow_fully(&limit, 0);
+    fn the_limit_leads_busy_slots_by_at_most_one_step() {
+        let (limit, busy) = limit(16, 64);
+        busy.store(16, Ordering::Relaxed);
+        good_reports(&limit, 0);
+        assert_eq!(limit.current(), 20);
+        // Demand stays at 16: the limit stays one step ahead of it.
+        for second in 1..10 {
+            good_reports(&limit, second * 1_100);
+        }
+        assert_eq!(limit.current(), 20);
+        // Slightly more demand grows it only as far as one step past it.
+        busy.store(18, Ordering::Relaxed);
+        good_reports(&limit, 20_000);
+        assert_eq!(limit.current(), 22);
+    }
+
+    #[test]
+    fn a_runtime_that_keeps_up_under_full_load_grows_to_the_ceiling_and_no_further() {
+        let (limit, busy) = limit(16, 64);
+        grow_fully(&limit, &busy, 0);
         assert_eq!(limit.current(), 64);
         let last = limit.lock().last_report_ms.unwrap();
         assert_eq!(limit.lag_snapshot_at(last).1, LagState::KeepingUp);
@@ -658,20 +798,42 @@ pub(crate) mod tests {
 
     #[test]
     fn a_small_base_still_grows_by_one() {
-        let limit = limit(2, 4);
-        grow_fully(&limit, 0);
+        let (limit, busy) = limit(2, 4);
+        grow_fully(&limit, &busy, 0);
         assert_eq!(limit.current(), 4);
     }
 
     #[test]
+    fn the_limit_comes_back_toward_busy_slots_when_they_fall_well_below_it() {
+        let (limit, busy) = limit(16, 64);
+        let at = grow_fully(&limit, &busy, 0);
+        assert_eq!(limit.current(), 64);
+        // Inside the band (within two steps): no change.
+        busy.store(57, Ordering::Relaxed);
+        good_reports(&limit, at);
+        assert_eq!(limit.current(), 64);
+        // Well below: back to one step above the busy slots.
+        busy.store(30, Ordering::Relaxed);
+        good_reports(&limit, at + 2_000);
+        assert_eq!(limit.current(), 34);
+        // An idle worker comes all the way back to its base, never below.
+        busy.store(0, Ordering::Relaxed);
+        good_reports(&limit, at + 4_000);
+        assert_eq!(limit.current(), 16);
+        good_reports(&limit, at + 6_000);
+        assert_eq!(limit.current(), 16);
+    }
+
+    #[test]
     fn falling_behind_drops_straight_to_the_base_and_holds_there() {
-        let limit = limit(16, 64);
-        let at = grow_fully(&limit, 0);
+        let (limit, busy) = limit(16, 64);
+        let at = grow_fully(&limit, &busy, 0);
         let at = lag_until_dropped(&limit, at);
         assert_eq!(limit.current(), 16);
         assert_eq!(limit.lag_snapshot_at(at).1, LagState::Lagging);
         // Good reports right after the drop recover the average but not the
         // limit until the hold-down has passed.
+        busy.store(16, Ordering::Relaxed);
         let mut t = at;
         for _ in 0..30 {
             limit.report_at(LOW, t);
@@ -679,9 +841,7 @@ pub(crate) mod tests {
         }
         assert!(t < at + HOLD_DOWN_MS);
         assert_eq!(limit.current(), 16, "the hold-down keeps the base");
-        for _ in 0..GOOD_REPORTS_PER_STEP {
-            limit.report_at(LOW, t + HOLD_DOWN_MS);
-        }
+        good_reports(&limit, t + HOLD_DOWN_MS);
         assert_eq!(
             limit.current(),
             20,
@@ -691,8 +851,8 @@ pub(crate) mod tests {
 
     #[test]
     fn one_long_pause_does_not_undo_growth() {
-        let limit = limit(16, 64);
-        let at = grow_fully(&limit, 0);
+        let (limit, busy) = limit(16, 64);
+        let at = grow_fully(&limit, &busy, 0);
         // A 10-second pause counts as twice the lag limit, not as 10 seconds.
         limit.report_at(Duration::from_secs(10), at);
         assert_eq!(limit.current(), 64);
@@ -703,12 +863,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_runtime_that_stops_reporting_counts_as_falling_behind() {
-        let limit = limit(16, 64);
-        let at = grow_fully(&limit, 0);
+        let (limit, busy) = limit(16, 64);
+        let at = grow_fully(&limit, &busy, 0);
         let last = limit.lock().last_report_ms.unwrap();
-        limit.check_stale_at(last + STALE_AFTER_MS);
+        assert!(limit.stale_change(last + STALE_AFTER_MS).is_none());
         assert_eq!(limit.current(), 64);
-        limit.check_stale_at(last + STALE_AFTER_MS + 1);
+        let change = limit.stale_change(last + STALE_AFTER_MS + 1).unwrap();
+        assert_eq!(change.reason, LimitReason::Stale);
         assert_eq!(limit.current(), 16);
         assert_eq!(
             limit.lag_snapshot_at(last + STALE_AFTER_MS + 1).1,
@@ -722,10 +883,111 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn subscribers_see_every_drop() {
-        let limit = limit(16, 64);
+    fn changes_say_why_the_limit_moved() {
+        let (limit, busy) = limit(16, 64);
+        busy.store(16, Ordering::Relaxed);
+        limit.report_at(LOW, 0);
+        limit.report_at(LOW, 1);
+        let grew = limit.record(LOW, 2).unwrap();
+        assert_eq!(
+            (grew.previous, grew.limit, grew.reason),
+            (16, 20, LimitReason::KeepingUp)
+        );
+        busy.store(0, Ordering::Relaxed);
+        limit.report_at(LOW, 2_000);
+        limit.report_at(LOW, 2_001);
+        let shrank = limit.record(LOW, 2_002).unwrap();
+        assert_eq!((shrank.limit, shrank.reason), (16, LimitReason::Idle));
+        busy.store(16, Ordering::Relaxed);
+        good_reports(&limit, 4_000);
+        assert_eq!(limit.current(), 20);
+        let dropped = (0..10).find_map(|i| limit.record(HIGH, 4_100 + i)).unwrap();
+        assert_eq!((dropped.limit, dropped.reason), (16, LimitReason::Lagging));
+    }
+
+    #[test]
+    fn after_a_drop_growth_resumes_one_step_at_a_time_even_with_many_slots_busy() {
+        let (limit, busy) = limit(16, 64);
+        let at = grow_fully(&limit, &busy, 0);
+        let at = lag_until_dropped(&limit, at);
+        // The 64 runs claimed before the drop are still running.
+        assert_eq!(busy.load(Ordering::Relaxed), 64);
+        good_reports(&limit, at + HOLD_DOWN_MS);
+        assert_eq!(limit.current(), 20);
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The console filter `init_telemetry` uses when neither RUST_LOG nor
+    /// AGNT5_DEBUG is set.
+    const DEFAULT_CONSOLE_FILTER: &str = "agnt5=warn,agnt5_sdk_python=warn,h2=error,hyper=error,tonic=error,tower=error,opentelemetry=warn,opentelemetry_sdk=warn,opentelemetry_otlp=warn";
+
+    /// Runs only as the child of the test below. Alone in its process, no
+    /// other test's subscriber can leave tracing's per-callsite cache saying
+    /// the log is off.
+    #[test]
+    fn log_child_captures_limit_changes_under_the_default_filter() {
+        if std::env::var_os("AGNT5_TEST_SLOT_LOG_CHILD").is_none() {
+            return;
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(DEFAULT_CONSOLE_FILTER)
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let (limit, busy) = limit(16, 64);
+            let at = grow_fully(&limit, &busy, 0);
+            lag_until_dropped(&limit, at);
+        });
+        let output = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("Pull slot limit dropped to the base"),
+            "{output}"
+        );
+        assert!(output.contains("reason=\"lagging\""), "{output}");
+        assert!(!output.contains("Pull slot limit changed"), "{output}");
+    }
+
+    #[test]
+    fn drops_show_under_the_default_console_filter_and_steps_do_not() {
+        // Workers log under that filter unless RUST_LOG says otherwise, so a
+        // drop logged at info would never be seen.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "slot_limit::tests::log_child_captures_limit_changes_under_the_default_filter",
+            ])
+            .env("AGNT5_TEST_SLOT_LOG_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed or ran no test:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn subscribers_see_every_change() {
+        let (limit, busy) = limit(16, 64);
         let mut rx = limit.subscribe();
-        let at = grow_fully(&limit, 0);
+        let at = grow_fully(&limit, &busy, 0);
         assert!(rx.has_changed().unwrap());
         assert_eq!(*rx.borrow_and_update(), 64);
         lag_until_dropped(&limit, at);
@@ -735,9 +997,9 @@ pub(crate) mod tests {
 
     #[test]
     fn configuring_again_restarts_at_the_base() {
-        let limit = limit(16, 64);
-        grow_fully(&limit, 0);
-        limit.configure(16, 64);
+        let (limit, busy) = limit(16, 64);
+        grow_fully(&limit, &busy, 0);
+        limit.configure(16, 64, busy);
         assert_eq!(limit.current(), 16);
     }
 
@@ -748,7 +1010,7 @@ pub(crate) mod tests {
         let reporter = limit.reporter();
         assert!(limit.reporter_taken());
         reporter.report(LOW);
-        assert_eq!(limit.reports(), 1);
+        assert!(limit.lock().last_report_ms.is_some());
     }
 
     #[test]

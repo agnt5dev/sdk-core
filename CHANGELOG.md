@@ -2,24 +2,33 @@
 
 ## Unreleased
 
+This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` from the environment, which breaks code that read the field expecting it. See Upgrade.
+
 ### Added
 
 - `Worker::runtime_lag_reporter()` returns a `RuntimeLagReporter`, exported from the crate root. A binding takes it before `run` and calls `report(Duration)` several times a second with how late its event loop ran a callback it had scheduled. It is cheap to clone and safe to use from any thread.
-- A pull worker can grow past its base limit, `min(AGNT5_MAX_CONCURRENCY, AGNT5_MAX_SLOTS)`, toward a ceiling of `min(AGNT5_CONCURRENCY_CEILING, AGNT5_MAX_SLOTS, 100)`, while its binding reports event-loop lag under `AGNT5_RUNTIME_LAG_LIMIT_MS` (default 50 ms).
-  - It grows a step at a time: a quarter of the base (at least one slot) after three reports in a row under the limit, and at most one step a second. Each report counts for at most twice the lag limit, so one long pause does not drop the limit.
-  - When the average lag reaches the limit, or the binding goes two seconds without a report, the limit drops straight to the base and stays there for five seconds. Slots above it retire as their jobs finish, and slots waiting in a poll leave it at once instead of claiming more work.
-  - Only a binding that took a lag reporter before `run` registers the ceiling with the runtime as its session's `max_slots`; any other worker registers its base, exactly as before. A `max_concurrency` set in code stays a hard cap.
-  - The worker logs each limit change at info with the previous and new limit, the lag and the reason, and exports `agnt5.worker.runtime_lag.average`, `agnt5.worker.runtime_lag.state` (`keeping_up`, `lagging`, `stale` or `never_reported`) and `agnt5.worker.slots.limit`, labelled with the worker id. The `Parked polling started` line says why a ceiling does not apply and shows the raw settings.
+- A pull worker can grow past its base limit, `min(AGNT5_MAX_CONCURRENCY, AGNT5_MAX_SLOTS)`, toward a ceiling of `min(AGNT5_CONCURRENCY_CEILING, AGNT5_MAX_SLOTS, 100)`, while its binding reports event-loop lag under `AGNT5_RUNTIME_LAG_LIMIT_MS` (default 50 ms) and it uses the slots it has.
+  - Growth is off unless `AGNT5_CONCURRENCY_CEILING` is set above the base. Unset it to turn growth off.
+  - It grows a step at a time, a quarter of the base (at least one slot), after three reports in a row under the limit and at most once a second, and only while its busy slots are within a step of the limit. The limit is never more than one step ahead of the busy slots, so an idle worker stays at its base.
+  - When busy slots fall two steps or more below the limit, it comes back to one step above them, never below the base.
+  - Each report counts for at most twice the lag limit, so one long pause does not drop the limit.
+  - When the average lag reaches the limit, or the binding goes two seconds without a report, the limit drops straight to the base and stays there for five seconds.
+  - Slots above a dropped limit retire as their jobs finish. While the worker runs more slots than its base, polls wait one second instead of 30, so a slot above a dropped limit leaves when its poll returns, without abandoning a job the runtime may have just claimed for it.
+  - When the limit rises while every slot is busy, the worker opens slots at once.
+  - Only a binding that took a lag reporter before `run` registers the ceiling with the runtime as its session's `max_slots`. Any other worker registers its base, as before. A `max_concurrency` set in code stays a hard cap.
+- Drops of the slot limit log at warn with the previous and new limit, the lag, the busy slots and the reason (`lagging` or `stale`); steps up and down log at debug. The worker counts every change in `agnt5.worker.slots.limit_changes` by `reason` (`keeping_up`, `idle`, `lagging`, `stale`), and exports `agnt5.worker.runtime_lag.average`, `agnt5.worker.runtime_lag.state` (`keeping_up`, `lagging`, `stale` or `never_reported`) and `agnt5.worker.slots.limit`, labelled with the worker id.
 - `WorkerConfig::resolved_max_concurrency()` returns the budget that applies: `max_concurrency`, else `AGNT5_MAX_CONCURRENCY`, else 100.
 
 ### Changed
 
+- **Breaking:** `WorkerConfig::new` leaves `max_concurrency` as `None` instead of copying `AGNT5_MAX_CONCURRENCY` into it. The variable is read where the budget is used: the push registration, the push pool and the pull slots. `Some` now always means the worker's code set it.
 - A pull worker's capacity reports carry the slot limit that applies now, so the runtime's scale-up hints follow it.
-- `WorkerConfig::new` leaves `max_concurrency` as `None` instead of copying `AGNT5_MAX_CONCURRENCY` into it; the variable is read when the worker runs. `Some` now always means the worker's code set it.
+- The `Parked polling started` line prints the base as `base_slots=` instead of `max_slots=`, and shows the ceiling with the raw `AGNT5_CONCURRENCY_CEILING` and `AGNT5_MAX_SLOTS` and why it does or does not apply.
 
 ### Upgrade
 
-- Code that read `WorkerConfig::max_concurrency` expecting the environment's value should call `resolved_max_concurrency()`. The Python and TypeScript bindings only write the field, and only when the user passed a value, so they need no change.
+- Code that read `WorkerConfig::max_concurrency` expecting the environment's value gets `None` now; call `resolved_max_concurrency()` instead. Code that only sets the field is unaffected. The Python and TypeScript bindings only set it, and only when the user passed a value, so they need no change.
+- Log searches for `Parked polling started` that match `max_slots=` should match `base_slots=`.
 
 ## 0.6.2 - 2026-12-12
 

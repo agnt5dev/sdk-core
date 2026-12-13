@@ -982,18 +982,15 @@ pub fn record_worker_slot_phases(
 static WORKER_RUNTIME_LAG_GAUGE: OnceLock<Gauge<f64>> = OnceLock::new();
 static WORKER_RUNTIME_LAG_STATE_GAUGE: OnceLock<Gauge<u64>> = OnceLock::new();
 static WORKER_SLOT_LIMIT_GAUGE: OnceLock<Gauge<u64>> = OnceLock::new();
-
-/// The lag states, so every state's series is written on each record and a
-/// dashboard sees a 0 for the states the worker left.
-const RUNTIME_LAG_STATES: [&str; 4] = ["never_reported", "stale", "lagging", "keeping_up"];
+static WORKER_SLOT_LIMIT_CHANGES_COUNTER: OnceLock<Counter<u64>> = OnceLock::new();
 
 /// Record the event-loop lag behind pull-slot growth, labelled with the worker
 /// so a pod that stays at its base can be told apart from one whose binding
-/// never reports. `state` is one of `RUNTIME_LAG_STATES`.
-pub fn record_worker_runtime_lag(
+/// never reports.
+pub(crate) fn record_worker_runtime_lag(
     worker_id: &str,
     average_ms: Option<f64>,
-    state: &str,
+    state: crate::slot_limit::LagState,
     slot_limit: u64,
 ) {
     let meter = global::meter("agnt5-sdk-core");
@@ -1025,11 +1022,27 @@ pub fn record_worker_runtime_lag(
         lag.record(average_ms, &attrs);
     }
     limit.record(slot_limit, &attrs);
-    for candidate in RUNTIME_LAG_STATES {
+    // Every state's series is written each time, so a dashboard sees a 0 for
+    // the states the worker left.
+    for candidate in crate::slot_limit::LagState::ALL {
         let mut state_attrs = attrs.clone();
-        state_attrs.push(KeyValue::new("state", candidate));
+        state_attrs.push(KeyValue::new("state", candidate.as_str()));
         state_gauge.record(u64::from(candidate == state), &state_attrs);
     }
+}
+
+/// Count a change of the pull-slot limit. `reason` is `keeping_up`, `idle`,
+/// `lagging` or `stale`; the last two are drops to the base.
+pub(crate) fn record_worker_slot_limit_change(reason: &'static str) {
+    let counter = WORKER_SLOT_LIMIT_CHANGES_COUNTER.get_or_init(|| {
+        global::meter("agnt5-sdk-core")
+            .u64_counter("agnt5.worker.slots.limit_changes")
+            .with_description("Changes of the pull-slot limit, by reason")
+            .build()
+    });
+    let mut attrs = worker_slot_attrs("pull");
+    attrs.push(KeyValue::new("reason", reason));
+    counter.add(1, &attrs);
 }
 
 /// Record how long a claimed pull job waited for the language runtime to begin
