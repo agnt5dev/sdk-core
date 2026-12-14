@@ -2,6 +2,7 @@
 //! transport. Handler and completion barriers make shutdown races deterministic.
 use super::*;
 use crate::pb::*;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use tonic::codegen::{Body, BoxFuture, Service, StdError};
@@ -16,9 +17,11 @@ struct RuntimeFixture {
     completion_entered: Semaphore,
     completion_release: Semaphore,
     completions: std::sync::Mutex<Vec<CompleteJobRequest>>,
-    /// Revoked runs the second poll returns, early and with no job. Unset,
-    /// the second poll parks until the test ends.
-    revoked_on_second_poll: std::sync::Mutex<Option<Vec<RevokedRun>>>,
+    /// Revoked runs the polls after the first return in turn, early and with
+    /// no job. Once they run out, polls park until the test ends.
+    revoked_on_later_polls: std::sync::Mutex<VecDeque<Vec<RevokedRun>>>,
+    /// Revoked runs the first poll returns beside its job.
+    revoked_with_job: std::sync::Mutex<Vec<RevokedRun>>,
 }
 
 impl RuntimeFixture {
@@ -33,7 +36,8 @@ impl RuntimeFixture {
             completion_entered: Semaphore::new(0),
             completion_release: Semaphore::new(0),
             completions: std::sync::Mutex::new(Vec::new()),
-            revoked_on_second_poll: std::sync::Mutex::new(None),
+            revoked_on_later_polls: std::sync::Mutex::new(VecDeque::new()),
+            revoked_with_job: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -51,8 +55,8 @@ impl RuntimeFixture {
         assert_eq!(request.worker_session_id, "shutdown-test-session");
         self.poll_entered.add_permits(1);
         let poll = self.polls.fetch_add(1, Ordering::SeqCst);
-        if poll == 1 {
-            if let Some(revoked_runs) = self.revoked_on_second_poll.lock().unwrap().take() {
+        if poll > 0 {
+            if let Some(revoked_runs) = self.revoked_on_later_polls.lock().unwrap().pop_front() {
                 return PollJobResponse {
                     revoked_runs,
                     ..Default::default()
@@ -76,6 +80,7 @@ impl RuntimeFixture {
                     ]),
                     ..Default::default()
                 }),
+                revoked_runs: std::mem::take(&mut *self.revoked_with_job.lock().unwrap()),
                 ..Default::default()
             }
         } else {
@@ -581,11 +586,16 @@ async fn shutdown_queued_before_pull_spawn_never_starts_a_poll() {
     server.abort();
 }
 
-/// Runs the fixture's job on one of two slots and lets the other slot's poll
-/// carry `revoked`. Returns how often the cancel hook fired for the job.
+/// Runs the fixture's job on one of two slots and lets the other slot's
+/// later polls carry `revoked`. Returns how often the cancel hook fired.
 async fn revoke_on_poll(revoked: Vec<RevokedRun>) -> usize {
+    revoke_on_polls(vec![revoked]).await
+}
+
+async fn revoke_on_polls(responses: Vec<Vec<RevokedRun>>) -> usize {
     let (fixture, worker, server) = fixture_worker().await;
-    *fixture.revoked_on_second_poll.lock().unwrap() = Some(revoked);
+    let expected_polls = 2 + responses.len();
+    *fixture.revoked_on_later_polls.lock().unwrap() = responses.into();
     let cancellations = Arc::new(AtomicUsize::new(0));
     let observed = cancellations.clone();
     worker.set_cancel_hook(move |run_id| {
@@ -618,7 +628,7 @@ async fn revoke_on_poll(revoked: Vec<RevokedRun>) -> usize {
     // The idle slot's poll returns the revocation at once; give the worker
     // time to act on it, well inside the fixture's 300 s lease.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while fixture.polls.load(Ordering::SeqCst) < 3 {
+        while fixture.polls.load(Ordering::SeqCst) < expected_polls {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -662,4 +672,84 @@ async fn a_revocation_for_another_lease_or_run_is_ignored() {
     ])
     .await;
     assert_eq!(fired, 0);
+}
+
+fn the_fixture_lease() -> RevokedRun {
+    RevokedRun {
+        run_id: "shutdown-test-run".into(),
+        lease_id: "shutdown-test-lease".into(),
+    }
+}
+
+// Every edge may hold the revocation, so a worker can see it on more than
+// one poll. The run's cancel hook still fires once.
+#[tokio::test]
+async fn the_same_revocation_twice_stops_the_run_once() {
+    let fired = revoke_on_polls(vec![vec![the_fixture_lease()], vec![the_fixture_lease()]]).await;
+    assert_eq!(fired, 1);
+}
+
+// A run cancelled as its grant committed arrives with its own revocation.
+// The worker doesn't start it, and the slot polls again.
+#[tokio::test]
+async fn an_assignment_revoked_in_its_own_response_is_not_started() {
+    let (fixture, worker, server) = fixture_worker().await;
+    *fixture.revoked_with_job.lock().unwrap() = vec![the_fixture_lease()];
+    let handler_fixture = fixture.clone();
+    let handler = move |message, _| {
+        let fixture = handler_fixture.clone();
+        async move { fixture.handle(message).await }
+    };
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let task = worker.spawn_parked_poll_task(
+        flume::unbounded().0,
+        handler,
+        rx,
+        1,
+        Arc::new(AtomicUsize::new(0)),
+        vec![],
+        vec![],
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.polls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the slot did not poll again after skipping the revoked assignment");
+    assert!(fixture.handler_entered.try_acquire().is_err());
+    assert!(fixture.completions.lock().unwrap().is_empty());
+    shutdown.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    server.abort();
+}
+
+#[test]
+fn only_a_poll_that_waited_counts_as_empty() {
+    assert!(poll_returned_early(Duration::from_millis(40), 30_000));
+    assert!(!poll_returned_early(Duration::from_secs(30), 30_000));
+    assert!(!poll_returned_early(Duration::from_secs(16), 30_000));
+}
+
+#[test]
+fn a_revocation_matches_an_assignment_only_on_its_own_lease() {
+    let job = JobAssignment {
+        run_id: "run".into(),
+        lease_id: "lease".into(),
+        ..Default::default()
+    };
+    let revoked = |run: &str, lease: &str| RevokedRun {
+        run_id: run.into(),
+        lease_id: lease.into(),
+    };
+    assert!(assignment_is_revoked(&job, &[revoked("run", "lease")]));
+    assert!(!assignment_is_revoked(
+        &job,
+        &[revoked("run", "older-lease")]
+    ));
+    assert!(!assignment_is_revoked(
+        &job,
+        &[revoked("other-run", "lease")]
+    ));
+    assert!(!assignment_is_revoked(&job, &[]));
 }

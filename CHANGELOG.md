@@ -22,7 +22,11 @@ This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` fr
   - Only a binding that took a lag reporter before `run` registers the ceiling with the runtime as its session's `max_slots`. Any other worker registers its base, as before. A `max_concurrency` set in code stays a hard cap.
 - Drops of the slot limit log at warn with the previous and new limit, the lag, the running slots and the reason (`lagging` or `stale`), and so does a reconnect that resets a grown limit (`reconfigured`); steps up and down log at debug. The worker counts every change in `agnt5.worker.slots.limit_changes` by `reason` (`keeping_up`, `idle`, `lagging`, `stale`, `reconfigured`), and exports `agnt5.worker.runtime_lag.average`, `agnt5.worker.runtime_lag.state` (`keeping_up`, `lagging`, `stale` or `never_reported`), `agnt5.worker.slots.limit`, `agnt5.worker.slots.base` and `agnt5.worker.slots.ceiling`. The log lines and every metric carry the worker id as `agnt5.worker.id`.
 - `WorkerConfig::resolved_max_concurrency()` returns the budget that applies: `max_concurrency`, else `AGNT5_MAX_CONCURRENCY`, else 100.
-- A pull worker stops a cancelled run as soon as the runtime names it in a `PollJob` response, instead of at its next lease renewal, up to half a lease later. It stops only the attempt holding the named lease, through the same cancel hook a failed renewal uses. A runtime that doesn't send revoked runs leaves the worker as before. A poll the runtime ends early to carry them doesn't count toward retiring an idle slot.
+- A pull worker stops a cancelled run as soon as the runtime names it in a `PollJob` response, instead of at its next lease renewal, up to half a lease later.
+  - The worker advertises the optional `lease_revocations_v1` capability, which asks the runtime to end its parked poll early to carry revoked runs. A runtime without it leaves the worker as before.
+  - It stops only the attempt holding the named lease, through the same cancel hook a failed renewal uses. A revocation for an earlier attempt, a run it doesn't hold or a run already stopped is ignored, and logged at debug with the reason.
+  - An assignment revoked in its own response, a run cancelled as it was granted, isn't started.
+  - A parked poll that comes back in under half its wait doesn't count toward retiring an idle slot: only a poll that waited says the queue is empty.
 
 ### Changed
 

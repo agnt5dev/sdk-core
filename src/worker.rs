@@ -2514,6 +2514,11 @@ fn revoke_execution_authority(
     }
 }
 
+/// Each running execution's soft-cancel signal, keyed by run id.
+type CancelTokens = Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>;
+/// The binding's cancel hook, called with a run id to stop that run.
+type CancelHook = Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>;
+
 /// Stop the runs a poll response says the runtime revoked, such as cancelled
 /// runs. Only the attempt holding the named lease stops: a revocation for an
 /// earlier attempt, or for a run this worker no longer holds, is ignored.
@@ -2521,8 +2526,8 @@ fn revoke_polled_runs(
     revoked_runs: &[crate::pb::RevokedRun],
     pending_lease_ids: &Arc<std::sync::Mutex<HashMap<String, String>>>,
     revoked_executions: &Arc<std::sync::Mutex<HashSet<String>>>,
-    cancel_tokens: &Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    cancel_hook: &Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>,
+    cancel_tokens: &CancelTokens,
+    cancel_hook: &CancelHook,
 ) {
     if revoked_runs.is_empty() {
         return;
@@ -2533,23 +2538,71 @@ fn revoke_polled_runs(
         Ok(leases) => revoked_runs
             .iter()
             .filter(|revoked| {
-                !revoked.lease_id.is_empty()
-                    && leases.get(&revoked.run_id) == Some(&revoked.lease_id)
+                let matches = !revoked.lease_id.is_empty()
+                    && leases.get(&revoked.run_id) == Some(&revoked.lease_id);
+                if !matches {
+                    // Kept so "delivered but ignored" can be told apart from
+                    // "never delivered".
+                    debug!(
+                        agnt5.run.id = %revoked.run_id,
+                        lease_id = %revoked.lease_id,
+                        reason = if leases.contains_key(&revoked.run_id) {
+                            "lease_mismatch"
+                        } else {
+                            "not_held"
+                        },
+                        "Ignoring a lease revocation on a poll response"
+                    );
+                }
+                matches
             })
-            .map(|revoked| revoked.run_id.clone())
+            .cloned()
             .collect::<Vec<_>>(),
-        Err(_) => return,
+        Err(_) => {
+            warn!("Lease table lock poisoned; leaving revoked runs to lease renewal");
+            return;
+        }
     };
-    for run_id in &held {
-        if execution_is_revoked(revoked_executions, run_id) {
+    for revoked in &held {
+        if execution_is_revoked(revoked_executions, &revoked.run_id) {
+            debug!(
+                agnt5.run.id = %revoked.run_id,
+                lease_id = %revoked.lease_id,
+                reason = "already_revoked",
+                "Ignoring a lease revocation on a poll response"
+            );
             continue;
         }
         info!(
-            "Runtime revoked the lease of run {} on a poll response; stopping it",
-            run_id
+            agnt5.run.id = %revoked.run_id,
+            lease_id = %revoked.lease_id,
+            "Runtime revoked this run's lease on a poll response; stopping it"
         );
-        revoke_execution_authority(run_id, revoked_executions, cancel_tokens, cancel_hook);
+        revoke_execution_authority(
+            &revoked.run_id,
+            revoked_executions,
+            cancel_tokens,
+            cancel_hook,
+        );
     }
+}
+
+/// A parked poll that came back in well under its wait was ended by the
+/// runtime, not by an empty queue.
+fn poll_returned_early(elapsed: Duration, wait_ms: i64) -> bool {
+    elapsed < Duration::from_millis(wait_ms.max(0) as u64) / 2
+}
+
+/// Whether `revoked_runs` revokes the very assignment that arrived with it:
+/// a run cancelled just as its grant committed.
+fn assignment_is_revoked(
+    job: &crate::pb::JobAssignment,
+    revoked_runs: &[crate::pb::RevokedRun],
+) -> bool {
+    !job.lease_id.is_empty()
+        && revoked_runs
+            .iter()
+            .any(|revoked| revoked.run_id == job.run_id && revoked.lease_id == job.lease_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3190,6 +3243,7 @@ where
         };
         let current_session_id = ctx.worker_session_id.lock().await.clone();
         let poll_guard = InFlightGuard::enter(&ctx.open_poll_slots);
+        let poll_started = std::time::Instant::now();
         let poll_result = wait_for_poll_or_shutdown(
             client.poll_job(PollJobRequest {
                 worker_id: ctx.worker_id.clone(),
@@ -3250,9 +3304,13 @@ where
                     }
                     // A short poll above the base says little about the
                     // queue; slots there leave through the limit instead.
-                    // Nor does one the runtime ended early to carry revoked
-                    // runs.
-                    if wait_ms < PARKED_POLL_WAIT_MS || !resp.revoked_runs.is_empty() {
+                    // Nor does one the runtime ended early, such as to carry
+                    // revoked runs: only a poll that waited says the queue is
+                    // empty.
+                    if wait_ms < PARKED_POLL_WAIT_MS
+                        || !resp.revoked_runs.is_empty()
+                        || poll_returned_early(poll_started.elapsed(), wait_ms)
+                    {
                         continue;
                     }
                     consecutive_empty += 1;
@@ -3269,6 +3327,16 @@ where
                     continue;
                 };
                 consecutive_empty = 0;
+                // The run was cancelled as its grant committed: its lease is
+                // already revoked, so starting it would only do unused work.
+                if assignment_is_revoked(&job, &resp.revoked_runs) {
+                    info!(
+                        agnt5.run.id = %job.run_id,
+                        lease_id = %job.lease_id,
+                        "Skipping an assignment its own poll response revoked"
+                    );
+                    continue;
+                }
                 // Busy-count guard (same RAII semantics as the in-flight guard):
                 // ramp decisions must see accurate demand even if the handler
                 // panics or is cancelled.
