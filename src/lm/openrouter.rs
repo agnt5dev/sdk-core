@@ -2,11 +2,12 @@ use std::env;
 
 use async_trait::async_trait;
 
-use crate::error::{Result as SdkResult, SdkError};
+use crate::error::Result as SdkResult;
 
 use super::interface::{
     GenerateRequest, GenerateResponse, LanguageModel, StreamHandle, StreamRequest,
 };
+use super::key_source::{self, Route};
 use super::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 
 const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -47,12 +48,9 @@ impl OpenRouterConfig {
     }
 
     pub fn from_env() -> SdkResult<Self> {
-        let api_key = env::var("OPENROUTER_API_KEY").map_err(|_| SdkError::Configuration {
-            message: "OPENROUTER_API_KEY must be set".to_string(),
-            field: Some("OPENROUTER_API_KEY".to_string()),
-        })?;
+        let key = key_source::from_env("openrouter", &["OPENROUTER_API_KEY"], Route::OpenAiStyle)?;
 
-        let mut config = OpenRouterConfig::new(api_key);
+        let mut config = OpenRouterConfig::new(key.api_key());
 
         if let Ok(base) = env::var("OPENROUTER_BASE_URL") {
             if !base.trim().is_empty() {
@@ -71,6 +69,8 @@ impl OpenRouterConfig {
                 config.app_id = Some(app_id);
             }
         }
+
+        key.apply_base_url(&mut config.base_url);
 
         Ok(config)
     }

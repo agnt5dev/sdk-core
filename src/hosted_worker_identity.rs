@@ -18,6 +18,9 @@ pub(crate) const WORKLOAD_BROKER_URL_ENV: &str = "AGNT5_WORKLOAD_BROKER_URL";
 pub(crate) const WORKLOAD_TOKEN_FILE_ENV: &str = "AGNT5_WORKLOAD_TOKEN_FILE";
 const TOKEN_EXCHANGE_PATH: &str = "/internal/workload/token";
 const RUNTIME_AUDIENCE: &str = "agnt5-runtime";
+// The credential broker accepts only tokens minted for it, so a worker never
+// sends its runtime token to the broker or its broker token to the runtime.
+pub(crate) const CREDENTIALS_AUDIENCE: &str = "agnt5-credentials";
 
 // The broker is in-cluster, so a slow answer means it is unhealthy; fail fast
 // and let the refresh loop try again rather than stall a worker's connect.
@@ -64,19 +67,24 @@ struct TokenExchangeResponse {
 struct BrokerClient {
     http: reqwest::Client,
     identity: HostedWorkloadIdentity,
+    audience: &'static str,
 }
 
 impl BrokerClient {
-    fn new(identity: HostedWorkloadIdentity) -> Result<Self> {
+    fn new(identity: HostedWorkloadIdentity, audience: &'static str) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(BROKER_REQUEST_TIMEOUT)
             .connect_timeout(BROKER_CONNECT_TIMEOUT)
             .build()
             .map_err(|error| connection_error(format!("build workload broker client: {error}")))?;
-        Ok(Self { http, identity })
+        Ok(Self {
+            http,
+            identity,
+            audience,
+        })
     }
 
-    /// Exchange the pod's current projected token for a runtime token.
+    /// Exchange the pod's current projected token for a token for `audience`.
     async fn exchange(&self) -> Result<TokenGrant> {
         let path = &self.identity.token_file;
         let projected = tokio::fs::read_to_string(path).await.map_err(|error| {
@@ -95,7 +103,7 @@ impl BrokerClient {
         let url = format!("{}{}", self.identity.broker_url, TOKEN_EXCHANGE_PATH);
         let body = TokenExchangeRequest {
             token: projected,
-            audience: [RUNTIME_AUDIENCE],
+            audience: [self.audience],
         };
         let started = Instant::now();
         let mut attempt = 0;
@@ -151,14 +159,18 @@ impl BrokerClient {
 /// A broker that is down at startup does not stop the worker: it connects
 /// without a token and the refresh loop keeps trying, so the token appears as
 /// soon as the broker answers.
-async fn start(identity: HostedWorkloadIdentity, retry_after: Duration) -> Result<Hosted> {
-    let broker = BrokerClient::new(identity)?;
+async fn start(
+    identity: HostedWorkloadIdentity,
+    audience: &'static str,
+    retry_after: Duration,
+) -> Result<Hosted> {
+    let broker = BrokerClient::new(identity, audience)?;
     let token: SharedBearer = Arc::new(RwLock::new(None));
     let expires_at = match broker.exchange().await {
         Ok(grant) => match crate::client::bearer_metadata(&grant.token) {
             Ok(value) => {
                 *token.write().unwrap_or_else(|p| p.into_inner()) = Some(value);
-                info!("worker authenticated with its workload identity");
+                info!(audience, "worker authenticated with its workload identity");
                 Some(grant.expires_at)
             }
             Err(error) => {
@@ -189,14 +201,30 @@ struct Hosted {
     refresher: tokio::task::JoinHandle<()>,
 }
 
-// One token per process: every runtime connection shares it, so reconnects
-// don't call the broker and only one refresh loop runs.
+// One token per process and audience: every runtime connection shares the
+// runtime token, and every model call shares the credentials token, so neither
+// calls the broker again and only one refresh loop runs for each.
 static HOSTED: Mutex<Option<Hosted>> = Mutex::const_new(None);
+static CREDENTIALS: Mutex<Option<Hosted>> = Mutex::const_new(None);
 
 /// The runtime token every worker connection should send. Empty until the
 /// broker first answers; it never stops a worker from connecting.
 pub(crate) async fn authorization(identity: HostedWorkloadIdentity) -> SharedBearer {
-    let mut hosted = HOSTED.lock().await;
+    shared_token(&HOSTED, identity, RUNTIME_AUDIENCE).await
+}
+
+/// The token a hosted worker sends to the credential broker in place of a
+/// model provider's key. Empty until the workload broker first answers.
+pub(crate) async fn credentials(identity: HostedWorkloadIdentity) -> SharedBearer {
+    shared_token(&CREDENTIALS, identity, CREDENTIALS_AUDIENCE).await
+}
+
+async fn shared_token(
+    slot: &Mutex<Option<Hosted>>,
+    identity: HostedWorkloadIdentity,
+    audience: &'static str,
+) -> SharedBearer {
+    let mut hosted = slot.lock().await;
     if let Some(current) = hosted.as_ref() {
         // A refresh loop ends only with the Tokio runtime that ran it; a
         // binding that starts a new runtime needs a new loop.
@@ -204,7 +232,7 @@ pub(crate) async fn authorization(identity: HostedWorkloadIdentity) -> SharedBea
             return current.token.clone();
         }
     }
-    match start(identity, REFRESH_RETRY_DELAY).await {
+    match start(identity, audience, REFRESH_RETRY_DELAY).await {
         Ok(next) => {
             let token = next.token.clone();
             *hosted = Some(next);
@@ -371,7 +399,8 @@ mod tests {
         let (url, mut received) =
             stub_broker(vec![grant("runtime-jwt", chrono::Duration::minutes(10))]).await;
         let dir = tempfile::tempdir().unwrap();
-        let broker = BrokerClient::new(identity(&url, &dir, "projected-1\n")).unwrap();
+        let broker =
+            BrokerClient::new(identity(&url, &dir, "projected-1\n"), RUNTIME_AUDIENCE).unwrap();
 
         let grant = broker.exchange().await.unwrap();
 
@@ -387,6 +416,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exchange_asks_for_the_credentials_audience_when_told_to() {
+        let (url, mut received) = stub_broker(vec![grant(
+            "credentials-jwt",
+            chrono::Duration::minutes(10),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let broker =
+            BrokerClient::new(identity(&url, &dir, "projected"), CREDENTIALS_AUDIENCE).unwrap();
+
+        let grant = broker.exchange().await.unwrap();
+
+        assert_eq!(grant.token, "credentials-jwt");
+        let request = received.recv().await.unwrap();
+        assert_eq!(
+            request.body,
+            serde_json::json!({ "token": "projected", "audience": ["agnt5-credentials"] })
+        );
+    }
+
+    #[tokio::test]
     async fn exchange_retries_an_unavailable_broker_once() {
         let (url, mut received) = stub_broker(vec![
             (503, r#"{"error":"starting"}"#.into()),
@@ -394,7 +444,8 @@ mod tests {
         ])
         .await;
         let dir = tempfile::tempdir().unwrap();
-        let broker = BrokerClient::new(identity(&url, &dir, "projected")).unwrap();
+        let broker =
+            BrokerClient::new(identity(&url, &dir, "projected"), RUNTIME_AUDIENCE).unwrap();
 
         assert_eq!(broker.exchange().await.unwrap().token, "runtime-jwt");
         assert!(received.recv().await.is_some());
@@ -409,7 +460,8 @@ mod tests {
         ])
         .await;
         let dir = tempfile::tempdir().unwrap();
-        let broker = BrokerClient::new(identity(&url, &dir, "projected")).unwrap();
+        let broker =
+            BrokerClient::new(identity(&url, &dir, "projected"), RUNTIME_AUDIENCE).unwrap();
 
         let error = broker.exchange().await.unwrap_err().to_string();
         assert!(error.contains("403"), "{error}");
@@ -422,9 +474,13 @@ mod tests {
             stub_broker(vec![grant("runtime-jwt", chrono::Duration::minutes(10))]).await;
         let dir = tempfile::tempdir().unwrap();
 
-        let hosted = start(identity(&url, &dir, "projected"), REFRESH_RETRY_DELAY)
-            .await
-            .unwrap();
+        let hosted = start(
+            identity(&url, &dir, "projected"),
+            RUNTIME_AUDIENCE,
+            REFRESH_RETRY_DELAY,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             sent_bearer(&hosted.token).as_deref(),
@@ -450,7 +506,9 @@ mod tests {
         let identity = identity(&url, &dir, "projected-1");
         let token_file = identity.token_file.clone();
 
-        let hosted = start(identity, REFRESH_RETRY_DELAY).await.unwrap();
+        let hosted = start(identity, RUNTIME_AUDIENCE, REFRESH_RETRY_DELAY)
+            .await
+            .unwrap();
         assert_eq!(received.recv().await.unwrap().body["token"], "projected-1");
         // Kubelet rotates the projected token in place.
         std::fs::write(&token_file, "projected-2").unwrap();
@@ -480,9 +538,13 @@ mod tests {
         .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let hosted = start(identity(&url, &dir, "projected"), Duration::from_millis(50))
-            .await
-            .unwrap();
+        let hosted = start(
+            identity(&url, &dir, "projected"),
+            RUNTIME_AUDIENCE,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
         assert_eq!(sent_bearer(&hosted.token), None);
 
         tokio::time::timeout(Duration::from_secs(5), async {
