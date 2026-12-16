@@ -276,6 +276,15 @@ fn copy_error(error: Arc<SdkError>) -> SdkError {
                 }
             }),
         },
+        SdkError::Rejected {
+            operation,
+            code,
+            status,
+        } => SdkError::Rejected {
+            operation: operation.clone(),
+            code: *code,
+            status: status.clone(),
+        },
         SdkError::Internal(message) => SdkError::Internal(message.clone()),
         SdkError::InvalidArgument { message, argument } => SdkError::InvalidArgument {
             message: message.clone(),

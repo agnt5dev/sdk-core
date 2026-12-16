@@ -338,18 +338,58 @@ async fn rejected_batch_reports_status_to_every_waiter() {
         .unwrap();
     for task in tasks {
         let error = task.await.unwrap().unwrap_err();
-        let SdkError::Connection {
-            source: Some(source),
-            ..
-        } = error
-        else {
-            panic!("lost Engine error type");
+        let SdkError::Rejected { ref status, .. } = error else {
+            panic!("lost Engine error type: {error:?}");
         };
-        assert_eq!(
-            source.downcast_ref::<tonic::Status>().unwrap().code(),
-            tonic::Code::FailedPrecondition
-        );
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(!error.to_string().contains("Connection error"), "{error}");
     }
+    assert_eq!(persisted.lock().unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejected_checkpoint_is_a_rejection_and_is_not_retried() {
+    let (worker, mut calls, persisted, server) = gated_worker().await;
+    let task = checkpoint(&worker, "run", 0);
+    next_append(&mut calls)
+        .await
+        .ack
+        .send(Err(tonic::Status::invalid_argument("event_data too large")))
+        .unwrap();
+    let error = task.await.unwrap().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Engine Append rejected by the runtime (InvalidArgument): event_data too large"
+    );
+    assert_eq!(error.code(), crate::error::ErrorCode::InvalidInput);
+    assert!(!error.is_retryable());
+    // Longer than the engine client's first retry delay.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), calls.recv())
+            .await
+            .is_err(),
+        "a rejected append was sent again"
+    );
+    // The run can still checkpoint afterwards.
+    let later = checkpoint(&worker, "run", 1);
+    next_append(&mut calls).await.ack.send(Ok(())).unwrap();
+    later.await.unwrap().unwrap();
+    assert_eq!(persisted.lock().unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unavailable_checkpoint_is_retried_as_a_connection_error() {
+    let (worker, mut calls, persisted, server) = gated_worker().await;
+    let task = checkpoint(&worker, "run", 0);
+    next_append(&mut calls)
+        .await
+        .ack
+        .send(Err(tonic::Status::unavailable("upstream connect error")))
+        .unwrap();
+    next_append(&mut calls).await.ack.send(Ok(())).unwrap();
+    task.await.unwrap().unwrap();
     assert_eq!(persisted.lock().unwrap().len(), 1);
     server.abort();
 }

@@ -477,6 +477,7 @@ fn journal_append_error_is_retryable(error: &SdkError) -> bool {
     }
 
     match error {
+        SdkError::Rejected { .. } => false,
         SdkError::Status(status) => crate::client::is_retryable_engine_status(status),
         SdkError::Transport(_)
         | SdkError::Connection {
@@ -4917,8 +4918,9 @@ impl Worker {
                         "Engine Append failed: run_id={} event_type={} seq={} error={}",
                         run_id, event_type, sequence_number, e
                     );
-                    // Clear cached client for reconnection
-                    {
+                    // Reconnect next time, unless the runtime answered: a
+                    // rejection says nothing about the connection.
+                    if !matches!(e, SdkError::Rejected { .. }) {
                         let mut guard = self.engine_client.lock().await;
                         *guard = None;
                     }
