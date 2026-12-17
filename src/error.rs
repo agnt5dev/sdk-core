@@ -117,6 +117,18 @@ pub enum SdkError {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
+    /// The runtime answered a request and refused it, for example with
+    /// `INVALID_ARGUMENT` or `FAILED_PRECONDITION`. The connection worked;
+    /// sending the same request again gets the same answer.
+    #[error("{operation} rejected by the runtime ({:?}): {}", .status.code(), .status.message())]
+    Rejected {
+        operation: String,
+        code: ErrorCode,
+        /// The runtime's answer.
+        #[source]
+        status: Box<tonic::Status>,
+    },
+
     #[error("Worker registration failed: {message}")]
     Registration { message: String, code: ErrorCode },
 
@@ -284,6 +296,7 @@ impl SdkError {
         match self {
             Self::Transport(_) | Self::Status(_) => ErrorCode::ConnectionFailed,
             Self::Connection { code, .. } => *code,
+            Self::Rejected { code, .. } => *code,
             Self::Registration { code, .. } => *code,
             Self::Configuration { .. } => ErrorCode::InvalidConfiguration,
             Self::Invocation { .. } => ErrorCode::ExecutionFailed,
@@ -331,6 +344,9 @@ impl SdkError {
                 }
                 _ => RetryHint::NotRetryable,
             },
+
+            // The runtime refused the request: it gets the same answer again.
+            Self::Rejected { .. } => RetryHint::NotRetryable,
 
             // Service unavailable is retryable
             Self::Unavailable { .. } => RetryHint::RetryableWithBackoff,
@@ -429,6 +445,23 @@ pub(crate) fn instance_rpc_code(status: &tonic::Status, not_enabled: ErrorCode) 
         // A missing timer, a conflict or a rule's refusal is an outcome, not
         // a status. Anything else, such as NotFound from a request routed to
         // the wrong node, is a fault the caller's arguments can't fix.
+        _ => ErrorCode::InternalError,
+    }
+}
+
+/// The code for a request the runtime answered and refused.
+pub(crate) fn rejection_code(status: &tonic::Status) -> ErrorCode {
+    match status.code() {
+        tonic::Code::InvalidArgument | tonic::Code::OutOfRange => ErrorCode::InvalidInput,
+        tonic::Code::FailedPrecondition
+        | tonic::Code::NotFound
+        | tonic::Code::AlreadyExists
+        | tonic::Code::Aborted => ErrorCode::InvalidState,
+        tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
+            ErrorCode::InvalidConfiguration
+        }
+        tonic::Code::ResourceExhausted => ErrorCode::ResourceExhausted,
+        tonic::Code::Unimplemented => ErrorCode::NotImplemented,
         _ => ErrorCode::InternalError,
     }
 }

@@ -35,6 +35,9 @@ This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` fr
 - A pull worker's capacity reports carry the slot limit that applies now, so the runtime's scale-up hints follow it.
 - The `Parked polling started` line prints the base as `base_slots=` instead of `max_slots=`, and shows the ceiling with the raw `AGNT5_CONCURRENCY_CEILING` and `AGNT5_MAX_SLOTS`, why it does or does not apply, and which bound held it below the value asked for (`AGNT5_MAX_SLOTS` or the cap of 100).
 
+### Fixed
+
+- An Append or AppendBatch the runtime refuses, for example with `INVALID_ARGUMENT` or `FAILED_PRECONDITION`, no longer reports a connection problem. It used to read `Connection error: Engine Append failed: …`; it now reads `Engine Append rejected by the runtime (InvalidArgument): <the runtime's message>`, as the new `SdkError::Rejected` variant, whose `code()` follows the gRPC status (`InvalidInput`, `InvalidState`, `InvalidConfiguration` and so on) and which is never retryable. Statuses the engine client retries (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CANCELLED`, `UNKNOWN`, and transient messages such as a partition handoff's stale epoch) stay `SdkError::Connection` and are retried as before. A rejected checkpoint also no longer drops the cached engine connection.
 ### Security
 
 - LM provider requests no longer follow a redirect to another origin. reqwest strips `Authorization` and `Cookie` on such a redirect but copies other headers, so a Gemini endpoint or configured `base_url` answering with a 307 or 308 to another host would have sent it the `x-goog-api-key` header (Anthropic's `x-api-key` and Azure's `api-key` too). Redirects that keep the scheme, host and port are still followed, up to 10; a cross-origin one now comes back as an error carrying its 3xx status.
@@ -43,6 +46,7 @@ This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` fr
 
 - Code that read `WorkerConfig::max_concurrency` expecting the environment's value gets `None` now; call `resolved_max_concurrency()` instead. Code that only sets the field is unaffected. The Python and TypeScript bindings only set it, and only when the user passed a value, so they need no change.
 - Log searches for `Parked polling started` that match `max_slots=` should match `base_slots=`.
+- Code that matched `SdkError::Connection` to catch a refused Append or AppendBatch should match `SdkError::Rejected`; the runtime's `tonic::Status` is its `status` field and its `source()`. Bindings that only format the error need no change, and pick up the new message once they move to this release.
 
 ## 0.6.2 - 2026-12-12
 

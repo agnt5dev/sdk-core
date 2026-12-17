@@ -1488,11 +1488,23 @@ pub(crate) fn is_retryable_engine_status(status: &tonic::Status) -> bool {
     ) || is_retryable_engine_message(&message)
 }
 
+/// The error for a failed Append or AppendBatch. A status the engine retries
+/// (the runtime unreachable, overloaded or mid-handoff) is a connection
+/// error; any other status is the runtime refusing the records, which a
+/// retry won't change.
 pub(crate) fn engine_append_status_error(operation: &str, status: tonic::Status) -> SdkError {
-    SdkError::Connection {
-        message: format!("{operation} failed: {status}"),
-        code: crate::error::ErrorCode::ConnectionFailed,
-        source: Some(Box::new(status)),
+    if is_retryable_engine_status(&status) {
+        SdkError::Connection {
+            message: format!("{operation} failed: {status}"),
+            code: crate::error::ErrorCode::ConnectionFailed,
+            source: Some(Box::new(status)),
+        }
+    } else {
+        SdkError::Rejected {
+            operation: operation.to_string(),
+            code: crate::error::rejection_code(&status),
+            status: Box::new(status),
+        }
     }
 }
 
@@ -2538,6 +2550,64 @@ mod tests {
             "discovered-deployment"
         );
         assert_eq!(metadata.get("worker_pool_id").unwrap(), "discovered-pool");
+    }
+
+    #[test]
+    fn engine_append_rejection_is_not_a_connection_error() {
+        use crate::error::ErrorCode;
+        for (status, code) in [
+            (
+                tonic::Status::invalid_argument("bad record"),
+                ErrorCode::InvalidInput,
+            ),
+            (
+                tonic::Status::failed_precondition("run_not_active"),
+                ErrorCode::InvalidState,
+            ),
+            (
+                tonic::Status::permission_denied("wrong project"),
+                ErrorCode::InvalidConfiguration,
+            ),
+            (tonic::Status::not_found("no run"), ErrorCode::InvalidState),
+            (
+                tonic::Status::already_exists("duplicate"),
+                ErrorCode::InvalidState,
+            ),
+            (
+                tonic::Status::out_of_range("offset"),
+                ErrorCode::InvalidInput,
+            ),
+        ] {
+            let grpc_code = status.code();
+            let error = engine_append_status_error("Engine Append", status);
+            let message = error.to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "Engine Append rejected by the runtime ({grpc_code:?}): "
+                )),
+                "{message}"
+            );
+            assert!(!message.contains("Connection error"), "{message}");
+            assert_eq!(error.code(), code);
+            assert!(!error.is_retryable());
+        }
+    }
+
+    #[test]
+    fn engine_append_transport_failure_stays_a_connection_error() {
+        for status in [
+            tonic::Status::unavailable("runtime unavailable"),
+            tonic::Status::deadline_exceeded("timeout expired"),
+            tonic::Status::unknown("connection reset by peer"),
+            // A partition handoff is transient even under this code.
+            tonic::Status::failed_precondition("stale epoch on forward: 162 < 163"),
+        ] {
+            let error = engine_append_status_error("Engine Append", status);
+            assert!(matches!(error, SdkError::Connection { .. }), "{error:?}");
+            assert!(error
+                .to_string()
+                .starts_with("Connection error: Engine Append failed:"));
+        }
     }
 
     #[test]
