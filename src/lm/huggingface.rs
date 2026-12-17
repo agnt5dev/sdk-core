@@ -1,8 +1,9 @@
 use std::env;
 
-use crate::error::{Result as SdkResult, SdkError};
+use crate::error::Result as SdkResult;
 use async_trait::async_trait;
 
+use super::key_source::{self, Route};
 use super::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 
 use super::interface::{
@@ -33,20 +34,21 @@ impl HuggingFaceConfig {
     }
 
     pub fn from_env() -> SdkResult<Self> {
-        let api_key = env::var("HUGGINGFACE_API_KEY")
-            .or_else(|_| env::var("HF_TOKEN"))
-            .map_err(|_| SdkError::Configuration {
-                message: "HUGGINGFACE_API_KEY or HF_TOKEN must be set".to_string(),
-                field: Some("HUGGINGFACE_API_KEY".to_string()),
-            })?;
+        let key = key_source::from_env(
+            "huggingface",
+            &["HUGGINGFACE_API_KEY", "HF_TOKEN"],
+            Route::OpenAiStyle,
+        )?;
 
-        let mut config = HuggingFaceConfig::new(api_key);
+        let mut config = HuggingFaceConfig::new(key.api_key());
 
         if let Ok(base) = env::var("HUGGINGFACE_BASE_URL") {
             if !base.trim().is_empty() {
                 config.base_url = base;
             }
         }
+
+        key.apply_base_url(&mut config.base_url);
 
         Ok(config)
     }

@@ -19,6 +19,7 @@ use super::interface::{
     GenerateRequest, GenerateResponse, LanguageModel, Modality, ReasoningEffort, ResponseFormat,
     StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolCall,
 };
+use super::key_source::{self, Route};
 use super::media::{default_filename, prepare_media, ContentPart, MediaKind, MediaProvider};
 use super::telemetry;
 
@@ -96,18 +97,15 @@ impl OpenAiConfig {
     }
 
     pub fn from_env() -> SdkResult<Self> {
-        let api_key = env::var("OPENAI_API_KEY").map_err(|_| SdkError::Configuration {
-            message: "OPENAI_API_KEY must be set".to_string(),
-            field: Some("OPENAI_API_KEY".to_string()),
-        })?;
-
-        let mut config = OpenAiConfig::new(api_key);
+        let key = key_source::from_env("openai", &["OPENAI_API_KEY"], Route::OpenAiStyle)?;
+        let mut config = OpenAiConfig::new(key.api_key());
 
         if let Ok(base_url) = env::var("OPENAI_BASE_URL") {
             if !base_url.trim().is_empty() {
                 config.base_url = base_url;
             }
         }
+        key.apply_base_url(&mut config.base_url);
 
         if let Ok(organization) = env::var("OPENAI_ORGANIZATION") {
             if !organization.trim().is_empty() {
@@ -153,7 +151,7 @@ impl OpenAiProvider {
         Self::new(config)
     }
 
-    fn request(&self) -> reqwest::RequestBuilder {
+    fn request(&self, api_key: &str) -> reqwest::RequestBuilder {
         let base = self.config.base_url.trim_end_matches('/');
         let path = self.config.responses_path.trim_start_matches('/');
         let url = format!("{base}/{path}");
@@ -161,7 +159,7 @@ impl OpenAiProvider {
         let mut builder = self
             .http
             .post(url)
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
+            .header("Authorization", format!("Bearer {api_key}"))
             .header("Content-Type", "application/json");
 
         if let Some(org) = &self.config.organization {
@@ -1323,8 +1321,9 @@ impl LanguageModel for OpenAiProvider {
             let model = self.normalize_model(&request.model)?;
             let payload = ResponsesApiRequest::from_request(&request, model);
 
+            let api_key = key_source::resolve(&self.config.api_key).await?;
             let response = http::send_with_retry(
-                || self.request().json(&payload),
+                || self.request(&api_key).json(&payload),
                 &self.config.retry_config,
                 "openai",
                 request.config.timeout,
@@ -1443,9 +1442,10 @@ impl LanguageModel for OpenAiProvider {
             let mut payload = ResponsesApiRequest::from_request(&request, model);
             payload.stream = Some(true);
 
+            let api_key = key_source::resolve(&self.config.api_key).await?;
             let response = http::send_with_retry(
                 || {
-                    self.request()
+                    self.request(&api_key)
                         .header("Accept", "text/event-stream")
                         .json(&payload)
                 },

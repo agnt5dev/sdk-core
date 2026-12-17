@@ -15,6 +15,7 @@ use serde_json::{self, json, Value as JsonValue};
 use crate::error::{Result as SdkResult, SdkError};
 
 use super::http;
+use super::key_source::{self, Route};
 use super::media::{prepare_media, ContentPart, MediaProvider};
 
 use super::interface::{
@@ -72,20 +73,19 @@ impl GoogleConfig {
 
     pub fn from_env() -> SdkResult<Self> {
         // Try GOOGLE_API_KEY first, then GEMINI_API_KEY for backwards compatibility
-        let api_key = env::var("GOOGLE_API_KEY")
-            .or_else(|_| env::var("GEMINI_API_KEY"))
-            .map_err(|_| SdkError::Configuration {
-                message: "GOOGLE_API_KEY or GEMINI_API_KEY must be set".to_string(),
-                field: Some("GOOGLE_API_KEY".to_string()),
-            })?;
-
-        let mut config = GoogleConfig::new(api_key);
+        let key = key_source::from_env(
+            "google",
+            &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
+            Route::Native,
+        )?;
+        let mut config = GoogleConfig::new(key.api_key());
 
         if let Ok(base_url) = env::var("GOOGLE_BASE_URL") {
             if !base_url.trim().is_empty() {
                 config.base_url = base_url;
             }
         }
+        key.apply_base_url(&mut config.base_url);
 
         if let Ok(version) = env::var("GOOGLE_API_VERSION") {
             if !version.trim().is_empty() {
@@ -172,18 +172,18 @@ impl GoogleProvider {
 
     // The key goes in a header, never the URL: HTTP client errors print the
     // URL, and those errors reach run events, spans and logs.
-    fn request(&self, url: &str) -> reqwest::RequestBuilder {
+    fn request(&self, url: &str, api_key: &str) -> reqwest::RequestBuilder {
         self.http
             .post(url)
             .header("content-type", "application/json")
-            .header("x-goog-api-key", &self.config.api_key)
+            .header("x-goog-api-key", api_key)
     }
 
-    fn delete_request(&self, url: &str) -> reqwest::RequestBuilder {
+    fn delete_request(&self, url: &str, api_key: &str) -> reqwest::RequestBuilder {
         self.http
             .delete(url)
             .header("content-type", "application/json")
-            .header("x-goog-api-key", &self.config.api_key)
+            .header("x-goog-api-key", api_key)
     }
 
     pub async fn generate(&self, request: GenerateRequest) -> SdkResult<GenerateResponse> {
@@ -213,8 +213,9 @@ impl GoogleProvider {
         let payload = GeminiCachedContentPayload::new(model, system, contents, ttl_seconds)?;
         let url = self.cached_contents_endpoint();
 
+        let api_key = key_source::resolve(&self.config.api_key).await?;
         let response = http::send_with_retry(
-            || self.request(&url).json(&payload),
+            || self.request(&url, &api_key).json(&payload),
             &self.config.retry_config,
             "google",
             None,
@@ -240,8 +241,9 @@ impl GoogleProvider {
         }
 
         let url = self.cached_content_resource_endpoint(trimmed);
+        let api_key = key_source::resolve(&self.config.api_key).await?;
         http::send_with_retry(
-            || self.delete_request(&url),
+            || self.delete_request(&url, &api_key),
             &self.config.retry_config,
             "google",
             None,
@@ -287,8 +289,9 @@ impl LanguageModel for GoogleProvider {
             let payload = GeminiPayload::from_request(&request)?;
             let url = self.generate_endpoint(&model);
 
+            let api_key = key_source::resolve(&self.config.api_key).await?;
             let response = http::send_with_retry(
-                || self.request(&url).json(&payload),
+                || self.request(&url, &api_key).json(&payload),
                 &self.config.retry_config,
                 "google",
                 request.config.timeout,
@@ -375,9 +378,10 @@ impl LanguageModel for GoogleProvider {
             let payload = GeminiPayload::from_request(&request)?;
             let url = self.stream_endpoint(&model);
 
+            let api_key = key_source::resolve(&self.config.api_key).await?;
             let response = http::send_with_retry(
                 || {
-                    self.request(&url)
+                    self.request(&url, &api_key)
                         .header("accept", "text/event-stream")
                         .json(&payload)
                 },
