@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-17
 
 This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` from the environment, which breaks code that read the field expecting it. See Upgrade.
 
