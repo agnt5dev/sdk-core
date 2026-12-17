@@ -10,6 +10,7 @@ mod groq;
 pub(crate) mod http;
 mod huggingface;
 mod interface;
+pub(crate) mod key_source;
 mod lepton;
 mod media;
 mod mistral;

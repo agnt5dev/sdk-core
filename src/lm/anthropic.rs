@@ -20,6 +20,7 @@ use super::interface::{
     MessageRole, ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolChoice,
     ToolDefinition,
 };
+use super::key_source::{self, Route};
 use super::media::{prepare_media, ContentPart, FileData, MediaKind, MediaProvider};
 use super::model_caps;
 use super::openai_common::warn_dropped_sampling_params;
@@ -70,18 +71,15 @@ impl AnthropicConfig {
     }
 
     pub fn from_env() -> SdkResult<Self> {
-        let api_key = env::var("ANTHROPIC_API_KEY").map_err(|_| SdkError::Configuration {
-            message: "ANTHROPIC_API_KEY must be set".to_string(),
-            field: Some("ANTHROPIC_API_KEY".to_string()),
-        })?;
-
-        let mut config = AnthropicConfig::new(api_key);
+        let key = key_source::from_env("anthropic", &["ANTHROPIC_API_KEY"], Route::Native)?;
+        let mut config = AnthropicConfig::new(key.api_key());
 
         if let Ok(base_url) = env::var("ANTHROPIC_BASE_URL") {
             if !base_url.trim().is_empty() {
                 config.base_url = base_url;
             }
         }
+        key.apply_base_url(&mut config.base_url);
 
         if let Ok(version) = env::var("ANTHROPIC_API_VERSION") {
             if !version.trim().is_empty() {
@@ -123,10 +121,10 @@ impl AnthropicProvider {
         format!("{base}/v1/messages")
     }
 
-    fn request(&self) -> reqwest::RequestBuilder {
+    fn request(&self, api_key: &str) -> reqwest::RequestBuilder {
         self.http
             .post(self.messages_endpoint())
-            .header("x-api-key", &self.config.api_key)
+            .header("x-api-key", api_key)
             .header("anthropic-version", &self.config.version)
             .header("content-type", "application/json")
     }
@@ -183,8 +181,9 @@ impl LanguageModel for AnthropicProvider {
             validate_request(&request)?;
             let request = prepare_media(&request, MediaProvider::Anthropic, "anthropic")?;
             let payload = MessagesPayload::from_request(&request, false)?;
+            let api_key = key_source::resolve(&self.config.api_key).await?;
             let response = http::send_with_retry(
-                || self.request().json(&payload),
+                || self.request(&api_key).json(&payload),
                 &self.config.retry_config,
                 "anthropic",
                 request.config.timeout,
@@ -279,9 +278,10 @@ impl LanguageModel for AnthropicProvider {
             validate_request(&request)?;
             let request = prepare_media(&request, MediaProvider::Anthropic, "anthropic")?;
             let payload = MessagesPayload::from_request(&request, true)?;
+            let api_key = key_source::resolve(&self.config.api_key).await?;
             let response = http::send_with_retry(
                 || {
-                    self.request()
+                    self.request(&api_key)
                         .header("accept", "text/event-stream")
                         .json(&payload)
                 },

@@ -288,10 +288,38 @@ fn calculate_retry_delay(
 // HTTP client builder
 // ---------------------------------------------------------------------------
 
+/// The most redirects a provider request follows, matching reqwest's default.
+const MAX_REDIRECTS: usize = 10;
+
+/// Follow a redirect only while it stays on the origin of the first request.
+///
+/// Providers send credentials in custom headers (`x-goog-api-key`,
+/// `x-api-key`, `api-key`). On a cross-origin redirect reqwest strips
+/// `Authorization` and `Cookie` but copies every other header, so following
+/// one would hand the key to whatever host the redirect names. Stopping there
+/// returns the 3xx response, which the caller reports as an error.
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if same_origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 /// Build a production-grade reqwest HTTP client with connection pooling,
 /// keepalive, and a separate connect timeout.
 pub(crate) fn build_http_client(timeout: Duration) -> SdkResult<Client> {
     Client::builder()
+        .redirect(same_origin_redirect_policy())
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(20)

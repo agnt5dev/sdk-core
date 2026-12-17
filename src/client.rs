@@ -598,6 +598,10 @@ pub const PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY: &str = "pull_completion_lifec
 /// Enables authoritative slot feedback in `PollJobResponse.slot_scaling`.
 /// Optional so new workers preserve local scaling against older runtimes.
 pub const SERVER_SLOT_SCALING_V1_CAPABILITY: &str = "server_slot_scaling_v1";
+/// Asks the runtime to end this worker's parked poll early to carry the runs
+/// whose leases it revoked, in `PollJobResponse.revoked_runs`. Optional: a
+/// worker without it learns of a revoked lease at its next renewal.
+pub const LEASE_REVOCATIONS_V1_CAPABILITY: &str = "lease_revocations_v1";
 
 fn pull_completion_lifecycle_enabled() -> bool {
     !std::env::var("AGNT5_PULL_COMPLETION_LIFECYCLE")
@@ -631,6 +635,7 @@ pub fn worker_protocol_capabilities() -> (Vec<String>, Vec<String>) {
         supported.push(PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string());
     }
     supported.push(SERVER_SLOT_SCALING_V1_CAPABILITY.to_string());
+    supported.push(LEASE_REVOCATIONS_V1_CAPABILITY.to_string());
     (supported, required)
 }
 
@@ -1252,10 +1257,7 @@ impl WorkerCoordinatorClient {
             Err(e) => {
                 if is_idle_poll_timeout(&e) {
                     debug!("PollJob idle timeout: {}", e);
-                    return Ok(PollJobResponse {
-                        job: None,
-                        slot_scaling: None,
-                    });
+                    return Ok(PollJobResponse::default());
                 }
                 debug!("PollJob RPC failed: {}", e);
                 return Err(SdkError::Connection {
@@ -2861,6 +2863,8 @@ mod tests {
         let (supported, required) = worker_protocol_capabilities();
         assert!(supported.contains(&SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(!required.contains(&SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
+        assert!(supported.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
+        assert!(!required.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
 
         #[derive(Clone, PartialEq, prost::Message)]
         struct LegacyPollJobResponse {
@@ -2879,6 +2883,7 @@ mod tests {
                 decision: crate::pb::SlotScalingDecision::ScaleUp as i32,
                 suggested_delta: 2,
             }),
+            revoked_runs: Vec::new(),
         });
         let decoded_legacy =
             <LegacyPollJobResponse as prost::Message>::decode(new_bytes.as_slice())

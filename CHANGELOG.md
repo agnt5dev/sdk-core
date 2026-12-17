@@ -21,7 +21,13 @@ This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` fr
   - A reconnect starts the limit again from the base.
   - Only a binding that took a lag reporter before `run` registers the ceiling with the runtime as its session's `max_slots`. Any other worker registers its base, as before. A `max_concurrency` set in code stays a hard cap.
 - Drops of the slot limit log at warn with the previous and new limit, the lag, the running slots and the reason (`lagging` or `stale`), and so does a reconnect that resets a grown limit (`reconfigured`); steps up and down log at debug. The worker counts every change in `agnt5.worker.slots.limit_changes` by `reason` (`keeping_up`, `idle`, `lagging`, `stale`, `reconfigured`), and exports `agnt5.worker.runtime_lag.average`, `agnt5.worker.runtime_lag.state` (`keeping_up`, `lagging`, `stale` or `never_reported`), `agnt5.worker.slots.limit`, `agnt5.worker.slots.base` and `agnt5.worker.slots.ceiling`. The log lines and every metric carry the worker id as `agnt5.worker.id`.
+- Model calls can go through AGNT5's credential broker, so a worker holds no provider key. When `AGNT5_MODEL_KEYS=broker` and `AGNT5_CREDENTIAL_BROKER_URL` are set and the provider's key variable is not, `from_env()` points the provider at `{broker}/c/{provider}` (with `/v1` for OpenAI-style providers) and each call sends the worker's `agnt5-credentials` token where the key would go, read fresh on every call. A key in the environment still wins. This covers Anthropic, OpenAI, Google and the OpenAI-compatible providers; Azure, Bedrock, Lepton, Ollama and embeddings stay direct. Behind the broker, OpenAI chat keeps its strict schemas and file parts, and errors name the real provider.
 - `WorkerConfig::resolved_max_concurrency()` returns the budget that applies: `max_concurrency`, else `AGNT5_MAX_CONCURRENCY`, else 100.
+- A pull worker stops a cancelled run as soon as the runtime names it in a `PollJob` response, instead of at its next lease renewal, up to half a lease later.
+  - The worker advertises the optional `lease_revocations_v1` capability, which asks the runtime to end its parked poll early to carry revoked runs. A runtime without it leaves the worker as before.
+  - It stops only the attempt holding the named lease, through the same cancel hook a failed renewal uses. A revocation for an earlier attempt, a run it doesn't hold or a run already stopped is ignored, and logged at debug with the reason.
+  - An assignment revoked in its own response, a run cancelled as it was granted, isn't started.
+  - A parked poll that comes back in under half its wait doesn't count toward retiring an idle slot: only a poll that waited says the queue is empty.
 
 ### Changed
 
@@ -32,6 +38,9 @@ This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` fr
 ### Fixed
 
 - An Append or AppendBatch the runtime refuses, for example with `INVALID_ARGUMENT` or `FAILED_PRECONDITION`, no longer reports a connection problem. It used to read `Connection error: Engine Append failed: …`; it now reads `Engine Append rejected by the runtime (InvalidArgument): <the runtime's message>`, as the new `SdkError::Rejected` variant, whose `code()` follows the gRPC status (`InvalidInput`, `InvalidState`, `InvalidConfiguration` and so on) and which is never retryable. Statuses the engine client retries (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CANCELLED`, `UNKNOWN`, and transient messages such as a partition handoff's stale epoch) stay `SdkError::Connection` and are retried as before. A rejected checkpoint also no longer drops the cached engine connection.
+### Security
+
+- LM provider requests no longer follow a redirect to another origin. reqwest strips `Authorization` and `Cookie` on such a redirect but copies other headers, so a Gemini endpoint or configured `base_url` answering with a 307 or 308 to another host would have sent it the `x-goog-api-key` header (Anthropic's `x-api-key` and Azure's `api-key` too). Redirects that keep the scheme, host and port are still followed, up to 10; a cross-origin one now comes back as an error carrying its 3xx status.
 
 ### Upgrade
 

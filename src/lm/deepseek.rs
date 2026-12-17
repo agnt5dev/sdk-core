@@ -2,11 +2,12 @@ use std::env;
 
 use async_trait::async_trait;
 
-use crate::error::{Result as SdkResult, SdkError};
+use crate::error::Result as SdkResult;
 
 use super::interface::{
     GenerateRequest, GenerateResponse, LanguageModel, StreamHandle, StreamRequest,
 };
+use super::key_source::{self, Route};
 use super::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
@@ -38,18 +39,17 @@ impl DeepSeekConfig {
     }
 
     pub fn from_env() -> SdkResult<Self> {
-        let api_key = env::var("DEEPSEEK_API_KEY").map_err(|_| SdkError::Configuration {
-            message: "DEEPSEEK_API_KEY must be set".to_string(),
-            field: Some("DEEPSEEK_API_KEY".to_string()),
-        })?;
+        let key = key_source::from_env("deepseek", &["DEEPSEEK_API_KEY"], Route::OpenAiStyle)?;
 
-        let mut config = DeepSeekConfig::new(api_key);
+        let mut config = DeepSeekConfig::new(key.api_key());
 
         if let Ok(base) = env::var("DEEPSEEK_BASE_URL") {
             if !base.trim().is_empty() {
                 config.base_url = base;
             }
         }
+
+        key.apply_base_url(&mut config.base_url);
 
         Ok(config)
     }

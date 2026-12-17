@@ -12,6 +12,7 @@ use super::interface::{
     generate as generate_via_model, stream as stream_via_model, GenerateRequest, GenerateResponse,
     LanguageModel, StreamHandle, StreamRequest,
 };
+use super::key_source::{self, Route};
 use super::media::{prepare_media, MediaProvider};
 use super::openai_common::{
     stream_handle_from_response, ChatCompletionPayload, ChatCompletionResponse,
@@ -100,18 +101,15 @@ impl OpenAiChatConfig {
     }
 
     pub fn from_env() -> SdkResult<Self> {
-        let api_key = env::var("OPENAI_API_KEY").map_err(|_| SdkError::Configuration {
-            message: "OPENAI_API_KEY must be set".to_string(),
-            field: Some("OPENAI_API_KEY".to_string()),
-        })?;
-
-        let mut config = OpenAiChatConfig::new(api_key);
+        let key = key_source::from_env("openai", &["OPENAI_API_KEY"], Route::OpenAiStyle)?;
+        let mut config = OpenAiChatConfig::new(key.api_key());
 
         if let Ok(base_url) = env::var("OPENAI_BASE_URL") {
             if !base_url.trim().is_empty() {
                 config.base_url = base_url;
             }
         }
+        key.apply_base_url(&mut config.base_url);
 
         if let Ok(chat_path) = env::var("OPENAI_CHAT_PATH") {
             if !chat_path.trim().is_empty() {
@@ -167,13 +165,23 @@ impl OpenAiChatProvider {
     /// (Groq, Ollama, Together, ...) use this provider with their own base
     /// URL and don't need OpenAI's strict-schema form.
     fn is_openai_api(&self) -> bool {
+        if let Some(provider) = self.broker_provider() {
+            return provider == "openai";
+        }
         reqwest::Url::parse(&self.config.base_url)
             .is_ok_and(|url| url.host_str() == Some("api.openai.com"))
+    }
+
+    /// The provider a credential broker route names, when calls go through
+    /// the broker: its host is the broker's, so the host can't say.
+    fn broker_provider(&self) -> Option<String> {
+        key_source::broker_provider(&self.config.base_url, &self.config.api_key)
     }
 
     /// A short id for the backend behind this base URL, for errors. The ids
     /// are the ones the Go SDK uses for the same hosts.
     fn provider_id(&self) -> &'static str {
+        let broker = self.broker_provider();
         let host = reqwest::Url::parse(&self.config.base_url)
             .ok()
             .and_then(|url| {
@@ -200,6 +208,13 @@ impl OpenAiChatProvider {
             ("lepton.ai", "lepton"),
             ("localhost:11434", "ollama"),
         ];
+        if let Some(provider) = broker {
+            return HOSTS
+                .iter()
+                .find(|(_, id)| *id == provider)
+                .map(|(_, id)| *id)
+                .unwrap_or("openai-compatible");
+        }
         HOSTS
             .iter()
             .find(|(suffix, _)| host == *suffix || host.ends_with(&format!(".{suffix}")))
@@ -217,7 +232,7 @@ impl OpenAiChatProvider {
         }
     }
 
-    fn request(&self) -> reqwest::RequestBuilder {
+    fn request(&self, api_key: &str) -> reqwest::RequestBuilder {
         let base = self.config.base_url.trim_end_matches('/');
         let path = self.config.chat_path.trim_start_matches('/');
         let url = format!("{base}/{path}");
@@ -227,7 +242,7 @@ impl OpenAiChatProvider {
             .post(url)
             .header(
                 "Authorization",
-                format!("{} {}", self.config.auth_scheme, self.config.api_key),
+                format!("{} {api_key}", self.config.auth_scheme),
             )
             .header("Content-Type", "application/json");
 
@@ -342,8 +357,9 @@ impl LanguageModel for OpenAiChatProvider {
                 payload = payload.with_openai_strict_schemas();
             }
 
+            let api_key = key_source::resolve(&self.config.api_key).await?;
             let response = http::send_with_retry(
-                || self.request().json(&payload),
+                || self.request(&api_key).json(&payload),
                 &self.config.retry_config,
                 "openai_chat",
                 request.config.timeout,
@@ -451,9 +467,10 @@ impl LanguageModel for OpenAiChatProvider {
                 payload = payload.with_openai_strict_schemas();
             }
 
+            let api_key = key_source::resolve(&self.config.api_key).await?;
             let response = http::send_with_retry(
                 || {
-                    self.request()
+                    self.request(&api_key)
                         .header("Accept", "text/event-stream")
                         .json(&payload)
                 },
@@ -558,5 +575,33 @@ mod tests {
                     .unwrap();
             assert_eq!(provider.is_openai_api(), expected, "{base_url}");
         }
+    }
+
+    #[test]
+    fn the_credential_brokers_openai_route_keeps_openai_behavior() {
+        let broker = |base_url: &str| {
+            OpenAiChatProvider::new(
+                OpenAiChatConfig::new(key_source::BROKER_KEY).with_base_url(base_url),
+            )
+            .unwrap()
+        };
+
+        let openai = broker("https://credentials.agnt5.test/c/openai/v1");
+        assert!(openai.is_openai_api());
+        assert_eq!(openai.provider_id(), "openai");
+        assert!(matches!(openai.media_provider(), MediaProvider::OpenAiChat));
+
+        let groq = broker("https://credentials.agnt5.test/c/groq/v1");
+        assert!(!groq.is_openai_api());
+        assert_eq!(groq.provider_id(), "groq");
+
+        // The route alone means nothing without broker mode: a real key at a
+        // look-alike path is an ordinary compatible backend.
+        let lookalike = OpenAiChatProvider::new(
+            OpenAiChatConfig::new("sk-own").with_base_url("https://proxy.example/c/openai/v1"),
+        )
+        .unwrap();
+        assert!(!lookalike.is_openai_api());
+        assert_eq!(lookalike.provider_id(), "openai-compatible");
     }
 }
