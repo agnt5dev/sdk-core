@@ -441,20 +441,21 @@ fn normalize_model(model: &str) -> SdkResult<String> {
         });
     }
 
-    // Strip google/ prefix if present
+    // Strip the provider prefix if present. The SDKs offer Gemini models under
+    // both names.
     if let Some((provider, rest)) = trimmed.split_once('/') {
         let rest = rest.trim();
-        if provider != "google" {
+        if !matches!(provider, "google" | "gemini") {
             return Err(SdkError::Configuration {
                 message: format!(
-                    "Google provider expects model ids prefixed with `google/`; got `{provider}`"
+                    "Google provider expects model ids prefixed with `google/` or `gemini/`; got `{provider}`"
                 ),
                 field: Some("model".to_string()),
             });
         }
         if rest.is_empty() {
             return Err(SdkError::Configuration {
-                message: "model id must be provided after `google/` prefix".to_string(),
+                message: format!("model id must be provided after `{provider}/` prefix"),
                 field: Some("model".to_string()),
             });
         }
@@ -1395,6 +1396,31 @@ mod tests {
             let body =
                 serde_json::to_value(GeminiPayload::from_request(&request).unwrap()).unwrap();
             assert_eq!(body["contents"][0], expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_model_is_named_with_google_gemini_or_no_prefix() {
+        for model in [
+            "google/gemini-2.5-flash",
+            "gemini/gemini-2.5-flash",
+            "gemini-2.5-flash",
+            " gemini/ gemini-2.5-flash ",
+        ] {
+            assert_eq!(
+                normalize_model(model).unwrap(),
+                "gemini-2.5-flash",
+                "{model}"
+            );
+        }
+        for (model, error) in [
+            ("openai/gpt-5-mini", "got `openai`"),
+            ("gemini/", "after `gemini/` prefix"),
+            ("google/ ", "after `google/` prefix"),
+            (" ", "must not be empty"),
+        ] {
+            let message = normalize_model(model).unwrap_err().to_string();
+            assert!(message.contains(error), "{model:?}: {message}");
         }
     }
 
