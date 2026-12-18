@@ -7689,6 +7689,10 @@ fn is_cancelled_worker_response(service_message: &ServiceMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        is_registration_env_var, set_dev_source_metadata, DEV_SOURCE_ENV, DEV_SOURCE_METADATA,
+    };
+
     #[test]
     fn dev_run_start_uses_only_the_worker_source() {
         let metadata = HashMap::from([(DEV_SOURCE_METADATA.into(), "from-invocation".into())]);
