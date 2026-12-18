@@ -267,11 +267,13 @@ fn check_event_count(trace: &[TraceEvent], event_type: &str, min: u32) -> Assert
 /// * `assertions` - List of assertions to check
 ///
 /// # Returns
-/// ScorerResult with aggregate score (proportion passed)
+/// ScorerResult with aggregate score (proportion passed). A missing or empty
+/// trace fails.
 pub fn trace_score(input: &ScorerInput, assertions: &[TraceAssertion]) -> ScorerResult {
+    // An empty trace is no evidence either: every limit would pass on it.
     let trace = match &input.trace {
-        Some(t) => t,
-        None => {
+        Some(t) if !t.is_empty() => t,
+        _ => {
             return ScorerResult {
                 score: 0.0,
                 passed: Some(false),
@@ -369,6 +371,35 @@ mod tests {
                 name: None,
             },
         ]
+    }
+
+    /// A worker that receives no trace passes an empty one, and every limit
+    /// held on it, so the scorer passed whatever the agent did.
+    #[test]
+    fn a_missing_or_empty_trace_fails() {
+        let limits = [
+            TraceAssertion::MaxTokens { max: 1 },
+            TraceAssertion::MaxLmCalls { max: 0 },
+            TraceAssertion::NoErrors,
+            TraceAssertion::DurationUnder { max_ms: 1 },
+        ];
+        for trace in [None, Some(Vec::new())] {
+            let input = ScorerInput {
+                output: json!("done"),
+                expected: None,
+                input: None,
+                trace,
+            };
+            for assertions in [&limits[..], &[]] {
+                let result = trace_score(&input, assertions);
+                assert_eq!(result.passed, Some(false));
+                assert_eq!(result.score, 0.0);
+                assert_eq!(
+                    result.explanation.as_deref(),
+                    Some("No trace provided for glassbox scoring")
+                );
+            }
+        }
     }
 
     #[test]
