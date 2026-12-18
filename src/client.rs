@@ -2253,6 +2253,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn engine_record_preserves_caller_metadata() {
+        let metadata = HashMap::from([("dev_source_sha256".into(), "caller-value".into())]);
+        for event_type in ["run.started", "run.completed"] {
+            let record = build_engine_record(
+                String::new(),
+                String::new(),
+                event_type.into(),
+                Vec::new(),
+                0,
+                String::new(),
+                String::new(),
+                String::new(),
+                metadata.clone(),
+            );
+            assert_eq!(record.metadata, metadata);
+        }
+    }
+
+    #[test]
     fn bearer_token_is_hidden_from_debug_output() {
         let secret = "runtime-jwt-SECRET";
         let token: SharedBearer = Arc::new(RwLock::new(Some(bearer_metadata(secret).unwrap())));

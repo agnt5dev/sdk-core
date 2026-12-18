@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Report the local source fingerprint at run start when provided by `agnt5 dev`.
+
 ## 0.7.1 - 2026-12-18
 
 ### Fixed

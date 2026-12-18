@@ -873,13 +873,56 @@ pub fn is_sensitive_env_var(key: &str) -> bool {
         .any(|pattern| key_upper.ends_with(pattern))
 }
 
+const DEV_SOURCE_ENV: &str = "AGNT5_DEV_SOURCE_SHA256";
+const DEV_SOURCE_METADATA: &str = "dev_source_sha256";
+
+fn is_registration_env_var(key: &str) -> bool {
+    key.starts_with("AGNT5_") && key != DEV_SOURCE_ENV && !is_sensitive_env_var(key)
+}
+
+fn set_dev_source_metadata(metadata: &mut HashMap<String, String>, source: Option<String>) {
+    // The worker knows which local source it loaded for this attempt.
+    metadata.remove(DEV_SOURCE_METADATA);
+    if let Some(source) = source.filter(|source| !source.is_empty()) {
+        metadata.insert(DEV_SOURCE_METADATA.into(), source);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_worker_engine_record(
+    project_id: String,
+    run_id: String,
+    event_type: String,
+    data: Vec<u8>,
+    timestamp_ns: i64,
+    step_key: String,
+    correlation_id: String,
+    parent_event_id: String,
+    mut metadata: HashMap<String, String>,
+) -> Record {
+    if event_type == "run.started" {
+        set_dev_source_metadata(&mut metadata, std::env::var(DEV_SOURCE_ENV).ok());
+    }
+    client::build_engine_record(
+        project_id,
+        run_id,
+        event_type,
+        data,
+        timestamp_ns,
+        step_key,
+        correlation_id,
+        parent_event_id,
+        metadata,
+    )
+}
+
 /// Collect all AGNT5_* environment variables for registration metadata
 /// Excludes sensitive variables based on blacklist patterns.
 /// Also injects system info (hostname, OS, arch) as AGNT5_SYS_* keys.
 pub fn collect_agnt5_env_vars() -> HashMap<String, String> {
     let mut metadata = HashMap::new();
     for (key, value) in std::env::vars() {
-        if key.starts_with("AGNT5_") && !is_sensitive_env_var(&key) {
+        if is_registration_env_var(&key) {
             metadata.insert(key, value);
         }
     }
@@ -2043,7 +2086,7 @@ async fn take_held_run_events(
                 .unwrap_or_else(|| tenant_id.to_string());
             let mut metadata = event.metadata.clone();
             metadata.insert("project_id".to_string(), tenant.clone());
-            client::build_engine_record(
+            build_worker_engine_record(
                 tenant,
                 event.run_id.clone(),
                 event.event_type.clone(),
@@ -3854,7 +3897,7 @@ impl Worker {
             .iter()
             .filter(|event| !event.is_sse_only)
             .map(|event| {
-                client::build_engine_record(
+                build_worker_engine_record(
                     project_id.clone(),
                     event.run_id.clone(),
                     event.event_type.clone(),
@@ -4741,7 +4784,7 @@ impl Worker {
         let batchable = ["function.", "agent.", "tool_call.", "lm.", "sandbox."]
             .iter()
             .any(|prefix| event_type.starts_with(prefix));
-        let record = client::build_engine_record(
+        let record = build_worker_engine_record(
             project_id,
             run_id,
             event_type,
@@ -4905,7 +4948,7 @@ impl Worker {
                 .iter()
                 .filter(|event| !event.is_sse_only)
                 .map(|e| {
-                    client::build_engine_record(
+                    build_worker_engine_record(
                         tenant_id.clone(),
                         e.run_id.clone(),
                         e.event_type.clone(),
@@ -4998,7 +5041,7 @@ impl Worker {
                 .unwrap_or_default();
             let experiment_id = merged_metadata.get("experiment_id").cloned();
 
-            let record = client::build_engine_record(
+            let record = build_worker_engine_record(
                 tenant_id,
                 run_id.clone(),
                 event_type.clone(),
@@ -5407,7 +5450,7 @@ impl Worker {
                     .iter()
                     .filter(|event| !event.is_sse_only)
                     .map(|event| {
-                        client::build_engine_record(
+                        build_worker_engine_record(
                             tenant_id.clone(),
                             event.run_id.clone(),
                             event.event_type.clone(),
@@ -5489,7 +5532,7 @@ impl Worker {
                         .or_else(|| metadata.remove("tenant_id"))
                         .unwrap_or_default();
 
-                    client::build_engine_record(
+                    build_worker_engine_record(
                         tenant_id,
                         event.run_id.clone(),
                         event.event_type.clone(),
@@ -6760,7 +6803,7 @@ impl Worker {
                                         metadata
                                             .insert("project_id".to_string(), project_id.clone());
                                     }
-                                    client::build_engine_record(
+                                    build_worker_engine_record(
                                         tenant,
                                         e.run_id.clone(),
                                         e.event_type.clone(),
@@ -7646,6 +7689,33 @@ fn is_cancelled_worker_response(service_message: &ServiceMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        is_registration_env_var, set_dev_source_metadata, DEV_SOURCE_ENV, DEV_SOURCE_METADATA,
+    };
+
+    #[test]
+    fn dev_run_start_uses_only_the_worker_source() {
+        let metadata = HashMap::from([(DEV_SOURCE_METADATA.into(), "from-invocation".into())]);
+        for (source, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("loaded-source"), Some("loaded-source")),
+        ] {
+            let mut metadata = metadata.clone();
+            set_dev_source_metadata(&mut metadata, source.map(str::to_owned));
+            assert_eq!(
+                metadata.get(DEV_SOURCE_METADATA).map(String::as_str),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn dev_source_is_excluded_from_registration_metadata() {
+        assert!(!is_registration_env_var(DEV_SOURCE_ENV));
+        assert!(is_registration_env_var("AGNT5_WORKER_ID"));
+    }
+
     use super::{
         activation_definition_configs, active_lease_danger_retry_ms,
         active_lease_renew_interval_ms, active_lease_renew_interval_with_jitter_ms,
