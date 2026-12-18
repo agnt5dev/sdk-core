@@ -6,6 +6,14 @@
 
 - Report the local source fingerprint at run start when provided by `agnt5 dev`.
 
+## 0.7.1 - 2026-12-18
+
+### Fixed
+
+- Google models accept the `gemini/` prefix alongside `google/` for generation, streaming and context caching.
+
+- `eval::trace::trace_score` fails an empty trace with "No trace provided for glassbox scoring", as it does a missing one. Limits such as `max_tokens`, `max_lm_calls`, `duration_under` and `no_errors` hold on an empty trace, so a scorer that received no events passed whatever the agent did. A scorer that passed only for that reason now fails.
+
 ## 0.7.0 - 2026-12-17
 
 This ships as 0.7.0: `WorkerConfig::new` no longer fills in `max_concurrency` from the environment, which breaks code that read the field expecting it. See Upgrade.

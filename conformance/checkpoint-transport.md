@@ -60,3 +60,11 @@ caller cancellation, error fan-out, lost-ACK retries, bounds and metadata.
 `native_checkpoint_probe.py` measures native transport with controlled local
 ACK latency. Its server acknowledges both RPC types but is not durable storage.
 Real-engine workflow and restart evidence must be recorded separately.
+
+## Local development source metadata
+
+An Engine journal record emitted by a worker for `run.started` carries
+`dev_source_sha256` when the worker was launched with a nonempty
+`AGNT5_DEV_SOURCE_SHA256`. The value describes the source loaded for that
+attempt. Invocation metadata cannot supply this field on a worker-emitted
+run-start record. Worker registration omits `AGNT5_DEV_SOURCE_SHA256`.

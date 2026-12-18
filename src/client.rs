@@ -29,7 +29,6 @@ const EXTERNAL_DISCOVERY_PATH: &str = "/api/v1/worker-discovery";
 const EXTERNAL_TOKEN_PATH: &str = "/api/v1/worker-token";
 const AUTH_PROFILE_BOOTSTRAP_MTLS: &str = "bootstrap-mtls";
 const AUTH_PROFILE_TOKEN_AUTH: &str = "token-auth";
-pub(crate) const DEV_SOURCE_ENV: &str = "AGNT5_DEV_SOURCE_SHA256";
 
 /// The `authorization` value a worker sends, shared by all its connections so
 /// a refresh reaches every one of them.
@@ -2230,17 +2229,8 @@ pub fn build_engine_record(
     step_key: String,
     correlation_id: String,
     parent_event_id: String,
-    mut metadata: HashMap<String, String>,
+    metadata: HashMap<String, String>,
 ) -> Record {
-    // Only the process launching this attempt knows which local source it loaded.
-    metadata.remove("dev_source_sha256");
-    if event_type == "run.started" {
-        if let Ok(source) = std::env::var(DEV_SOURCE_ENV) {
-            if !source.is_empty() {
-                metadata.insert("dev_source_sha256".into(), source);
-            }
-        }
-    }
     Record {
         offset: 0, // Assigned by engine
         project_id: tenant_id,
@@ -2261,6 +2251,25 @@ pub fn build_engine_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_record_preserves_caller_metadata() {
+        let metadata = HashMap::from([("dev_source_sha256".into(), "caller-value".into())]);
+        for event_type in ["run.started", "run.completed"] {
+            let record = build_engine_record(
+                String::new(),
+                String::new(),
+                event_type.into(),
+                Vec::new(),
+                0,
+                String::new(),
+                String::new(),
+                String::new(),
+                metadata.clone(),
+            );
+            assert_eq!(record.metadata, metadata);
+        }
+    }
 
     #[test]
     fn bearer_token_is_hidden_from_debug_output() {
