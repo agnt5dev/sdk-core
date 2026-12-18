@@ -879,7 +879,8 @@ pub fn is_sensitive_env_var(key: &str) -> bool {
 pub fn collect_agnt5_env_vars() -> HashMap<String, String> {
     let mut metadata = HashMap::new();
     for (key, value) in std::env::vars() {
-        if key.starts_with("AGNT5_") && !is_sensitive_env_var(&key) {
+        if key.starts_with("AGNT5_") && key != client::DEV_SOURCE_ENV && !is_sensitive_env_var(&key)
+        {
             metadata.insert(key, value);
         }
     }
