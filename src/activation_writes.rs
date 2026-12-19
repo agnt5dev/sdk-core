@@ -10,9 +10,11 @@
 //! [`ActivationWriteQueue`] is the shared transport for those writes. Every
 //! run of the worker submits to one queue. The queue sends what is waiting
 //! in `WriteActivations` calls of at most 256 writes and 1 MiB, with each run
-//! in at most one call at a time: a run's writes keep their order, and a run
-//! whose partition owner is slow holds up only itself. A write the runtime
-//! asks to retry goes again with the same bytes. When the runtime doesn't
+//! in at most one call at a time and at most eight calls in flight: a run's
+//! writes keep their order, and a run whose partition owner is slow holds up
+//! only the runs in its call. A write the runtime asks to retry goes again
+//! with the same bytes, and a write whose caller stopped waiting is dropped
+//! before it is sent. When the runtime doesn't
 //! serve the RPC the queue answers [`ActivationWriteReply::Unsupported`] for
 //! the rest of the worker session, and the caller records the step with the
 //! classic calls instead.
@@ -159,10 +161,12 @@ pub struct ActivationWriteQueueConfig {
     /// How many calls a write is sent in before the queue gives up and
     /// reports an unknown outcome.
     pub max_attempts: u32,
-    /// The wait before the first resend; it doubles up to `max_backoff`,
-    /// and each wait is shortened by a random amount of up to half.
-    pub initial_backoff: Duration,
-    pub max_backoff: Duration,
+    /// The most calls in flight at once. Each run is in at most one; a
+    /// bound keeps writes batching under load instead of each going alone.
+    pub max_calls_in_flight: usize,
+    /// A resend waits this long for each send the write has had, times a
+    /// random factor between 0.5 and 1.5.
+    pub backoff_per_send: Duration,
     /// How long a call may go unanswered before its writes are treated as
     /// possibly written and sent again.
     pub call_timeout: Duration,
@@ -174,8 +178,8 @@ impl Default for ActivationWriteQueueConfig {
             max_writes_per_call: 256,
             max_bytes_per_call: 1 << 20,
             max_attempts: 20,
-            initial_backoff: Duration::from_millis(25),
-            max_backoff: Duration::from_secs(1),
+            max_calls_in_flight: 8,
+            backoff_per_send: Duration::from_millis(100),
             call_timeout: Duration::from_secs(30),
         }
     }
@@ -472,7 +476,11 @@ impl Driver {
     fn start_calls(&mut self, now: Instant) {
         let max_writes = self.config.max_writes_per_call.max(1);
         let max_bytes = self.config.max_bytes_per_call.max(1);
-        while let Some(first) = self.runs.iter().position(|run| run.ready(now)) {
+        self.drop_abandoned();
+        while self.calls.len() < self.config.max_calls_in_flight.max(1) {
+            let Some(first) = self.runs.iter().position(|run| run.ready(now)) else {
+                return;
+            };
             let session = self.runs[first].scope.worker_session_id.clone();
             let mut count = 0usize;
             let mut bytes = 0usize;
@@ -510,6 +518,18 @@ impl Driver {
                 call,
             )));
         }
+    }
+
+    /// Drop the waiting writes whose caller stopped waiting, such as a step
+    /// whose invocation was cancelled: nobody would act on their answer.
+    fn drop_abandoned(&mut self) {
+        for run in &mut self.runs {
+            if !run.in_flight {
+                run.writes.retain(|pending| !pending.reply.is_closed());
+            }
+        }
+        self.runs
+            .retain(|run| run.in_flight || !run.writes.is_empty());
     }
 
     fn finish(&mut self, (runs, answers): CallDone) {
@@ -622,13 +642,12 @@ impl Driver {
             return;
         }
         let sent = keep.iter().map(|pending| pending.sent).max().unwrap_or(1);
+        // Runs that failed together don't come back together.
         let backoff = self
             .config
-            .initial_backoff
-            .saturating_mul(1u32 << sent.saturating_sub(1).min(16))
-            .min(self.config.max_backoff);
-        // Runs that failed together don't come back together.
-        let backoff = backoff.mul_f64(rand::rng().random_range(0.5..=1.0));
+            .backoff_per_send
+            .saturating_mul(sent.max(1))
+            .mul_f64(rand::rng().random_range(0.5..=1.5));
         run.not_before = Some(Instant::now() + backoff);
         for pending in keep.into_iter().rev() {
             run.writes.push_front(pending);
@@ -745,6 +764,16 @@ fn call_answers(
                     ) =>
             {
                 split_call(transport, timeout, session, runs, total).await
+            }
+            // A single write too large can't be split; it comes back as an
+            // error and isn't sent again.
+            Ok(Err(status))
+                if matches!(
+                    status.code(),
+                    tonic::Code::OutOfRange | tonic::Code::ResourceExhausted
+                ) =>
+            {
+                every(Answer::Failed(status))
             }
             Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
                 every(Answer::Unimplemented(status.message().to_string()))
@@ -1265,6 +1294,117 @@ mod tests {
         // B's call reached the transport while A's first call was stalled
         // inside it, so it was recorded first.
         assert_eq!(calls, [vec!["b/1"], vec!["a/1"], vec!["a/2"]]);
+    }
+
+    /// Answers no call until released, counting the calls that wait.
+    struct HoldAll {
+        inner: Arc<FakeTransport>,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl ActivationWriteTransport for HoldAll {
+        async fn write_activations(
+            &self,
+            request: WriteActivationsRequest,
+        ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+            self.inner.calls.lock().unwrap().push(request.clone());
+            let _permit = self.release.acquire().await.unwrap();
+            Ok(written(&request))
+        }
+    }
+
+    /// At most eight calls are in flight; writes that arrive meanwhile wait
+    /// and go together once a call ends.
+    #[tokio::test]
+    async fn at_most_eight_calls_are_in_flight() {
+        let inner = FakeTransport::new(|_, request| Ok(written(request)));
+        let transport = Arc::new(HoldAll {
+            inner: inner.clone(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let mut first = Vec::new();
+        for index in 0..8 {
+            let queue = queue.clone();
+            first.push(tokio::spawn(async move {
+                queue
+                    .submit(scope(&format!("run-{index}")), step(&format!("{index}/1")))
+                    .await
+            }));
+            // Each submission finds the earlier calls in flight.
+            while inner.calls().len() <= index {
+                tokio::task::yield_now().await;
+            }
+        }
+        let later: Vec<_> = (8..11)
+            .map(|index| {
+                let queue = queue.clone();
+                tokio::spawn(async move {
+                    queue
+                        .submit(scope(&format!("run-{index}")), step(&format!("{index}/1")))
+                        .await
+                })
+            })
+            .collect();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(inner.calls().len(), 8, "the ninth call waits");
+        transport.release.add_permits(100);
+        for handle in first.into_iter().chain(later) {
+            assert_eq!(
+                outcome_of(&handle.await.unwrap().unwrap()),
+                ActivationWriteOutcome::Written
+            );
+        }
+        let calls: Vec<Vec<String>> = inner.calls().iter().map(call_keys).collect();
+        assert_eq!(calls.len(), 9);
+        assert_eq!(
+            calls[8],
+            ["8/1", "9/1", "10/1"],
+            "the waiting writes went together"
+        );
+    }
+
+    /// A write whose caller stopped waiting, such as a step of a cancelled
+    /// invocation, is dropped before it is sent.
+    #[tokio::test]
+    async fn a_write_whose_caller_stopped_waiting_is_not_sent() {
+        let inner = FakeTransport::new(|_, request| Ok(written(request)));
+        let transport = Arc::new(GatedTransport {
+            inner: inner.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let first = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.submit(scope("run-a"), step("a/1")).await }
+        });
+        transport.entered.notified().await;
+        // a/2 waits behind a/1, then its caller gives up.
+        let abandoned = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.submit(scope("run-a"), step("a/2")).await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        abandoned.abort();
+        let _ = abandoned.await;
+        let third = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.submit(scope("run-a"), step("a/3")).await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        transport.release.notify_one();
+        assert!(first.await.unwrap().is_ok());
+        assert!(third.await.unwrap().is_ok());
+        let calls: Vec<Vec<String>> = inner.calls().iter().map(call_keys).collect();
+        assert_eq!(calls, [vec!["a/1"], vec!["a/3"]]);
     }
 
     #[tokio::test(start_paused = true)]
