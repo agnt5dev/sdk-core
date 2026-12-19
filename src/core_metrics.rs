@@ -123,7 +123,7 @@ pub(crate) fn acknowledged(run_id: &str) {
 }
 
 fn timing_is_valid(phase: &str, started_ms: f64, ended_ms: f64, outcome: &str) -> bool {
-    !(!matches!(phase, "business" | "begin" | "complete" | "fail")
+    !(!matches!(phase, "business" | "begin" | "complete" | "fail" | "write")
         || !matches!(
             outcome,
             "success"
@@ -247,6 +247,13 @@ mod tests {
         let ack = timing_observation("run", "complete", 1200., 1250., "error").unwrap();
         assert_eq!(ack["event"], "activation_rpc");
         assert_eq!(ack["outcome"], "error");
+    }
+
+    #[test]
+    fn a_step_write_is_timed_as_an_activation_rpc() {
+        let write = timing_observation("run", "write", 1200., 1230., "success").unwrap();
+        assert_eq!(write["event"], "activation_rpc");
+        assert_eq!(write["operation"], "write");
     }
 
     #[test]

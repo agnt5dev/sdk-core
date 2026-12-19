@@ -13,6 +13,7 @@ use crate::pb::{
     RegisterWorkerSessionRequest, RegisterWorkerSessionResponse, RenewJobLeaseRequest,
     RenewJobLeaseResponse, ReportWorkerCapacityRequest, ReportWorkerCapacityResponse,
     RuntimeMessage, ServiceMessage, SuspendActivationRequest, SuspendActivationResponse,
+    WriteActivationsRequest, WriteActivationsResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -602,6 +603,11 @@ pub const SERVER_SLOT_SCALING_V1_CAPABILITY: &str = "server_slot_scaling_v1";
 /// whose leases it revoked, in `PollJobResponse.revoked_runs`. Optional: a
 /// worker without it learns of a revoked lease at its next renewal.
 pub const LEASE_REVOCATIONS_V1_CAPABILITY: &str = "lease_revocations_v1";
+/// Lets a worker record an ordinary step with one `WriteActivations` write
+/// instead of `BeginActivation` and then `CompleteActivation`. Optional:
+/// `AGNT5_ACTIVATION_WRITES=classic` stops advertising it, and a runtime
+/// without it leaves the worker on the classic calls.
+pub const ACTIVATION_WRITES_V1_CAPABILITY: &str = "activation_writes_v1";
 
 fn pull_completion_lifecycle_enabled() -> bool {
     !std::env::var("AGNT5_PULL_COMPLETION_LIFECYCLE")
@@ -636,6 +642,9 @@ pub fn worker_protocol_capabilities() -> (Vec<String>, Vec<String>) {
     }
     supported.push(SERVER_SLOT_SCALING_V1_CAPABILITY.to_string());
     supported.push(LEASE_REVOCATIONS_V1_CAPABILITY.to_string());
+    if !crate::activation_writes::activation_writes_disabled() {
+        supported.push(ACTIVATION_WRITES_V1_CAPABILITY.to_string());
+    }
     (supported, required)
 }
 
@@ -1806,6 +1815,82 @@ impl EngineClient {
         unreachable!("activation retry loop always returns")
     }
 
+    /// Record ordinary steps for many runs in one `WriteActivations` call.
+    /// Transient transport statuses are retried with the exact request, as
+    /// the other activation calls are; every other status, `UNIMPLEMENTED`
+    /// from a runtime without the RPC included, comes back to the caller.
+    pub async fn write_activations(
+        &mut self,
+        request: WriteActivationsRequest,
+    ) -> Result<WriteActivationsResponse> {
+        self.write_activations_status(request)
+            .await
+            .map_err(|status| activation_status("WriteActivations", status))
+    }
+
+    /// [`Self::write_activations`] with the final gRPC status kept, so a
+    /// caller can tell a runtime that doesn't serve the RPC from one that
+    /// refused it.
+    pub async fn write_activations_status(
+        &mut self,
+        request: WriteActivationsRequest,
+    ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+        let run_id = request
+            .runs
+            .first()
+            .map(|run| run.run_id.clone())
+            .unwrap_or_default();
+        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "write");
+        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
+            let client = self
+                .next_client()
+                .await
+                .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
+            match client.write_activations(request.clone()).await {
+                Ok(response) => {
+                    timer.outcome("success");
+                    return Ok(response.into_inner());
+                }
+                Err(status) if should_retry_activation_status(&status, attempt) => {
+                    debug!(
+                        attempt = attempt + 1,
+                        status = %status,
+                        "WriteActivations hit a transient gRPC status; retrying the exact request"
+                    );
+                    sleep_engine_retry(attempt).await;
+                }
+                Err(status) => {
+                    timer.outcome("error");
+                    return Err(status);
+                }
+            }
+        }
+        unreachable!("activation retry loop always returns")
+    }
+
+    /// One `WriteActivations` attempt, with no retry. The step write queue
+    /// retries itself, so it sees every attempt whose outcome is unknown: an
+    /// attempt can write and lose its answer, and a retry inside this client
+    /// that then met a runtime without the RPC would hide that.
+    pub async fn write_activations_once(
+        &mut self,
+        request: WriteActivationsRequest,
+    ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+        let run_id = request
+            .runs
+            .first()
+            .map(|run| run.run_id.clone())
+            .unwrap_or_default();
+        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "write");
+        let client = self
+            .next_client()
+            .await
+            .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
+        let result = client.write_activations(request).await;
+        timer.outcome(if result.is_ok() { "success" } else { "error" });
+        result.map(tonic::Response::into_inner)
+    }
+
     /// Atomically park one fenced activation and its parent run until a
     /// durable timer generation is ready.
     pub async fn suspend_activation(
@@ -2884,6 +2969,13 @@ mod tests {
         assert!(!required.contains(&SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(supported.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
         assert!(!required.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
+        // Step writes are offered unless the kill switch is on, and never
+        // required: a runtime without them keeps the classic calls.
+        assert_eq!(
+            supported.contains(&ACTIVATION_WRITES_V1_CAPABILITY.to_string()),
+            !crate::activation_writes::activation_writes_disabled()
+        );
+        assert!(!required.contains(&ACTIVATION_WRITES_V1_CAPABILITY.to_string()));
 
         #[derive(Clone, PartialEq, prost::Message)]
         struct LegacyPollJobResponse {

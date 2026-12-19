@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Step writes. The worker advertises the optional `activation_writes_v1` capability, and a dispatch whose session negotiated it carries `activation_writes_v1: "true"` in its metadata. With it, and an assignment marked `activations_recorded: "none"`, a language SDK can record an ordinary step (kind STEP, `DURABLE_STEPS` or `IDEMPOTENT_RETRY`) with one `WriteActivations` write after the step runs, instead of `BeginActivation` and then `CompleteActivation` or `FailActivation`.
+  - `EngineClient::write_activations` sends one call; `write_activations_status` keeps the gRPC status.
+  - `activation_writes::ActivationWriteQueue` is the shared transport: every run submits to it, it sends what is waiting in one call with one call in flight, keeps each run's writes in order, sends a write the runtime asks to retry again with the same bytes, and answers `Unsupported` once the runtime says it doesn't serve the RPC, so the caller uses the classic calls.
+  - `job_uses_activation_writes`, `assignment_has_nothing_recorded` and `step_write_eligible` say when a step may use it.
+  - `AGNT5_ACTIVATION_WRITES=classic` stops advertising the capability and turns step writes off.
+
 ## 0.7.2 - 2026-12-18
 
 ### Added
