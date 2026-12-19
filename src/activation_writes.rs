@@ -104,7 +104,8 @@ pub enum ActivationWriteReply {
     Unsupported(String),
 }
 
-/// Where the queue sends its calls. [`EngineClient`] is the real one.
+/// Where the queue sends its calls. An [`EngineClient`] behind a Tokio
+/// mutex is the real one.
 #[async_trait]
 pub trait ActivationWriteTransport: Send + Sync + 'static {
     async fn write_activations(
@@ -113,15 +114,19 @@ pub trait ActivationWriteTransport: Send + Sync + 'static {
     ) -> std::result::Result<WriteActivationsResponse, tonic::Status>;
 }
 
+/// The real transport: one engine client the queue keeps across calls.
+///
+/// `EngineClient` reconnects its pool in place when a rotated certificate
+/// retires the old one, so the queue holds the client itself, not a clone
+/// per call, or every later call would reconnect again. The queue has one
+/// call in flight at a time, so the lock is never contended.
 #[async_trait]
-impl ActivationWriteTransport for EngineClient {
+impl ActivationWriteTransport for tokio::sync::Mutex<EngineClient> {
     async fn write_activations(
         &self,
         request: WriteActivationsRequest,
     ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
-        // The pool's cursor is shared between clones, so a clone per call
-        // still spreads calls over the pool's connections.
-        self.clone().write_activations_status(request).await
+        self.lock().await.write_activations_status(request).await
     }
 }
 
@@ -219,6 +224,16 @@ impl ActivationWriteQueue {
     }
 }
 
+/// A write that may or may not have been written.
+fn unknown_outcome(pending: &Pending, message: &str) -> SdkError {
+    SdkError::Activation {
+        message: message.to_string(),
+        code: ErrorCode::UnknownOutcome,
+        activation_id: None,
+        attempt: Some(pending.write.attempt).filter(|attempt| *attempt > 0),
+    }
+}
+
 fn closed() -> SdkError {
     SdkError::Activation {
         message: "the activation write queue stopped".to_string(),
@@ -233,6 +248,10 @@ struct Pending {
     reply: oneshot::Sender<Result<ActivationWriteReply>>,
     /// Calls this write has been in.
     sent: u32,
+    /// A call may have written it: the runtime answered `RETRY`, or the call
+    /// failed without an answer. Such a write is never told `Unsupported`,
+    /// which would tell its caller nothing was written.
+    maybe_written: bool,
 }
 
 struct RunQueue {
@@ -302,6 +321,7 @@ impl Driver {
             write: submission.write,
             reply: submission.reply,
             sent: 0,
+            maybe_written: false,
         };
         match self
             .runs
@@ -381,9 +401,17 @@ impl Driver {
             Err(status) if status.code() == tonic::Code::Unimplemented => {
                 self.stop_taking_writes(taken, status.message());
             }
-            Err(status) if crate::client::is_retryable_engine_status(&status) => {
+            // A status with typed details is the runtime's answer, as the
+            // client's own retry treats it: it goes to the caller below.
+            Err(status)
+                if status.details().is_empty()
+                    && crate::client::is_retryable_engine_status(&status) =>
+            {
                 // The call's outcome is unknown: send the same writes again.
-                for run in taken {
+                for mut run in taken {
+                    for pending in &mut run.writes {
+                        pending.maybe_written = true;
+                    }
                     self.resend(run);
                 }
             }
@@ -414,8 +442,9 @@ impl Driver {
                 .into_iter();
             let mut again = VecDeque::new();
             let mut unsupported = None;
-            for pending in run.writes {
+            for mut pending in run.writes {
                 let Some(result) = results.next() else {
+                    pending.maybe_written = true;
                     again.push_back(pending);
                     continue;
                 };
@@ -432,17 +461,26 @@ impl Driver {
                     }
                     Ok(ActivationWriteOutcome::Unsupported) => {
                         unsupported.get_or_insert(result.message.clone());
-                        let _ = pending
-                            .reply
-                            .send(Ok(ActivationWriteReply::Unsupported(result.message)));
+                        let reply = if pending.maybe_written {
+                            // An earlier call may have written it.
+                            Err(unknown_outcome(&pending, &result.message))
+                        } else {
+                            Ok(ActivationWriteReply::Unsupported(result.message))
+                        };
+                        let _ = pending.reply.send(reply);
                     }
-                    // RETRY, NOT_ATTEMPTED and anything this SDK doesn't
-                    // know yet: the write goes again, unchanged and in order.
-                    _ => again.push_back(pending),
+                    // NOT_ATTEMPTED: nothing was tried, so nothing written.
+                    Ok(ActivationWriteOutcome::NotAttempted) => again.push_back(pending),
+                    // RETRY and anything this SDK doesn't know yet: the write
+                    // goes again, unchanged and in order, and may already be
+                    // written.
+                    _ => {
+                        pending.maybe_written = true;
+                        again.push_back(pending);
+                    }
                 }
             }
             if let Some(message) = unsupported {
-                self.unsupported.store(true, Ordering::Release);
                 self.stop_taking_writes(
                     vec![RunQueue {
                         scope: run.scope,
@@ -476,15 +514,12 @@ impl Driver {
             }
         }
         for pending in exhausted {
-            let _ = pending.reply.send(Err(SdkError::Activation {
-                message: format!(
-                    "WriteActivations did not settle the write after {} attempts",
-                    pending.sent
-                ),
-                code: ErrorCode::UnknownOutcome,
-                activation_id: None,
-                attempt: Some(pending.write.attempt).filter(|attempt| *attempt > 0),
-            }));
+            let message = format!(
+                "WriteActivations did not settle the write after {} attempts",
+                pending.sent
+            );
+            let error = unknown_outcome(&pending, &message);
+            let _ = pending.reply.send(Err(error));
         }
         if keep.is_empty() {
             return;
@@ -518,17 +553,34 @@ impl Driver {
         }
     }
 
-    /// The runtime doesn't serve step writes: answer these writes, and every
-    /// write still queued, `Unsupported`, so their callers use the classic
-    /// calls. Nothing in them was written.
+    /// The runtime doesn't serve step writes: take no more, and answer
+    /// `Unsupported`, so the caller uses the classic calls, to every write no
+    /// call may have written.
+    ///
+    /// A write an earlier call may have written keeps being sent with the
+    /// same bytes until the runtime settles it or its attempts run out, and so
+    /// does every later write of its run, to keep the run's order.
     fn stop_taking_writes(&mut self, taken: Vec<RunQueue>, message: &str) {
         self.unsupported.store(true, Ordering::Release);
         let queued = std::mem::take(&mut self.runs);
-        for run in taken.into_iter().chain(queued) {
+        for mut run in taken.into_iter().chain(queued) {
+            let first_unsettled = run
+                .writes
+                .iter()
+                .position(|pending| pending.maybe_written)
+                .unwrap_or(run.writes.len());
+            let unsettled = run.writes.split_off(first_unsettled);
             for pending in run.writes {
                 let _ = pending
                     .reply
                     .send(Ok(ActivationWriteReply::Unsupported(message.to_string())));
+            }
+            if !unsettled.is_empty() {
+                self.resend(RunQueue {
+                    scope: run.scope,
+                    writes: unsettled,
+                    not_before: None,
+                });
             }
         }
         while let Ok(submission) = self.receiver.try_recv() {
@@ -770,6 +822,80 @@ mod tests {
         let reply = queue.submit(scope("run-a"), step("a/1")).await.unwrap();
         assert!(matches!(reply, ActivationWriteReply::Unsupported(_)));
         assert!(queue.is_unsupported());
+    }
+
+    /// One call: run A's write comes back `RETRY`, run B's `UNSUPPORTED`.
+    /// B was not written, so it goes to the classic calls. A may have been
+    /// written, so it goes again until the runtime settles it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unsupported_run_leaves_another_runs_retry_in_flight() {
+        let transport = FakeTransport::new(|call, request| {
+            Ok(answer_all(request, |run_id, _| match (call, run_id) {
+                (0, "run-a") => ActivationWriteOutcome::Retry,
+                (0, _) => ActivationWriteOutcome::Unsupported,
+                _ => ActivationWriteOutcome::Written,
+            }))
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let (a, b) = tokio::join!(
+            queue.submit(scope("run-a"), step("a/1")),
+            queue.submit(scope("run-b"), step("b/1")),
+        );
+        assert!(matches!(b.unwrap(), ActivationWriteReply::Unsupported(_)));
+        assert_eq!(outcome_of(&a.unwrap()), ActivationWriteOutcome::Written);
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].runs.len(), 2, "both runs went in the first call");
+        assert_eq!(calls[1].runs, calls[0].runs[..1], "A again, same bytes");
+        assert!(queue.is_unsupported());
+    }
+
+    /// A write an earlier call may have written is never told `Unsupported`:
+    /// its caller would run the classic calls for a step already recorded.
+    #[tokio::test(start_paused = true)]
+    async fn a_retried_write_answered_unsupported_has_an_unknown_outcome() {
+        let transport = FakeTransport::new(|call, request| {
+            Ok(answer_all(request, |_, _| {
+                if call == 0 {
+                    ActivationWriteOutcome::Retry
+                } else {
+                    ActivationWriteOutcome::Unsupported
+                }
+            }))
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let error = queue
+            .submit(scope("run-a"), step("a/1"))
+            .await
+            .expect_err("the first call may have written it");
+        assert_eq!(error.code(), ErrorCode::UnknownOutcome);
+        assert_eq!(transport.calls().len(), 2);
+    }
+
+    /// A status with typed details is the runtime's answer, even when its
+    /// code is one a bare transport failure would be retried on.
+    #[tokio::test]
+    async fn a_typed_activation_error_is_returned_not_retried() {
+        let detail = crate::pb::ActivationErrorDetail {
+            code: crate::pb::ActivationErrorCode::StaleAuthority as i32,
+            activation_id: "actv1_a".into(),
+            attempt: 1,
+            message: "the run's lease moved to another worker".into(),
+        };
+        let transport = FakeTransport::new(move |_, _| {
+            Err(tonic::Status::with_details(
+                tonic::Code::Unavailable,
+                "stale authority",
+                detail.encode_to_vec().into(),
+            ))
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let error = queue
+            .submit(scope("run-a"), step("a/1"))
+            .await
+            .expect_err("a typed error comes back");
+        assert_eq!(error.code(), ErrorCode::StaleAuthority);
+        assert_eq!(transport.calls().len(), 1, "not retried");
     }
 
     #[tokio::test(start_paused = true)]

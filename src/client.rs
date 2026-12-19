@@ -1815,8 +1815,6 @@ impl EngineClient {
         unreachable!("activation retry loop always returns")
     }
 
-    /// Atomically park one fenced activation and its parent run until a
-    /// durable timer generation is ready.
     /// Record ordinary steps for many runs in one `WriteActivations` call.
     /// Transient transport statuses are retried with the exact request, as
     /// the other activation calls are; every other status, `UNIMPLEMENTED`
@@ -1870,6 +1868,8 @@ impl EngineClient {
         unreachable!("activation retry loop always returns")
     }
 
+    /// Atomically park one fenced activation and its parent run until a
+    /// durable timer generation is ready.
     pub async fn suspend_activation(
         &mut self,
         request: SuspendActivationRequest,
