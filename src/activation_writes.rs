@@ -119,14 +119,16 @@ pub trait ActivationWriteTransport: Send + Sync + 'static {
 /// `EngineClient` reconnects its pool in place when a rotated certificate
 /// retires the old one, so the queue holds the client itself, not a clone
 /// per call, or every later call would reconnect again. The queue has one
-/// call in flight at a time, so the lock is never contended.
+/// call in flight at a time, so the lock is never contended. Each call is one
+/// attempt: the queue does the retrying, so it knows which writes an
+/// unanswered attempt may have written.
 #[async_trait]
 impl ActivationWriteTransport for tokio::sync::Mutex<EngineClient> {
     async fn write_activations(
         &self,
         request: WriteActivationsRequest,
     ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
-        self.lock().await.write_activations_status(request).await
+        self.lock().await.write_activations_once(request).await
     }
 }
 
@@ -562,8 +564,16 @@ impl Driver {
     /// does every later write of its run, to keep the run's order.
     fn stop_taking_writes(&mut self, taken: Vec<RunQueue>, message: &str) {
         self.unsupported.store(true, Ordering::Release);
-        let queued = std::mem::take(&mut self.runs);
-        for mut run in taken.into_iter().chain(queued) {
+        // A run split over the call and the queue is one run again here, its
+        // sent writes first, so the order check sees all of it.
+        let mut runs: Vec<RunQueue> = Vec::new();
+        for run in taken.into_iter().chain(std::mem::take(&mut self.runs)) {
+            match runs.iter_mut().find(|merged| merged.scope == run.scope) {
+                Some(merged) => merged.writes.extend(run.writes),
+                None => runs.push(run),
+            }
+        }
+        for mut run in runs {
             let first_unsettled = run
                 .writes
                 .iter()
@@ -847,6 +857,82 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].runs.len(), 2, "both runs went in the first call");
         assert_eq!(calls[1].runs, calls[0].runs[..1], "A again, same bytes");
+        assert!(queue.is_unsupported());
+    }
+
+    /// A run split by the call size: its first write is unsettled when the
+    /// runtime turns out not to serve the RPC. Its second write must not go
+    /// to the classic calls before the first is settled.
+    #[tokio::test(start_paused = true)]
+    async fn a_split_run_keeps_its_order_when_writes_turn_off() {
+        let transport = FakeTransport::new(|call, request| {
+            if call == 0 {
+                Ok(answer_all(request, |_, _| ActivationWriteOutcome::Retry))
+            } else {
+                Err(tonic::Status::unimplemented(
+                    "unknown method WriteActivations",
+                ))
+            }
+        });
+        let queue = ActivationWriteQueue::with_config(
+            transport.clone(),
+            ActivationWriteQueueConfig {
+                max_writes_per_call: 1,
+                max_attempts: 3,
+                ..Default::default()
+            },
+        );
+        let order = Mutex::new(Vec::new());
+        let (first, second) = tokio::join!(
+            async {
+                let reply = queue.submit(scope("run-a"), step("a/1")).await;
+                order.lock().unwrap().push("first");
+                reply
+            },
+            async {
+                let reply = queue.submit(scope("run-a"), step("a/2")).await;
+                order.lock().unwrap().push("second");
+                reply
+            },
+        );
+        assert_eq!(
+            first
+                .expect_err("the first call may have written it")
+                .code(),
+            ErrorCode::UnknownOutcome
+        );
+        assert!(matches!(
+            second.unwrap(),
+            ActivationWriteReply::Unsupported(_)
+        ));
+        assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+    }
+
+    /// An attempt that failed without an answer may have written; the next
+    /// attempt meeting a runtime without the RPC doesn't make it unwritten.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_answer_then_unimplemented_has_an_unknown_outcome() {
+        let transport = FakeTransport::new(|call, _| {
+            if call == 0 {
+                Err(tonic::Status::unavailable("connection reset"))
+            } else {
+                Err(tonic::Status::unimplemented(
+                    "unknown method WriteActivations",
+                ))
+            }
+        });
+        let queue = ActivationWriteQueue::with_config(
+            transport.clone(),
+            ActivationWriteQueueConfig {
+                max_attempts: 3,
+                ..Default::default()
+            },
+        );
+        let error = queue
+            .submit(scope("run-a"), step("a/1"))
+            .await
+            .expect_err("the first attempt may have written it");
+        assert_eq!(error.code(), ErrorCode::UnknownOutcome);
         assert!(queue.is_unsupported());
     }
 

@@ -1868,6 +1868,29 @@ impl EngineClient {
         unreachable!("activation retry loop always returns")
     }
 
+    /// One `WriteActivations` attempt, with no retry. The step write queue
+    /// retries itself, so it sees every attempt whose outcome is unknown: an
+    /// attempt can write and lose its answer, and a retry inside this client
+    /// that then met a runtime without the RPC would hide that.
+    pub async fn write_activations_once(
+        &mut self,
+        request: WriteActivationsRequest,
+    ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+        let run_id = request
+            .runs
+            .first()
+            .map(|run| run.run_id.clone())
+            .unwrap_or_default();
+        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "write");
+        let client = self
+            .next_client()
+            .await
+            .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
+        let result = client.write_activations(request).await;
+        timer.outcome(if result.is_ok() { "success" } else { "error" });
+        result.map(tonic::Response::into_inner)
+    }
+
     /// Atomically park one fenced activation and its parent run until a
     /// durable timer generation is ready.
     pub async fn suspend_activation(
