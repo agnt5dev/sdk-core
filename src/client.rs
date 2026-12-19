@@ -616,8 +616,22 @@ fn pull_completion_lifecycle_enabled() -> bool {
 }
 
 pub fn worker_protocol_capabilities() -> (Vec<String>, Vec<String>) {
-    let (mut supported, required) = match std::env::var("AGNT5_DURABLE_ACTIVATION_MODE")
-        .unwrap_or_else(|_| "preferred".to_string())
+    protocol_capabilities_for(
+        std::env::var("AGNT5_DURABLE_ACTIVATION_MODE")
+            .ok()
+            .as_deref(),
+        pull_completion_lifecycle_enabled(),
+        crate::activation_writes::activation_writes_disabled(),
+    )
+}
+
+fn protocol_capabilities_for(
+    durable_activation_mode: Option<&str>,
+    pull_completion_lifecycle: bool,
+    activation_writes_disabled: bool,
+) -> (Vec<String>, Vec<String>) {
+    let (mut supported, required) = match durable_activation_mode
+        .unwrap_or("preferred")
         .to_ascii_lowercase()
         .as_str()
     {
@@ -637,12 +651,17 @@ pub fn worker_protocol_capabilities() -> (Vec<String>, Vec<String>) {
             Vec::new(),
         ),
     };
-    if pull_completion_lifecycle_enabled() {
+    // A step write is a step's begin and outcome in one, so it is offered
+    // only alongside durable activation.
+    let durable = supported
+        .iter()
+        .any(|capability| capability == DURABLE_ACTIVATION_V1_CAPABILITY);
+    if pull_completion_lifecycle {
         supported.push(PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string());
     }
     supported.push(SERVER_SLOT_SCALING_V1_CAPABILITY.to_string());
     supported.push(LEASE_REVOCATIONS_V1_CAPABILITY.to_string());
-    if !crate::activation_writes::activation_writes_disabled() {
+    if durable && !activation_writes_disabled {
         supported.push(ACTIVATION_WRITES_V1_CAPABILITY.to_string());
     }
     (supported, required)
@@ -2935,18 +2954,36 @@ mod tests {
     }
 
     #[test]
+    fn step_writes_are_offered_only_with_durable_activation() {
+        let writes = ACTIVATION_WRITES_V1_CAPABILITY.to_string();
+        for mode in [None, Some("preferred"), Some("required"), Some("REQUIRED")] {
+            let (supported, required) = protocol_capabilities_for(mode, true, false);
+            assert!(supported.contains(&writes), "{mode:?} offers step writes");
+            // Never required: a runtime without them keeps the classic calls.
+            assert!(!required.contains(&writes));
+            // The kill switch turns them off.
+            let (supported, _) = protocol_capabilities_for(mode, true, true);
+            assert!(
+                !supported.contains(&writes),
+                "{mode:?} with the kill switch"
+            );
+        }
+        let (supported, required) = protocol_capabilities_for(Some("disabled"), true, false);
+        assert!(
+            !supported.contains(&writes),
+            "no step writes without durable activation"
+        );
+        assert!(!supported.contains(&DURABLE_ACTIVATION_V1_CAPABILITY.to_string()));
+        assert!(required.is_empty());
+    }
+
+    #[test]
     fn server_slot_scaling_is_optional_and_additive() {
         let (supported, required) = worker_protocol_capabilities();
         assert!(supported.contains(&SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(!required.contains(&SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(supported.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
         assert!(!required.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
-        // Step writes are offered unless the kill switch is on, and never
-        // required: a runtime without them keeps the classic calls.
-        assert_eq!(
-            supported.contains(&ACTIVATION_WRITES_V1_CAPABILITY.to_string()),
-            !crate::activation_writes::activation_writes_disabled()
-        );
         assert!(!required.contains(&ACTIVATION_WRITES_V1_CAPABILITY.to_string()));
 
         #[derive(Clone, PartialEq, prost::Message)]

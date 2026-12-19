@@ -32,12 +32,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use crate::client::{EngineClient, ACTIVATION_WRITES_V1_CAPABILITY};
+use crate::client::EngineClient;
 use crate::error::{ErrorCode, Result, SdkError};
 use crate::pb::{
-    ActivationKind, ActivationRecoveryPolicy, ActivationWrite, ActivationWriteOutcome,
-    ActivationWriteResult, BeginActivationOutcome, BeginActivationRequest, RunActivationWrites,
-    WriteActivationsRequest, WriteActivationsResponse,
+    ActivationWrite, ActivationWriteOutcome, ActivationWriteResult, BeginActivationOutcome,
+    RunActivationWrites, WriteActivationsRequest, WriteActivationsResponse,
 };
 
 /// Set to `classic` to record every step with `BeginActivation` and the
@@ -57,37 +56,11 @@ fn classic_requested(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.trim().eq_ignore_ascii_case("classic"))
 }
 
-/// Whether this job may record steps with writes: the session negotiated
-/// `activation_writes_v1` (the worker stamps it on the dispatch metadata as
-/// `"true"`), the assignment says the run had nothing recorded, and the kill
-/// switch is off. A run that is not fresh, such as a retry after a lost
-/// lease, keeps the classic calls, because its steps may already be done.
-pub fn job_uses_activation_writes(metadata: &HashMap<String, String>) -> bool {
-    !activation_writes_disabled()
-        && metadata
-            .get(ACTIVATION_WRITES_V1_CAPABILITY)
-            .is_some_and(|value| value == "true")
-        && assignment_has_nothing_recorded(metadata)
-}
-
 /// Whether the assignment carries the runtime's "nothing recorded" mark.
 pub fn assignment_has_nothing_recorded(metadata: &HashMap<String, String>) -> bool {
     metadata
         .get(META_ACTIVATIONS_RECORDED)
         .is_some_and(|value| value == ACTIVATIONS_RECORDED_NONE)
-}
-
-/// Whether the runtime accepts a write for this step: an ordinary step whose
-/// rerun is safe, with no child linkage, confirmation or model bounds.
-pub fn step_write_eligible(begin: &BeginActivationRequest) -> bool {
-    begin.kind == ActivationKind::Step as i32
-        && matches!(
-            ActivationRecoveryPolicy::try_from(begin.recovery_policy),
-            Ok(ActivationRecoveryPolicy::DurableSteps | ActivationRecoveryPolicy::IdempotentRetry)
-        )
-        && begin.child.is_none()
-        && !begin.requires_confirmation
-        && begin.model_bounds.is_none()
 }
 
 /// The run a write belongs to and the authority the worker holds for it.
@@ -152,24 +125,24 @@ impl ActivationWriteTransport for tokio::sync::Mutex<EngineClient> {
 }
 
 #[derive(Debug, Clone)]
-pub struct ActivationWriteQueueConfig {
+pub(crate) struct ActivationWriteQueueConfig {
     /// The most writes one call carries.
-    pub max_writes_per_call: usize,
+    pub(crate) max_writes_per_call: usize,
     /// The most encoded write bytes one call carries. A single write larger
     /// than this goes in a call of its own.
-    pub max_bytes_per_call: usize,
+    pub(crate) max_bytes_per_call: usize,
     /// How many calls a write is sent in before the queue gives up and
     /// reports an unknown outcome.
-    pub max_attempts: u32,
+    pub(crate) max_attempts: u32,
     /// The most calls in flight at once. Each run is in at most one; a
     /// bound keeps writes batching under load instead of each going alone.
-    pub max_calls_in_flight: usize,
+    pub(crate) max_calls_in_flight: usize,
     /// A resend waits this long for each send the write has had, times a
     /// random factor between 0.5 and 1.5.
-    pub backoff_per_send: Duration,
+    pub(crate) backoff_per_send: Duration,
     /// How long a call may go unanswered before its writes are treated as
     /// possibly written and sent again.
-    pub call_timeout: Duration,
+    pub(crate) call_timeout: Duration,
 }
 
 impl Default for ActivationWriteQueueConfig {
@@ -208,6 +181,10 @@ fn writes_off_for(off: &SessionsOff, session: &str) -> Option<String> {
 pub struct ActivationWriteQueue {
     sender: mpsc::UnboundedSender<Submission>,
     off: SessionsOff,
+    /// How many times the driver went round its loop, so a test can tell a
+    /// driver that waits from one that spins.
+    #[cfg(test)]
+    turns: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ActivationWriteQueue {
@@ -216,12 +193,14 @@ impl ActivationWriteQueue {
         Self::with_config(transport, ActivationWriteQueueConfig::default())
     }
 
-    pub fn with_config(
+    pub(crate) fn with_config(
         transport: Arc<dyn ActivationWriteTransport>,
         config: ActivationWriteQueueConfig,
     ) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         let off = SessionsOff::default();
+        #[cfg(test)]
+        let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tokio::spawn(
             Driver {
                 transport,
@@ -230,20 +209,17 @@ impl ActivationWriteQueue {
                 off: off.clone(),
                 runs: Vec::new(),
                 calls: FuturesUnordered::new(),
+                #[cfg(test)]
+                turns: turns.clone(),
             }
             .run(),
         );
-        Self { sender, off }
-    }
-
-    /// Whether the runtime said it doesn't take step writes, for any worker
-    /// session of this queue.
-    pub fn is_unsupported(&self) -> bool {
-        !self
-            .off
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_empty()
+        Self {
+            sender,
+            off,
+            #[cfg(test)]
+            turns,
+        }
     }
 
     /// Whether the runtime said it doesn't take step writes from this worker
@@ -266,15 +242,22 @@ impl ActivationWriteQueue {
                 maybe_written: false,
             });
         }
+        let run_id = scope.run_id.clone();
+        let step = stable_key(&write).to_string();
+        let attempt = write.attempt;
         let (reply, answer) = oneshot::channel();
+        // Not taken: nothing was sent. Taken and then dropped unanswered: the
+        // driver stopped, possibly after a call carried the write.
         self.sender
             .send(Submission {
                 scope,
                 write,
                 reply,
             })
-            .map_err(|_| closed())?;
-        answer.await.map_err(|_| closed())?
+            .map_err(|_| closed(&run_id, &step, attempt, false))?;
+        answer
+            .await
+            .map_err(|_| closed(&run_id, &step, attempt, true))?
     }
 }
 
@@ -306,12 +289,17 @@ fn unknown_outcome(scope: &RunWriteScope, pending: &Pending) -> SdkError {
     }
 }
 
-fn closed() -> SdkError {
+/// The queue's driver stopped before it settled a write.
+fn closed(run_id: &str, stable_key: &str, attempt: u32, maybe_written: bool) -> SdkError {
     SdkError::Activation {
-        message: "the activation write queue stopped".to_string(),
+        message: format!(
+            "the activation write queue stopped before it settled step `{stable_key}` of run \
+             `{run_id}`; it may have been written: {}",
+            if maybe_written { "yes" } else { "no" },
+        ),
         code: ErrorCode::UnknownOutcome,
         activation_id: None,
-        attempt: None,
+        attempt: Some(attempt).filter(|attempt| *attempt > 0),
     }
 }
 
@@ -387,6 +375,8 @@ struct Driver {
     /// Runs with writes waiting or in a call, in the order they first had one.
     runs: Vec<RunQueue>,
     calls: FuturesUnordered<BoxFuture<'static, CallDone>>,
+    #[cfg(test)]
+    turns: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 async fn next_submission(
@@ -408,6 +398,9 @@ async fn sleep_until(at: Option<Instant>) {
 impl Driver {
     async fn run(mut self) {
         loop {
+            #[cfg(test)]
+            self.turns
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Everything that arrived while earlier calls were in flight goes
             // in the next ones.
             if let Some(receiver) = self.receiver.as_mut() {
@@ -423,12 +416,18 @@ impl Driver {
             if self.receiver.is_none() && self.calls.is_empty() && self.runs.is_empty() {
                 return;
             }
-            let wake = self
-                .runs
-                .iter()
-                .filter(|run| !run.in_flight && !run.writes.is_empty())
-                .filter_map(|run| run.not_before)
-                .min();
+            // With every call slot taken, a run whose wait is over still can't
+            // go: the next finished call wakes the driver. Waking for the
+            // wait would find it over again at once and spin.
+            let wake = if self.calls.len() >= self.config.max_calls_in_flight.max(1) {
+                None
+            } else {
+                self.runs
+                    .iter()
+                    .filter(|run| !run.in_flight && !run.writes.is_empty())
+                    .filter_map(|run| run.not_before)
+                    .min()
+            };
             tokio::select! {
                 submission = next_submission(&mut self.receiver) => match submission {
                     Some(submission) => self.accept(submission),
@@ -642,13 +641,7 @@ impl Driver {
             return;
         }
         let sent = keep.iter().map(|pending| pending.sent).max().unwrap_or(1);
-        // Runs that failed together don't come back together.
-        let backoff = self
-            .config
-            .backoff_per_send
-            .saturating_mul(sent.max(1))
-            .mul_f64(rand::rng().random_range(0.5..=1.5));
-        run.not_before = Some(Instant::now() + backoff);
+        run.not_before = Some(Instant::now() + resend_wait(self.config.backoff_per_send, sent));
         for pending in keep.into_iter().rev() {
             run.writes.push_front(pending);
         }
@@ -667,7 +660,7 @@ impl Driver {
         if newly {
             warn!(
                 trigger,
-                message,
+                runtime_message = message,
                 worker_session_id = %scope.worker_session_id,
                 run_id = %scope.run_id,
                 "the runtime does not take step writes; this worker session records steps with BeginActivation and CompleteActivation"
@@ -686,6 +679,15 @@ impl Driver {
         self.runs
             .retain(|run| run.in_flight || !run.writes.is_empty());
     }
+}
+
+/// How long a run waits before its unsettled writes go again: the wait per
+/// send, times the sends so far, times a random factor between 0.5 and 1.5,
+/// so runs that failed together don't come back together.
+fn resend_wait(per_send: Duration, sent: u32) -> Duration {
+    per_send
+        .saturating_mul(sent.max(1))
+        .mul_f64(rand::rng().random_range(0.5..=1.5))
 }
 
 fn stable_key(write: &ActivationWrite) -> &str {
@@ -897,7 +899,10 @@ impl Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pb::{activation_write, CompleteActivationRequest, RunActivationWriteResults};
+    use crate::pb::{
+        activation_write, ActivationKind, ActivationRecoveryPolicy, BeginActivationRequest,
+        BeginActivationResponse, CompleteActivationRequest, RunActivationWriteResults,
+    };
     use prost::Message;
     use std::sync::Mutex;
 
@@ -1496,7 +1501,7 @@ mod tests {
         let queue = ActivationWriteQueue::new(transport.clone());
         let reply = queue.submit(scope("run-a"), step("a/1")).await.unwrap();
         assert_eq!(fallback(&reply), Some(false), "nothing was written");
-        assert!(queue.is_unsupported());
+        assert!(queue.is_unsupported_for("session-1"));
         assert!(queue.is_unsupported_for("session-1"));
         let again = queue.submit(scope("run-b"), step("b/1")).await.unwrap();
         assert_eq!(fallback(&again), Some(false));
@@ -1540,7 +1545,7 @@ mod tests {
         let queue = ActivationWriteQueue::new(transport.clone());
         let reply = queue.submit(scope("run-a"), step("a/1")).await.unwrap();
         assert_eq!(fallback(&reply), Some(false));
-        assert!(queue.is_unsupported());
+        assert!(queue.is_unsupported_for("session-1"));
     }
 
     /// One call: run A's write comes back `RETRY`, run B's `UNSUPPORTED`.
@@ -1562,7 +1567,7 @@ mod tests {
         assert_eq!(fallback(&a.unwrap()), Some(true), "A may have landed");
         assert_eq!(fallback(&b.unwrap()), Some(false), "B was not written");
         assert_eq!(transport.calls().len(), 1);
-        assert!(queue.is_unsupported());
+        assert!(queue.is_unsupported_for("session-1"));
     }
 
     /// A run split by the call size: its first write is unsettled when the
@@ -1683,7 +1688,7 @@ mod tests {
         let queue = ActivationWriteQueue::new(transport.clone());
         let reply = queue.submit(scope("run-a"), step("a/1")).await.unwrap();
         assert_eq!(fallback(&reply), Some(true));
-        assert!(queue.is_unsupported());
+        assert!(queue.is_unsupported_for("session-1"));
         assert_eq!(transport.calls().len(), 2);
     }
 
@@ -1767,42 +1772,390 @@ mod tests {
         assert!(!classic_requested(Some("")));
         assert!(!classic_requested(None));
 
-        let mut metadata = HashMap::from([
-            (
-                ACTIVATION_WRITES_V1_CAPABILITY.to_string(),
-                "true".to_string(),
-            ),
-            (
-                META_ACTIVATIONS_RECORDED.to_string(),
-                ACTIVATIONS_RECORDED_NONE.to_string(),
-            ),
-        ]);
-        assert!(assignment_has_nothing_recorded(&metadata));
-        assert_eq!(
-            job_uses_activation_writes(&metadata),
-            !activation_writes_disabled()
-        );
-        metadata.remove(META_ACTIVATIONS_RECORDED);
-        assert!(!job_uses_activation_writes(&metadata));
-        metadata.insert(
+        let mut metadata = HashMap::from([(
             META_ACTIVATIONS_RECORDED.to_string(),
             ACTIVATIONS_RECORDED_NONE.to_string(),
+        )]);
+        assert!(assignment_has_nothing_recorded(&metadata));
+        metadata.insert(META_ACTIVATIONS_RECORDED.to_string(), "some".to_string());
+        assert!(!assignment_has_nothing_recorded(&metadata));
+        metadata.remove(META_ACTIVATIONS_RECORDED);
+        assert!(!assignment_has_nothing_recorded(&metadata));
+    }
+
+    /// Answers the first call `RETRY` and holds every call carrying
+    /// `run-b` until released; answers the rest `WRITTEN`.
+    struct HoldsRunB {
+        calls: Mutex<usize>,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl ActivationWriteTransport for HoldsRunB {
+        async fn write_activations(
+            &self,
+            request: WriteActivationsRequest,
+        ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls - 1
+            };
+            if call == 0 {
+                return Ok(answer_all(&request, |_, _| ActivationWriteOutcome::Retry));
+            }
+            if request.runs.iter().any(|run| run.run_id == "run-b") {
+                let _permit = self.release.acquire().await.unwrap();
+            }
+            Ok(written(&request))
+        }
+    }
+
+    /// Run A's write is to go again, but run B's call holds the only call
+    /// slot past the end of A's wait. The driver waits for B's call to end;
+    /// it doesn't go round its loop finding A's wait over again and again.
+    /// Real time, not paused: under paused time a spinning driver would
+    /// look the same as a waiting one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_waiting_for_a_call_slot_does_not_spin() {
+        let transport = Arc::new(HoldsRunB {
+            calls: Mutex::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let queue = ActivationWriteQueue::with_config(
+            transport.clone(),
+            ActivationWriteQueueConfig {
+                max_calls_in_flight: 1,
+                backoff_per_send: Duration::from_millis(40),
+                ..Default::default()
+            },
         );
-        metadata.remove(ACTIVATION_WRITES_V1_CAPABILITY);
-        assert!(!job_uses_activation_writes(&metadata));
+        let calls = || *transport.calls.lock().unwrap();
+        let a = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.submit(scope("run-a"), step("a/1")).await }
+        });
+        while calls() < 1 {
+            tokio::task::yield_now().await;
+        }
+        let b = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.submit(scope("run-b"), step("b/1")).await }
+        });
+        while calls() < 2 {
+            tokio::task::yield_now().await;
+        }
+        // A's wait, at most 60 ms, is over while B holds the slot.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let before = queue.turns.load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let turns = queue.turns.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(calls(), 2, "A waited for the slot");
+        transport.release.add_permits(10);
+        assert_eq!(
+            outcome_of(&a.await.unwrap().unwrap()),
+            ActivationWriteOutcome::Written
+        );
+        assert_eq!(
+            outcome_of(&b.await.unwrap().unwrap()),
+            ActivationWriteOutcome::Written
+        );
+        assert!(
+            turns <= 2,
+            "the driver went round {turns} times in 300 ms while waiting for a slot"
+        );
     }
 
     #[test]
-    fn only_ordinary_rerun_safe_steps_are_written() {
-        let mut begin = step("a/1").begin.unwrap();
-        assert!(step_write_eligible(&begin));
-        begin.recovery_policy = ActivationRecoveryPolicy::UnknownOutcome as i32;
-        assert!(!step_write_eligible(&begin));
-        begin.recovery_policy = ActivationRecoveryPolicy::IdempotentRetry as i32;
-        begin.kind = ActivationKind::Tool as i32;
-        assert!(!step_write_eligible(&begin));
-        begin.kind = ActivationKind::Step as i32;
-        begin.requires_confirmation = true;
-        assert!(!step_write_eligible(&begin));
+    fn a_resend_waits_between_half_and_one_and_a_half_times_its_sends() {
+        let per_send = Duration::from_millis(100);
+        for sent in [0, 1, 3] {
+            let base = per_send * sent.max(1);
+            let waits: Vec<Duration> = (0..2000).map(|_| resend_wait(per_send, sent)).collect();
+            let (low, high) = (base / 2, base * 3 / 2);
+            assert!(
+                waits.iter().all(|wait| *wait >= low && *wait <= high),
+                "every wait for {sent} sends lies in {low:?}..={high:?}"
+            );
+            // Spread across the range, so runs that failed together don't
+            // come back together.
+            assert!(waits.iter().any(|wait| *wait < base * 3 / 4));
+            assert!(waits.iter().any(|wait| *wait > base * 5 / 4));
+        }
+    }
+
+    /// Answers `RETRY` to the first `retries` calls, then `WRITTEN`, and
+    /// notes when each call came.
+    struct RetriesThenWrites {
+        retries: usize,
+        at: Mutex<Vec<std::time::Instant>>,
+    }
+
+    #[async_trait]
+    impl ActivationWriteTransport for RetriesThenWrites {
+        async fn write_activations(
+            &self,
+            request: WriteActivationsRequest,
+        ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+            let call = {
+                let mut at = self.at.lock().unwrap();
+                at.push(std::time::Instant::now());
+                at.len() - 1
+            };
+            Ok(answer_all(&request, |_, _| {
+                if call < self.retries {
+                    ActivationWriteOutcome::Retry
+                } else {
+                    ActivationWriteOutcome::Written
+                }
+            }))
+        }
+    }
+
+    /// The queue waits, in real time, at least half the wait per send times
+    /// the sends so far before each resend, and not unboundedly longer.
+    #[tokio::test]
+    async fn a_resend_waits_in_real_time_for_its_jittered_backoff() {
+        let transport = Arc::new(RetriesThenWrites {
+            retries: 2,
+            at: Mutex::new(Vec::new()),
+        });
+        let per_send = Duration::from_millis(40);
+        let queue = ActivationWriteQueue::with_config(
+            transport.clone(),
+            ActivationWriteQueueConfig {
+                backoff_per_send: per_send,
+                ..Default::default()
+            },
+        );
+        let reply = queue.submit(scope("run-a"), step("a/1")).await.unwrap();
+        assert_eq!(outcome_of(&reply), ActivationWriteOutcome::Written);
+        let at = transport.at.lock().unwrap().clone();
+        assert_eq!(at.len(), 3);
+        for (sends, gap) in [(1u32, at[1] - at[0]), (2, at[2] - at[1])] {
+            let base = per_send * sends;
+            assert!(
+                gap >= base / 2,
+                "resend {sends} waited {gap:?}, under {:?}",
+                base / 2
+            );
+            // Generous, so a slow CI machine doesn't fail it; a wait that
+            // ignored its bound would be far over.
+            assert!(
+                gap < base * 3 / 2 + Duration::from_secs(1),
+                "resend {sends} waited {gap:?}"
+            );
+        }
+    }
+
+    /// `NOT_ATTEMPTED` means the runtime tried nothing, so a write that only
+    /// ever got it falls back saying nothing was written.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_only_ever_not_attempted_falls_back_saying_nothing_was_written() {
+        let transport = FakeTransport::new(|call, request| {
+            Ok(answer_all(request, |_, index| match (call, index) {
+                (0, 0) => ActivationWriteOutcome::Written,
+                (0, _) => ActivationWriteOutcome::NotAttempted,
+                _ => ActivationWriteOutcome::Unsupported,
+            }))
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let (first, second) = tokio::join!(
+            queue.submit(scope("run-a"), step("a/1")),
+            queue.submit(scope("run-a"), step("a/2")),
+        );
+        assert_eq!(outcome_of(&first.unwrap()), ActivationWriteOutcome::Written);
+        assert_eq!(fallback(&second.unwrap()), Some(false));
+        let calls: Vec<Vec<String>> = transport.calls().iter().map(call_keys).collect();
+        assert_eq!(calls, [vec!["a/1", "a/2"], vec!["a/2"]]);
+    }
+
+    /// Panics in its first call, which stops the queue's driver.
+    struct PanicsOnCall;
+
+    #[async_trait]
+    impl ActivationWriteTransport for PanicsOnCall {
+        async fn write_activations(
+            &self,
+            _: WriteActivationsRequest,
+        ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+            panic!("the transport broke");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_queue_names_the_run_and_step_and_whether_it_may_have_landed() {
+        let queue = ActivationWriteQueue::new(Arc::new(PanicsOnCall));
+        // Taken, then the driver stopped mid-call: it may have landed.
+        let error = queue
+            .submit(scope("run-a"), step("a/1"))
+            .await
+            .expect_err("the driver stopped");
+        assert_eq!(error.code(), ErrorCode::UnknownOutcome);
+        let message = error.to_string();
+        for part in ["run-a", "`a/1`", "may have been written: yes"] {
+            assert!(message.contains(part), "{part:?} missing from {message:?}");
+        }
+        // Not taken at all: nothing was sent.
+        let error = queue
+            .submit(scope("run-b"), step("b/1"))
+            .await
+            .expect_err("the driver is gone");
+        assert_eq!(error.code(), ErrorCode::UnknownOutcome);
+        let message = error.to_string();
+        for part in ["run-b", "`b/1`", "may have been written: no"] {
+            assert!(message.contains(part), "{part:?} missing from {message:?}");
+        }
+        let SdkError::Activation { attempt, .. } = error else {
+            panic!("an activation error");
+        };
+        assert_eq!(attempt, Some(1));
+    }
+
+    /// One log event and its fields, values as they print.
+    #[derive(Debug, Clone)]
+    struct Logged {
+        level: tracing::Level,
+        fields: Vec<(String, String)>,
+    }
+
+    impl Logged {
+        fn field(&self, name: &str) -> Vec<&str> {
+            self.fields
+                .iter()
+                .filter(|(field, _)| field == name)
+                .map(|(_, value)| value.as_str())
+                .collect()
+        }
+    }
+
+    struct CaptureLogs(Arc<Mutex<Vec<Logged>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(Vec<(String, String)>);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.push((field.name().to_string(), value.to_string()));
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0
+                        .push((field.name().to_string(), format!("{value:?}")));
+                }
+            }
+            let mut fields = Fields(Vec::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(Logged {
+                level: *event.metadata().level(),
+                fields: fields.0,
+            });
+        }
+    }
+
+    /// Capture this thread's log events. The test runtime is single
+    /// threaded, so the driver's events are captured too.
+    fn capture_logs() -> (Arc<Mutex<Vec<Logged>>>, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let logged = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(CaptureLogs(logged.clone())),
+        );
+        (logged, guard)
+    }
+
+    #[tokio::test]
+    async fn turning_writes_off_warns_once_with_the_runtimes_reason() {
+        let (logged, _guard) = capture_logs();
+        let transport = FakeTransport::new(|_, request| {
+            let mut response = answer_all(request, |_, _| ActivationWriteOutcome::Unsupported);
+            for result in response.runs.iter_mut().flat_map(|run| &mut run.writes) {
+                result.message = "this owner has no step writes".into();
+            }
+            Ok(response)
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        queue.submit(scope("run-a"), step("a/1")).await.unwrap();
+        queue.submit(scope("run-b"), step("b/1")).await.unwrap();
+        let warnings: Vec<Logged> = logged
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .cloned()
+            .collect();
+        assert_eq!(warnings.len(), 1, "one warning per session: {warnings:?}");
+        let warning = &warnings[0];
+        assert_eq!(warning.field("trigger"), ["UNSUPPORTED"]);
+        assert_eq!(
+            warning.field("runtime_message"),
+            ["this owner has no step writes"]
+        );
+        assert_eq!(warning.field("worker_session_id"), ["session-1"]);
+        assert_eq!(warning.field("run_id"), ["run-a"]);
+        // The runtime's reason doesn't take the place of the event's text.
+        let message = warning.field("message");
+        assert_eq!(message.len(), 1, "one message field: {message:?}");
+        assert!(message[0].starts_with("the runtime does not take step writes"));
+    }
+
+    #[tokio::test]
+    async fn a_runtime_without_the_rpc_warns_with_its_trigger() {
+        let (logged, _guard) = capture_logs();
+        let queue = ActivationWriteQueue::new(FakeTransport::new(|_, _| Err(unimplemented())));
+        queue.submit(scope("run-a"), step("a/1")).await.unwrap();
+        let warnings: Vec<Logged> = logged
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .cloned()
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].field("trigger"), ["UNIMPLEMENTED"]);
+        assert_eq!(
+            warnings[0].field("runtime_message"),
+            ["unknown method WriteActivations"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decided_write_is_logged_at_info_with_the_decision() {
+        let (logged, _guard) = capture_logs();
+        let transport = FakeTransport::new(|_, request| {
+            let mut response = answer_all(request, |_, _| ActivationWriteOutcome::Decided);
+            for result in response.runs.iter_mut().flat_map(|run| &mut run.writes) {
+                result.decision = Some(BeginActivationResponse {
+                    outcome: BeginActivationOutcome::Wait as i32,
+                    ..Default::default()
+                });
+            }
+            Ok(response)
+        });
+        let queue = ActivationWriteQueue::new(transport);
+        let reply = queue.submit(scope("run-a"), step("a/1")).await.unwrap();
+        assert_eq!(outcome_of(&reply), ActivationWriteOutcome::Decided);
+        let events = logged.lock().unwrap().clone();
+        let decided: Vec<&Logged> = events
+            .iter()
+            .filter(|event| !event.field("decision").is_empty())
+            .collect();
+        assert_eq!(decided.len(), 1, "{events:?}");
+        let event = decided[0];
+        assert_eq!(event.level, tracing::Level::INFO);
+        assert_eq!(event.field("run_id"), ["run-a"]);
+        assert_eq!(event.field("stable_key"), ["a/1"]);
+        assert_eq!(event.field("attempt"), ["1"]);
+        assert_eq!(event.field("decision"), ["BEGIN_ACTIVATION_OUTCOME_WAIT"]);
+        assert!(events
+            .iter()
+            .all(|event| event.level != tracing::Level::WARN));
     }
 }
