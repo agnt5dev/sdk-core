@@ -1117,6 +1117,7 @@ fn stamp_negotiated_protocol_capabilities(
         crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
         crate::client::TOOL_POLICY_V1_CAPABILITY,
         crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY,
+        crate::client::ACTIVATION_WRITES_V1_CAPABILITY,
     ] {
         if negotiated(capability) {
             stamp_protocol_capability(runtime_message, capability);
@@ -8604,6 +8605,17 @@ mod tests {
             Some("true")
         );
         assert!(!metadata.contains_key("tool_policy_v1"));
+    }
+
+    #[test]
+    fn granted_activation_writes_are_stamped_on_dispatch() {
+        let metadata =
+            dispatch_metadata_after_stamping(&[crate::client::ACTIVATION_WRITES_V1_CAPABILITY]);
+        assert_eq!(
+            metadata.get("activation_writes_v1").map(String::as_str),
+            Some("true")
+        );
+        assert!(!dispatch_metadata_after_stamping(&[]).contains_key("activation_writes_v1"));
     }
 
     #[test]
