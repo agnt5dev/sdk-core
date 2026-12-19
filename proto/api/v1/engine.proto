@@ -56,7 +56,7 @@ service EngineService {
   // BeginActivation: the runtime writes the step's started record and its
   // outcome, the same records the classic calls write. Each run's writes are
   // decided and appended in order; runs are independent, and every write gets
-  // its own outcome. See docs/contracts/activation-writes-v1.md.
+  // its own outcome.
   rpc WriteActivations(WriteActivationsRequest) returns (WriteActivationsResponse);
 
   // EventStream accepts a stream of ephemeral events (tokens, progress, logs)
