@@ -1117,11 +1117,50 @@ fn stamp_negotiated_protocol_capabilities(
         crate::client::DURABLE_SUSPENSION_V1_CAPABILITY,
         crate::client::TOOL_POLICY_V1_CAPABILITY,
         crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY,
-        crate::client::ACTIVATION_WRITES_V1_CAPABILITY,
     ] {
         if negotiated(capability) {
             stamp_protocol_capability(runtime_message, capability);
         }
+    }
+}
+
+/// Set the step-write keys of a dispatch from this session and this
+/// assignment only.
+///
+/// `activations_recorded` and `activation_writes_v1` let a language SDK run a
+/// step's body before the runtime says whether the step is already done, so
+/// a key a caller put in the run's metadata must never turn that on. Both are
+/// removed and set again: the mark only when this assignment carried it, and
+/// the capability only when this session negotiated it, the dispatch is a
+/// durable activation one, and the run had nothing recorded.
+fn stamp_activation_writes_gate(
+    runtime_message: &mut RuntimeMessage,
+    negotiated: bool,
+    assignment_has_nothing_recorded: bool,
+) {
+    let Some(crate::pb::runtime_message::MessageData::DispatchComponent(request)) =
+        runtime_message.message_data.as_mut()
+    else {
+        return;
+    };
+    let metadata = &mut request.metadata;
+    metadata.remove(crate::activation_writes::META_ACTIVATIONS_RECORDED);
+    metadata.remove(crate::client::ACTIVATION_WRITES_V1_CAPABILITY);
+    if !assignment_has_nothing_recorded {
+        return;
+    }
+    metadata.insert(
+        crate::activation_writes::META_ACTIVATIONS_RECORDED.to_string(),
+        crate::activation_writes::ACTIVATIONS_RECORDED_NONE.to_string(),
+    );
+    let durable = metadata
+        .get(crate::client::DURABLE_ACTIVATION_V1_CAPABILITY)
+        .is_some_and(|value| value == "true");
+    if negotiated && durable {
+        metadata.insert(
+            crate::client::ACTIVATION_WRITES_V1_CAPABILITY.to_string(),
+            "true".to_string(),
+        );
     }
 }
 
@@ -3387,6 +3426,10 @@ where
                 // panics or is cancelled.
                 let _busy = InFlightGuard::enter(&ctx.busy_slots);
                 let running = InFlightGuard::enter(&ctx.running_slots);
+                // The runtime's "nothing recorded" mark, read from this
+                // assignment before the job becomes a dispatch.
+                let assignment_has_nothing_recorded =
+                    crate::activation_writes::assignment_has_nothing_recorded(&job.metadata);
                 let (
                     mut runtime_message,
                     is_streaming,
@@ -3435,6 +3478,13 @@ where
                 stamp_negotiated_protocol_capabilities(&mut runtime_message, |capability| {
                     client.negotiated_protocol_capability(capability)
                 });
+                stamp_activation_writes_gate(
+                    &mut runtime_message,
+                    client.negotiated_protocol_capability(
+                        crate::client::ACTIVATION_WRITES_V1_CAPABILITY,
+                    ),
+                    assignment_has_nothing_recorded,
+                );
                 // Hold this run's queued lifecycle events so CompleteJob can
                 // carry them. Streaming runs keep per-event delivery so SSE
                 // viewers see boundaries live.
@@ -6180,6 +6230,9 @@ impl Worker {
                                 &mut runtime_message,
                                 |capability| client.negotiated_protocol_capability(capability),
                             );
+                            // A pushed dispatch has no assignment, so no mark:
+                            // its steps use the classic calls.
+                            stamp_activation_writes_gate(&mut runtime_message, false, false);
 
                             stamp_execution_authority_metadata(
                                 &mut runtime_message,
@@ -7732,7 +7785,7 @@ mod tests {
         polled_job_completion_from_service_message, polled_job_suspension_request,
         record_groups_by_run, require_engine_endpoint, resolve_engine_endpoint,
         retryable_uncommitted_records_in_reverse, runtime_message_from_job_assignment,
-        stamp_activation_dispatch_metadata, stamp_dispatch_mode,
+        stamp_activation_dispatch_metadata, stamp_activation_writes_gate, stamp_dispatch_mode,
         stamp_execution_authority_metadata, stamp_negotiated_protocol_capabilities,
         stamp_protocol_capability, take_correlation_ids, try_retire_parked_slot,
         uncommitted_records_in_reverse, valid_activation_artifact_sha256,
@@ -8607,15 +8660,85 @@ mod tests {
         assert!(!metadata.contains_key("tool_policy_v1"));
     }
 
+    fn dispatch_metadata_after_writes_gate(
+        incoming: &[(&str, &str)],
+        negotiated: bool,
+        assignment_has_nothing_recorded: bool,
+    ) -> HashMap<String, String> {
+        let mut message = crate::pb::RuntimeMessage {
+            message_data: Some(runtime_message::MessageData::DispatchComponent(
+                crate::pb::DispatchComponentRequest {
+                    metadata: incoming
+                        .iter()
+                        .map(|(key, value)| (key.to_string(), value.to_string()))
+                        .collect(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        stamp_activation_writes_gate(&mut message, negotiated, assignment_has_nothing_recorded);
+        let Some(runtime_message::MessageData::DispatchComponent(request)) = message.message_data
+        else {
+            panic!("dispatch request");
+        };
+        request.metadata
+    }
+
     #[test]
-    fn granted_activation_writes_are_stamped_on_dispatch() {
-        let metadata =
-            dispatch_metadata_after_stamping(&[crate::client::ACTIVATION_WRITES_V1_CAPABILITY]);
+    fn step_writes_are_stamped_only_for_this_session_and_assignment() {
+        let durable = [("durable_activation_v1", "true")];
+        let gated = |negotiated, marked| {
+            let metadata = dispatch_metadata_after_writes_gate(&durable, negotiated, marked);
+            (
+                metadata.get("activation_writes_v1").cloned(),
+                metadata.get("activations_recorded").cloned(),
+            )
+        };
         assert_eq!(
-            metadata.get("activation_writes_v1").map(String::as_str),
-            Some("true")
+            gated(true, true),
+            (Some("true".into()), Some("none".into()))
         );
-        assert!(!dispatch_metadata_after_stamping(&[]).contains_key("activation_writes_v1"));
+        assert_eq!(gated(false, true), (None, Some("none".into())));
+        assert_eq!(gated(true, false), (None, None));
+
+        // Without durable activation there is nothing to write.
+        let metadata = dispatch_metadata_after_writes_gate(&[], true, true);
+        assert!(!metadata.contains_key("activation_writes_v1"));
+    }
+
+    #[test]
+    fn step_write_keys_in_run_metadata_are_stripped() {
+        // A caller that put either key in a run's metadata must not send a
+        // run down the one-write path: neither this session nor this
+        // assignment said so.
+        let metadata = dispatch_metadata_after_writes_gate(
+            &[
+                ("durable_activation_v1", "true"),
+                ("activation_writes_v1", "true"),
+                ("activations_recorded", "none"),
+            ],
+            false,
+            false,
+        );
+        assert!(!metadata.contains_key("activation_writes_v1"));
+        assert!(!metadata.contains_key("activations_recorded"));
+        // A negotiated session still needs this assignment's mark.
+        let metadata = dispatch_metadata_after_writes_gate(
+            &[
+                ("durable_activation_v1", "true"),
+                ("activations_recorded", "none"),
+            ],
+            true,
+            false,
+        );
+        assert!(!metadata.contains_key("activation_writes_v1"));
+        assert!(!metadata.contains_key("activations_recorded"));
+        // And the capability is not one stamped with the others.
+        assert!(!dispatch_metadata_after_stamping(&[
+            crate::client::ACTIVATION_WRITES_V1_CAPABILITY
+        ])
+        .contains_key("activation_writes_v1"));
     }
 
     #[test]

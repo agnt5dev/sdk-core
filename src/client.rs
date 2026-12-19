@@ -1613,6 +1613,29 @@ pub struct EngineClient {
     endpoint: String,
 }
 
+/// One `WriteActivations` attempt on a connection taken from an
+/// [`EngineClient`]'s pool.
+pub(crate) struct WriteActivationsCaller {
+    client: EngineServiceClient<AuthenticatedChannel>,
+}
+
+impl WriteActivationsCaller {
+    pub(crate) async fn call(
+        mut self,
+        request: WriteActivationsRequest,
+    ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+        let run_id = request
+            .runs
+            .first()
+            .map(|run| run.run_id.clone())
+            .unwrap_or_default();
+        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "write");
+        let result = self.client.write_activations(request).await;
+        timer.outcome(if result.is_ok() { "success" } else { "error" });
+        result.map(tonic::Response::into_inner)
+    }
+}
+
 impl EngineClient {
     /// Connect to the engine at the given endpoint with a pool of connections.
     pub async fn connect(endpoint: &str) -> Result<Self> {
@@ -1815,59 +1838,6 @@ impl EngineClient {
         unreachable!("activation retry loop always returns")
     }
 
-    /// Record ordinary steps for many runs in one `WriteActivations` call.
-    /// Transient transport statuses are retried with the exact request, as
-    /// the other activation calls are; every other status, `UNIMPLEMENTED`
-    /// from a runtime without the RPC included, comes back to the caller.
-    pub async fn write_activations(
-        &mut self,
-        request: WriteActivationsRequest,
-    ) -> Result<WriteActivationsResponse> {
-        self.write_activations_status(request)
-            .await
-            .map_err(|status| activation_status("WriteActivations", status))
-    }
-
-    /// [`Self::write_activations`] with the final gRPC status kept, so a
-    /// caller can tell a runtime that doesn't serve the RPC from one that
-    /// refused it.
-    pub async fn write_activations_status(
-        &mut self,
-        request: WriteActivationsRequest,
-    ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
-        let run_id = request
-            .runs
-            .first()
-            .map(|run| run.run_id.clone())
-            .unwrap_or_default();
-        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "write");
-        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
-            let client = self
-                .next_client()
-                .await
-                .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
-            match client.write_activations(request.clone()).await {
-                Ok(response) => {
-                    timer.outcome("success");
-                    return Ok(response.into_inner());
-                }
-                Err(status) if should_retry_activation_status(&status, attempt) => {
-                    debug!(
-                        attempt = attempt + 1,
-                        status = %status,
-                        "WriteActivations hit a transient gRPC status; retrying the exact request"
-                    );
-                    sleep_engine_retry(attempt).await;
-                }
-                Err(status) => {
-                    timer.outcome("error");
-                    return Err(status);
-                }
-            }
-        }
-        unreachable!("activation retry loop always returns")
-    }
-
     /// One `WriteActivations` attempt, with no retry. The step write queue
     /// retries itself, so it sees every attempt whose outcome is unknown: an
     /// attempt can write and lose its answer, and a retry inside this client
@@ -1876,19 +1846,21 @@ impl EngineClient {
         &mut self,
         request: WriteActivationsRequest,
     ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
-        let run_id = request
-            .runs
-            .first()
-            .map(|run| run.run_id.clone())
-            .unwrap_or_default();
-        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "write");
+        self.write_activations_caller().await?.call(request).await
+    }
+
+    /// A connection that sends one `WriteActivations` attempt without
+    /// borrowing this client, so the step write queue can hold the client
+    /// behind a lock and still have several calls in flight.
+    pub(crate) async fn write_activations_caller(
+        &mut self,
+    ) -> std::result::Result<WriteActivationsCaller, tonic::Status> {
         let client = self
             .next_client()
             .await
-            .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
-        let result = client.write_activations(request).await;
-        timer.outcome(if result.is_ok() { "success" } else { "error" });
-        result.map(tonic::Response::into_inner)
+            .map_err(|error| tonic::Status::unavailable(error.to_string()))?
+            .clone();
+        Ok(WriteActivationsCaller { client })
     }
 
     /// Atomically park one fenced activation and its parent run until a
