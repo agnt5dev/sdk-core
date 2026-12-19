@@ -434,6 +434,11 @@ impl Driver {
 
     fn settle(&mut self, taken: Vec<RunQueue>, response: WriteActivationsResponse) {
         let mut answers = response.runs.into_iter();
+        // Runs the runtime answered UNSUPPORTED. Writes turn off only once
+        // every run of the call is settled or queued again, so each run's
+        // unsettled writes are in place when the order is checked.
+        let mut stopped: Option<String> = None;
+        let mut unsupported_runs = Vec::new();
         for run in taken {
             let answer = answers
                 .next()
@@ -483,14 +488,12 @@ impl Driver {
                 }
             }
             if let Some(message) = unsupported {
-                self.stop_taking_writes(
-                    vec![RunQueue {
-                        scope: run.scope,
-                        writes: again,
-                        not_before: None,
-                    }],
-                    &message,
-                );
+                stopped.get_or_insert(message);
+                unsupported_runs.push(RunQueue {
+                    scope: run.scope,
+                    writes: again,
+                    not_before: None,
+                });
                 continue;
             }
             if !again.is_empty() {
@@ -500,6 +503,9 @@ impl Driver {
                     not_before: None,
                 });
             }
+        }
+        if let Some(message) = stopped {
+            self.stop_taking_writes(unsupported_runs, &message);
         }
     }
 
@@ -906,6 +912,65 @@ mod tests {
             ActivationWriteReply::Unsupported(_)
         ));
         assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+    }
+
+    /// One call: run B is answered `UNSUPPORTED` before run A's `RETRY`,
+    /// and A's second write waits behind the call size. That second write
+    /// must not go to the classic calls before A's first is settled.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_runs_retry_is_queued_before_writes_turn_off() {
+        let transport = FakeTransport::new(|call, request| {
+            if call == 0 {
+                Ok(answer_all(request, |run_id, _| {
+                    if run_id == "run-b" {
+                        ActivationWriteOutcome::Unsupported
+                    } else {
+                        ActivationWriteOutcome::Retry
+                    }
+                }))
+            } else {
+                Err(tonic::Status::unimplemented(
+                    "unknown method WriteActivations",
+                ))
+            }
+        });
+        let queue = ActivationWriteQueue::with_config(
+            transport.clone(),
+            ActivationWriteQueueConfig {
+                max_writes_per_call: 2,
+                max_attempts: 3,
+                ..Default::default()
+            },
+        );
+        let order = Mutex::new(Vec::new());
+        let submit = |run: &'static str, key: &'static str| {
+            let queue = queue.clone();
+            let order = &order;
+            async move {
+                let reply = queue.submit(scope(run), step(key)).await;
+                order.lock().unwrap().push(key);
+                reply
+            }
+        };
+        let (b1, a1, a2) = tokio::join!(
+            submit("run-b", "b/1"),
+            submit("run-a", "a/1"),
+            submit("run-a", "a/2"),
+        );
+        assert!(matches!(b1.unwrap(), ActivationWriteReply::Unsupported(_)));
+        assert_eq!(
+            a1.expect_err("a/1 may have been written").code(),
+            ErrorCode::UnknownOutcome
+        );
+        assert!(matches!(a2.unwrap(), ActivationWriteReply::Unsupported(_)));
+        let order = order.lock().unwrap();
+        let position = |key| order.iter().position(|done| *done == key).unwrap();
+        assert!(position("a/1") < position("a/2"), "order: {order:?}");
+        assert_eq!(
+            transport.calls()[0].runs.len(),
+            2,
+            "b/1 and a/1 in the first call"
+        );
     }
 
     /// An attempt that failed without an answer may have written; the next
