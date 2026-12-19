@@ -662,6 +662,10 @@ impl Driver {
                 pending.unsupported(message);
             }
         }
+        // Runs left with nothing to send would keep the driver alive after
+        // every queue handle is gone.
+        self.runs
+            .retain(|run| run.in_flight || !run.writes.is_empty());
     }
 }
 
