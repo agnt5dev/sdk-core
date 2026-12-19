@@ -13,11 +13,13 @@ use serde_json::{Map, Value};
 
 use crate::error::{Result as SdkResult, SdkError};
 
+use super::decisions::{self, DecisionRequest, DecisionResponse};
 use super::http;
 use super::interface::{
-    generate as generate_via_model, stream as stream_via_model, BuiltInTool, ContentBlockType,
-    GenerateRequest, GenerateResponse, LanguageModel, Modality, ReasoningEffort, ResponseFormat,
-    StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolCall,
+    decide as decide_via_model, generate as generate_via_model, stream as stream_via_model,
+    BuiltInTool, ContentBlockType, GenerateRequest, GenerateResponse, LanguageModel, Modality,
+    ReasoningEffort, ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TokenUsage,
+    ToolCall,
 };
 use super::key_source::{self, Route};
 use super::media::{default_filename, prepare_media, ContentPart, MediaKind, MediaProvider};
@@ -25,6 +27,9 @@ use super::telemetry;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_RESPONSES_PATH: &str = "responses";
+/// OpenAI's Decisions API, under the same base URL as Responses, so a proxy
+/// or the credential broker set as the base URL serves it too.
+const DECISIONS_PATH: &str = "decisions";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600); // 10 minutes to match official OpenAI SDK
 const DEFAULT_MODEL_PREFIX: &str = "openai";
 
@@ -152,8 +157,12 @@ impl OpenAiProvider {
     }
 
     fn request(&self, api_key: &str) -> reqwest::RequestBuilder {
+        self.post(api_key, &self.config.responses_path)
+    }
+
+    fn post(&self, api_key: &str, path: &str) -> reqwest::RequestBuilder {
         let base = self.config.base_url.trim_end_matches('/');
-        let path = self.config.responses_path.trim_start_matches('/');
+        let path = path.trim_start_matches('/');
         let url = format!("{base}/{path}");
 
         let mut builder = self
@@ -220,6 +229,12 @@ impl OpenAiProvider {
 
     pub async fn stream(&self, request: StreamRequest) -> SdkResult<StreamHandle> {
         stream_via_model(self, request).await
+    }
+
+    /// Asks the request's questions through OpenAI's Decisions API.
+    /// Experimental.
+    pub async fn decide(&self, request: DecisionRequest) -> SdkResult<DecisionResponse> {
+        decide_via_model(self, request).await
     }
 }
 
@@ -1277,6 +1292,29 @@ fn validate_request(request: &GenerateRequest) -> SdkResult<()> {
 
 #[async_trait]
 impl LanguageModel for OpenAiProvider {
+    async fn decide(&self, request: DecisionRequest) -> SdkResult<DecisionResponse> {
+        // Request checks belong here, before the key is resolved, so a
+        // request that breaks a rule never reaches the provider.
+        let model = self.normalize_model(&request.model)?;
+        let payload = decisions::openai_request_body(&request, &model);
+
+        let api_key = key_source::resolve(&self.config.api_key).await?;
+        // Retries on 408, 429 and 5xx happen inside this one call, so a
+        // durable caller sees a single attempt.
+        let response = http::send_with_retry(
+            || self.post(&api_key, DECISIONS_PATH).json(&payload),
+            &self.config.retry_config,
+            "openai",
+            request.timeout,
+        )
+        .await?;
+        let body = response
+            .text()
+            .await
+            .map_err(|err| http::classify_reqwest_error(err, "openai"))?;
+        decisions::read_openai_response(&request, &body)
+    }
+
     async fn generate(&self, request: GenerateRequest) -> SdkResult<GenerateResponse> {
         // Create OpenTelemetry span for this LLM call as child of the current execution span
         // request.otel_context is populated by the Python SDK with the current span context
@@ -2165,5 +2203,204 @@ mod tests {
 
         let result = provider.normalize_model("");
         assert!(result.is_err());
+    }
+}
+
+/// `decide` against a local stub: what it posts, what it reads back, and
+/// how provider errors and retries come out.
+#[cfg(test)]
+mod decide_tests {
+    use std::time::Duration;
+
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::{OpenAiConfig, OpenAiProvider};
+    use crate::error::SdkError;
+    use crate::lm::decisions::fixture;
+    use crate::lm::http::RetryConfig;
+    use crate::lm::key_source::{test_token, BROKER_KEY};
+
+    /// One request as the stub saw it.
+    struct Seen {
+        request_line: String,
+        headers: Vec<String>,
+        body: Value,
+    }
+
+    /// Serves one reply per request, in order, and hands back what it got.
+    async fn stub(replies: Vec<(u16, String)>) -> (String, tokio::task::JoinHandle<Vec<Seen>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let head_end = loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                while raw.len() < head_end + length {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let mut lines = head.lines();
+                seen.push(Seen {
+                    request_line: lines.next().unwrap_or_default().to_string(),
+                    headers: lines.map(str::to_string).collect(),
+                    body: serde_json::from_slice(&raw[head_end..head_end + length]).unwrap(),
+                });
+                let reply = format!(
+                    "HTTP/1.1 {status} Stub\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (base, server)
+    }
+
+    fn provider(base: &str, key: &str) -> OpenAiProvider {
+        let mut config = OpenAiConfig::new(key).with_base_url(format!("{base}/v1"));
+        config.retry_config = RetryConfig {
+            max_retries: 2,
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+            jitter_factor: 0.0,
+        };
+        OpenAiProvider::new(config).unwrap()
+    }
+
+    fn has_header(seen: &Seen, header: &str) -> bool {
+        seen.headers
+            .iter()
+            .any(|line| line.eq_ignore_ascii_case(header))
+    }
+
+    #[tokio::test]
+    async fn decide_posts_the_fixture_body_and_reads_the_recorded_answer() {
+        let fixture = fixture::load();
+        for case in fixture::cases(&fixture, "responses") {
+            let name = case["name"].as_str().unwrap();
+            let request_case = case["request"].as_str().unwrap();
+            let (base, server) = stub(vec![(200, case["openai"].to_string())]).await;
+
+            let response = provider(&base, "sk-test")
+                .decide(fixture::request(&fixture, request_case))
+                .await
+                .unwrap_or_else(|err| panic!("response case {name}: {err}"));
+            assert_eq!(
+                response.to_recorded(),
+                case["expect"],
+                "response case {name}"
+            );
+
+            let seen = server.await.unwrap();
+            assert_eq!(seen.len(), 1, "response case {name}");
+            assert!(
+                seen[0].request_line.starts_with("POST /v1/decisions "),
+                "{}",
+                seen[0].request_line
+            );
+            assert!(has_header(&seen[0], "authorization: Bearer sk-test"));
+            let sent = fixture::cases(&fixture, "requests")
+                .iter()
+                .find(|r| r["name"] == request_case)
+                .unwrap();
+            assert_eq!(seen[0].body, sent["openai"], "response case {name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_keeps_its_status_and_is_not_retried() {
+        let fixture = fixture::load();
+        for case in fixture::cases(&fixture, "provider_errors") {
+            let name = case["name"].as_str().unwrap();
+            let status = case["status"].as_u64().unwrap() as u16;
+            let (base, server) = stub(vec![(status, case["openai"].to_string())]).await;
+
+            let err = provider(&base, "sk-test")
+                .decide(fixture::request(&fixture, "text"))
+                .await
+                .expect_err(name);
+            match &err {
+                SdkError::LmApiError { status, .. } => {
+                    assert_eq!(u64::from(*status), case["expect_error"]["status"], "{name}")
+                }
+                other => panic!("{name}: expected LmApiError, got {other:?}"),
+            }
+            assert_eq!(
+                Value::Bool(err.is_retryable()),
+                case["expect_error"]["retryable"],
+                "{name}"
+            );
+            // The stub serves one reply: a retry would have found no one
+            // listening and failed differently.
+            assert_eq!(server.await.unwrap().len(), 1, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_429_then_an_answer_is_one_call() {
+        let fixture = fixture::load();
+        let ok = fixture::cases(&fixture, "responses")[0]["openai"].to_string();
+        let limited = r#"{"error":{"message":"slow down","type":"rate_limit_error"}}"#;
+        let (base, server) = stub(vec![(429, limited.to_string()), (200, ok)]).await;
+
+        let response = provider(&base, "sk-test")
+            .decide(fixture::request(&fixture, "text"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.to_recorded(),
+            fixture::cases(&fixture, "responses")[0]["expect"]
+        );
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_brokered_worker_sends_its_token_to_the_brokers_decisions_path() {
+        const WORKER_TOKEN: &str = "worker-credentials-jwt";
+        test_token::set(WORKER_TOKEN);
+        let fixture = fixture::load();
+        let ok = fixture::cases(&fixture, "responses")[0]["openai"].to_string();
+        let (base, server) = stub(vec![(200, ok)]).await;
+
+        let mut config = OpenAiConfig::new(BROKER_KEY).with_base_url(format!("{base}/c/openai/v1"));
+        config.retry_config = RetryConfig::disabled();
+        OpenAiProvider::new(config)
+            .unwrap()
+            .decide(fixture::request(&fixture, "text"))
+            .await
+            .unwrap();
+
+        let seen = server.await.unwrap();
+        assert!(
+            seen[0]
+                .request_line
+                .starts_with("POST /c/openai/v1/decisions "),
+            "{}",
+            seen[0].request_line
+        );
+        assert!(has_header(
+            &seen[0],
+            &format!("authorization: Bearer {WORKER_TOKEN}")
+        ));
+        assert!(!seen[0].headers.iter().any(|h| h.contains(BROKER_KEY)));
     }
 }
