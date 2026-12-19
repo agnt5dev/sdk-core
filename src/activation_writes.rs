@@ -166,6 +166,9 @@ struct Submission {
 pub struct ActivationWriteQueue {
     sender: mpsc::UnboundedSender<Submission>,
     unsupported: Arc<AtomicBool>,
+    /// Writes are off and none an earlier call may have written is left, so
+    /// a submission can be answered `Unsupported` without the driver.
+    drained: Arc<AtomicBool>,
 }
 
 impl ActivationWriteQueue {
@@ -180,24 +183,30 @@ impl ActivationWriteQueue {
     ) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         let unsupported = Arc::new(AtomicBool::new(false));
+        let drained = Arc::new(AtomicBool::new(false));
         tokio::spawn(
             Driver {
                 transport,
                 config,
                 receiver,
                 unsupported: unsupported.clone(),
+                drained: drained.clone(),
                 runs: Vec::new(),
+                held: Vec::new(),
+                stop_message: String::new(),
             }
             .run(),
         );
         Self {
             sender,
             unsupported,
+            drained,
         }
     }
 
     /// Whether the runtime said it doesn't take step writes. Once it has,
-    /// every submission answers `Unsupported` without a call.
+    /// every submission answers `Unsupported` without a call, after any
+    /// earlier write of its run that may have been written is settled.
     pub fn is_unsupported(&self) -> bool {
         self.unsupported.load(Ordering::Acquire)
     }
@@ -209,7 +218,7 @@ impl ActivationWriteQueue {
         scope: RunWriteScope,
         write: ActivationWrite,
     ) -> Result<ActivationWriteReply> {
-        if self.is_unsupported() {
+        if self.drained.load(Ordering::Acquire) {
             return Ok(ActivationWriteReply::Unsupported(
                 "the runtime does not take activation writes".to_string(),
             ));
@@ -268,8 +277,14 @@ struct Driver {
     config: ActivationWriteQueueConfig,
     receiver: mpsc::UnboundedReceiver<Submission>,
     unsupported: Arc<AtomicBool>,
+    drained: Arc<AtomicBool>,
     /// Runs with writes waiting, in the order they first had one.
     runs: Vec<RunQueue>,
+    /// Submissions made after writes turned off, to a run with a write a
+    /// call may have written. Each is answered `Unsupported` once that run
+    /// has nothing left to send, so the classic calls can't overtake it.
+    held: Vec<(RunWriteScope, oneshot::Sender<Result<ActivationWriteReply>>)>,
+    stop_message: String,
 }
 
 impl Driver {
@@ -309,14 +324,39 @@ impl Driver {
                 continue;
             }
             self.send_one_call(now).await;
+            self.release_held();
+        }
+    }
+
+    /// Answer the held submissions whose run has nothing left to send.
+    fn release_held(&mut self) {
+        if !self.unsupported.load(Ordering::Acquire) {
+            return;
+        }
+        let runs = &self.runs;
+        let (waiting, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(scope, _)| runs.iter().any(|run| run.scope == *scope));
+        self.held = waiting;
+        for (_, reply) in ready {
+            let _ = reply.send(Ok(ActivationWriteReply::Unsupported(
+                self.stop_message.clone(),
+            )));
+        }
+        if self.runs.is_empty() && self.held.is_empty() {
+            self.drained.store(true, Ordering::Release);
         }
     }
 
     fn accept(&mut self, submission: Submission) {
         if self.unsupported.load(Ordering::Acquire) {
-            let _ = submission.reply.send(Ok(ActivationWriteReply::Unsupported(
-                "the runtime does not take activation writes".to_string(),
-            )));
+            if self.runs.iter().any(|run| run.scope == submission.scope) {
+                self.held.push((submission.scope, submission.reply));
+            } else {
+                let _ = submission.reply.send(Ok(ActivationWriteReply::Unsupported(
+                    self.stop_message.clone(),
+                )));
+            }
             return;
         }
         let pending = Pending {
@@ -569,7 +609,9 @@ impl Driver {
     /// same bytes until the runtime settles it or its attempts run out, and so
     /// does every later write of its run, to keep the run's order.
     fn stop_taking_writes(&mut self, taken: Vec<RunQueue>, message: &str) {
-        self.unsupported.store(true, Ordering::Release);
+        if !self.unsupported.swap(true, Ordering::AcqRel) {
+            self.stop_message = message.to_string();
+        }
         // A run split over the call and the queue is one run again here, its
         // sent writes first, so the order check sees all of it.
         let mut runs: Vec<RunQueue> = Vec::new();
@@ -599,11 +641,12 @@ impl Driver {
                 });
             }
         }
+        // Submissions made while the call was in flight go behind their
+        // run's retained writes, like any made from now on.
         while let Ok(submission) = self.receiver.try_recv() {
-            let _ = submission
-                .reply
-                .send(Ok(ActivationWriteReply::Unsupported(message.to_string())));
+            self.accept(submission);
         }
+        self.release_held();
     }
 }
 
@@ -971,6 +1014,109 @@ mod tests {
             2,
             "b/1 and a/1 in the first call"
         );
+    }
+
+    /// Holds the first call until released, so a test can submit while it
+    /// is in flight.
+    struct GatedTransport {
+        inner: Arc<FakeTransport>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl ActivationWriteTransport for GatedTransport {
+        async fn write_activations(
+            &self,
+            request: WriteActivationsRequest,
+        ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+            if self.inner.calls().is_empty() {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.write_activations(request).await
+        }
+    }
+
+    /// Run A's second write is submitted while its first is in flight; the
+    /// call answers A `RETRY` and B `UNSUPPORTED`. A's second write must not
+    /// go to the classic calls before its first is settled.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_submitted_during_the_call_waits_behind_its_run() {
+        let inner = FakeTransport::new(|call, request| {
+            if call == 0 {
+                Ok(answer_all(request, |run_id, _| {
+                    if run_id == "run-b" {
+                        ActivationWriteOutcome::Unsupported
+                    } else {
+                        ActivationWriteOutcome::Retry
+                    }
+                }))
+            } else {
+                Err(tonic::Status::unimplemented(
+                    "unknown method WriteActivations",
+                ))
+            }
+        });
+        let transport = Arc::new(GatedTransport {
+            inner: inner.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let queue = ActivationWriteQueue::with_config(
+            transport.clone(),
+            ActivationWriteQueueConfig {
+                max_attempts: 3,
+                ..Default::default()
+            },
+        );
+        let order = Mutex::new(Vec::new());
+        let submit = |run: &'static str, key: &'static str| {
+            let queue = queue.clone();
+            let order = &order;
+            async move {
+                let reply = queue.submit(scope(run), step(key)).await;
+                order.lock().unwrap().push(key);
+                reply
+            }
+        };
+        let late = async {
+            transport.entered.notified().await;
+            let mut second = Box::pin(submit("run-a", "a/2"));
+            tokio::select! {
+                biased;
+                reply = &mut second => reply,
+                // Polled after the submission is in the channel.
+                _ = async {
+                    transport.release.notify_one();
+                    std::future::pending::<()>().await
+                } => unreachable!(),
+            }
+        };
+        let (b1, a1, a2) = tokio::join!(submit("run-b", "b/1"), submit("run-a", "a/1"), late);
+        assert!(matches!(b1.unwrap(), ActivationWriteReply::Unsupported(_)));
+        assert_eq!(
+            a1.expect_err("a/1 may have been written").code(),
+            ErrorCode::UnknownOutcome
+        );
+        assert!(matches!(a2.unwrap(), ActivationWriteReply::Unsupported(_)));
+        {
+            let order = order.lock().unwrap();
+            let position = |key| order.iter().position(|done| *done == key).unwrap();
+            assert!(position("a/1") < position("a/2"), "order: {order:?}");
+        }
+        assert_eq!(
+            inner.calls()[0].runs.len(),
+            2,
+            "b/1 and a/1 in the first call"
+        );
+        // Nothing is left behind an unsettled write: answered without a call.
+        let calls = inner.calls().len();
+        assert!(matches!(
+            queue.submit(scope("run-a"), step("a/3")).await.unwrap(),
+            ActivationWriteReply::Unsupported(_)
+        ));
+        assert_eq!(inner.calls().len(), calls);
     }
 
     /// An attempt that failed without an answer may have written; the next
