@@ -55,8 +55,13 @@ pub struct DecisionRequest {
     /// Text evidence every question is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// JSON evidence every question is about, sent unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// JSON evidence every question is about, sent unchanged. `None` is no
+    /// JSON evidence; `Some(Value::Null)` is the JSON value null.
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub data: Option<Value>,
     /// Text that applies to every question, such as a short rubric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +69,16 @@ pub struct DecisionRequest {
     /// Per-request timeout, overriding the provider's.
     #[serde(skip)]
     pub timeout: Option<Duration>,
+}
+
+/// Reads a key that is present as `Some`, whatever its value. Serde alone
+/// reads an explicit null as `None`, which would drop null evidence. An
+/// absent key never gets here and stays `None`.
+fn present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl DecisionRequest {

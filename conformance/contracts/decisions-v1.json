@@ -451,6 +451,42 @@
           }
         ]
       }
+    },
+    {
+      "name": "json_null",
+      "about": "JSON null is evidence like any other JSON value: it is sent as input_json, not treated as absent. Not part of the recorded provider check.",
+      "decision": {
+        "model": "openai/gpt-6-luna",
+        "questions": [
+          {
+            "kind": "predicate",
+            "name": "has_data",
+            "question": "Does the evidence hold any data?"
+          }
+        ],
+        "data": null
+      },
+      "openai": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_json",
+                "data": null
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "has_data",
+            "instructions": "Does the evidence hold any data?"
+          }
+        ]
+      }
     }
   ],
   "responses": [
