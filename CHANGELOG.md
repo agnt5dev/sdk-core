@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `credential_broker::access()` gives a language SDK the credential broker's address and this worker's current credentials token, so it can send a request for a connected account through the broker. It doesn't read `AGNT5_MODEL_KEYS`. It returns `None` in a process that isn't a deployed AGNT5-hosted worker or isn't told of the broker, and an error while the token isn't available yet. `credential_broker::base_url()` gives the address alone. `BrokerAccess` leaves the token out of its debug output.
+
 ## 0.7.2 - 2026-12-18
 
 ### Added

@@ -214,9 +214,19 @@ pub(crate) async fn authorization(identity: HostedWorkloadIdentity) -> SharedBea
 }
 
 /// The token a hosted worker sends to the credential broker in place of a
-/// model provider's key. Empty until the workload broker first answers.
-pub(crate) async fn credentials(identity: HostedWorkloadIdentity) -> SharedBearer {
-    shared_token(&CREDENTIALS, identity, CREDENTIALS_AUDIENCE).await
+/// key, without its `Bearer` prefix. It is an error until the workload broker
+/// first answers.
+pub(crate) async fn credentials_token(identity: HostedWorkloadIdentity) -> Result<String> {
+    let shared = shared_token(&CREDENTIALS, identity, CREDENTIALS_AUDIENCE).await;
+    let value = shared.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let unavailable = || {
+        connection_error(
+            "the credential broker's token is not available yet: the workload broker has not answered",
+        )
+    };
+    let value = value.ok_or_else(unavailable)?;
+    let header = value.to_str().map_err(|_| unavailable())?;
+    Ok(header.strip_prefix("Bearer ").unwrap_or(header).to_string())
 }
 
 async fn shared_token(

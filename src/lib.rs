@@ -5,6 +5,7 @@ pub mod chat;
 pub mod client;
 pub mod context;
 pub mod core_metrics;
+pub mod credential_broker;
 pub mod error;
 pub mod eval;
 pub mod external_worker_identity;
