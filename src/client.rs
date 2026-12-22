@@ -13,6 +13,7 @@ use crate::pb::{
     RegisterWorkerSessionRequest, RegisterWorkerSessionResponse, RenewJobLeaseRequest,
     RenewJobLeaseResponse, ReportWorkerCapacityRequest, ReportWorkerCapacityResponse,
     RuntimeMessage, ServiceMessage, SuspendActivationRequest, SuspendActivationResponse,
+    WriteActivationsRequest, WriteActivationsResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -602,6 +603,11 @@ pub const SERVER_SLOT_SCALING_V1_CAPABILITY: &str = "server_slot_scaling_v1";
 /// whose leases it revoked, in `PollJobResponse.revoked_runs`. Optional: a
 /// worker without it learns of a revoked lease at its next renewal.
 pub const LEASE_REVOCATIONS_V1_CAPABILITY: &str = "lease_revocations_v1";
+/// Lets a worker record an ordinary step with one `WriteActivations` write
+/// instead of `BeginActivation` and then `CompleteActivation`. Optional:
+/// `AGNT5_ACTIVATION_WRITES=classic` stops advertising it, and a runtime
+/// without it leaves the worker on the classic calls.
+pub const ACTIVATION_WRITES_V1_CAPABILITY: &str = "activation_writes_v1";
 
 fn pull_completion_lifecycle_enabled() -> bool {
     !std::env::var("AGNT5_PULL_COMPLETION_LIFECYCLE")
@@ -610,8 +616,22 @@ fn pull_completion_lifecycle_enabled() -> bool {
 }
 
 pub fn worker_protocol_capabilities() -> (Vec<String>, Vec<String>) {
-    let (mut supported, required) = match std::env::var("AGNT5_DURABLE_ACTIVATION_MODE")
-        .unwrap_or_else(|_| "preferred".to_string())
+    protocol_capabilities_for(
+        std::env::var("AGNT5_DURABLE_ACTIVATION_MODE")
+            .ok()
+            .as_deref(),
+        pull_completion_lifecycle_enabled(),
+        crate::activation_writes::activation_writes_disabled(),
+    )
+}
+
+fn protocol_capabilities_for(
+    durable_activation_mode: Option<&str>,
+    pull_completion_lifecycle: bool,
+    activation_writes_disabled: bool,
+) -> (Vec<String>, Vec<String>) {
+    let (mut supported, required) = match durable_activation_mode
+        .unwrap_or("preferred")
         .to_ascii_lowercase()
         .as_str()
     {
@@ -631,11 +651,19 @@ pub fn worker_protocol_capabilities() -> (Vec<String>, Vec<String>) {
             Vec::new(),
         ),
     };
-    if pull_completion_lifecycle_enabled() {
+    // A step write is a step's begin and outcome in one, so it is offered
+    // only alongside durable activation.
+    let durable = supported
+        .iter()
+        .any(|capability| capability == DURABLE_ACTIVATION_V1_CAPABILITY);
+    if pull_completion_lifecycle {
         supported.push(PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string());
     }
     supported.push(SERVER_SLOT_SCALING_V1_CAPABILITY.to_string());
     supported.push(LEASE_REVOCATIONS_V1_CAPABILITY.to_string());
+    if durable && !activation_writes_disabled {
+        supported.push(ACTIVATION_WRITES_V1_CAPABILITY.to_string());
+    }
     (supported, required)
 }
 
@@ -1604,6 +1632,29 @@ pub struct EngineClient {
     endpoint: String,
 }
 
+/// One `WriteActivations` attempt on a connection taken from an
+/// [`EngineClient`]'s pool.
+pub(crate) struct WriteActivationsCaller {
+    client: EngineServiceClient<AuthenticatedChannel>,
+}
+
+impl WriteActivationsCaller {
+    pub(crate) async fn call(
+        mut self,
+        request: WriteActivationsRequest,
+    ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+        let run_id = request
+            .runs
+            .first()
+            .map(|run| run.run_id.clone())
+            .unwrap_or_default();
+        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "write");
+        let result = self.client.write_activations(request).await;
+        timer.outcome(if result.is_ok() { "success" } else { "error" });
+        result.map(tonic::Response::into_inner)
+    }
+}
+
 impl EngineClient {
     /// Connect to the engine at the given endpoint with a pool of connections.
     pub async fn connect(endpoint: &str) -> Result<Self> {
@@ -1804,6 +1855,31 @@ impl EngineClient {
             }
         }
         unreachable!("activation retry loop always returns")
+    }
+
+    /// One `WriteActivations` attempt, with no retry. The step write queue
+    /// retries itself, so it sees every attempt whose outcome is unknown: an
+    /// attempt can write and lose its answer, and a retry inside this client
+    /// that then met a runtime without the RPC would hide that.
+    pub async fn write_activations_once(
+        &mut self,
+        request: WriteActivationsRequest,
+    ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+        self.write_activations_caller().await?.call(request).await
+    }
+
+    /// A connection that sends one `WriteActivations` attempt without
+    /// borrowing this client, so the step write queue can hold the client
+    /// behind a lock and still have several calls in flight.
+    pub(crate) async fn write_activations_caller(
+        &mut self,
+    ) -> std::result::Result<WriteActivationsCaller, tonic::Status> {
+        let client = self
+            .next_client()
+            .await
+            .map_err(|error| tonic::Status::unavailable(error.to_string()))?
+            .clone();
+        Ok(WriteActivationsCaller { client })
     }
 
     /// Atomically park one fenced activation and its parent run until a
@@ -2878,12 +2954,37 @@ mod tests {
     }
 
     #[test]
+    fn step_writes_are_offered_only_with_durable_activation() {
+        let writes = ACTIVATION_WRITES_V1_CAPABILITY.to_string();
+        for mode in [None, Some("preferred"), Some("required"), Some("REQUIRED")] {
+            let (supported, required) = protocol_capabilities_for(mode, true, false);
+            assert!(supported.contains(&writes), "{mode:?} offers step writes");
+            // Never required: a runtime without them keeps the classic calls.
+            assert!(!required.contains(&writes));
+            // The kill switch turns them off.
+            let (supported, _) = protocol_capabilities_for(mode, true, true);
+            assert!(
+                !supported.contains(&writes),
+                "{mode:?} with the kill switch"
+            );
+        }
+        let (supported, required) = protocol_capabilities_for(Some("disabled"), true, false);
+        assert!(
+            !supported.contains(&writes),
+            "no step writes without durable activation"
+        );
+        assert!(!supported.contains(&DURABLE_ACTIVATION_V1_CAPABILITY.to_string()));
+        assert!(required.is_empty());
+    }
+
+    #[test]
     fn server_slot_scaling_is_optional_and_additive() {
         let (supported, required) = worker_protocol_capabilities();
         assert!(supported.contains(&SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(!required.contains(&SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(supported.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
         assert!(!required.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
+        assert!(!required.contains(&ACTIVATION_WRITES_V1_CAPABILITY.to_string()));
 
         #[derive(Clone, PartialEq, prost::Message)]
         struct LegacyPollJobResponse {

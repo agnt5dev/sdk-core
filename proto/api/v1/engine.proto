@@ -50,6 +50,15 @@ service EngineService {
   // repeated commit of the same requests replays the first.
   rpc CommitApprovalWait(CommitApprovalWaitRequest) returns (CommitApprovalWaitResponse);
 
+  // WriteActivations records ordinary durable steps for many runs in one
+  // call, for sessions that negotiated activation_writes_v1. A write names a
+  // step the worker already ran, or is still running, without a prior
+  // BeginActivation: the runtime writes the step's started record and its
+  // outcome, the same records the classic calls write. Each run's writes are
+  // decided and appended in order; runs are independent, and every write gets
+  // its own outcome.
+  rpc WriteActivations(WriteActivationsRequest) returns (WriteActivationsResponse);
+
   // EventStream accepts a stream of ephemeral events (tokens, progress, logs)
   // from SDK workers. No journal persistence — real-time SSE delivery only.
   rpc EventStream(stream EventStreamMessage) returns (EventStreamAck);
@@ -2159,6 +2168,102 @@ message CommitApprovalWaitResponse {
   string wait_id = 1;
   uint64 accepted_journal_offset = 2;
   bool replayed = 3;
+}
+
+// WriteActivationsRequest carries ordinary step writes for one worker session.
+message WriteActivationsRequest {
+  string worker_session_id = 1;
+  repeated RunActivationWrites runs = 2;
+}
+
+// RunActivationWrites are one run's writes, in the order the worker produced
+// them, under the run and lease authority the worker holds.
+message RunActivationWrites {
+  string project_id = 1;
+  string run_id = 2;
+  bytes run_authority = 3;
+  bytes lease_authority = 4;
+  // Held for lifecycle records carried with a run's first write.
+  reserved 5;
+  repeated ActivationWrite writes = 6;
+}
+
+// ActivationWrite is one step attempt. `begin` names the step exactly as a
+// BeginActivation would; its project, run and authority fields are taken
+// from the enclosing RunActivationWrites and the request's session. Only
+// kind STEP with recovery policy DURABLE_STEPS or IDEMPOTENT_RETRY is
+// accepted. With no outcome the write records the step as started (a late
+// begin for a step still running); with an outcome it records the step's
+// started record, unless an earlier write already did, then the outcome.
+message ActivationWrite {
+  BeginActivationRequest begin = 1;
+  // The attempt the worker ran: 1 for a step with nothing recorded, N + 1
+  // after a write that left the step retry-ready at attempt N.
+  uint32 attempt = 2;
+  // When the step started, by the worker's clock. It becomes the started
+  // record's timestamp when it is not in the future; 0 means now.
+  int64 started_at_ms = 3;
+  oneof outcome {
+    // Its project, run, activation, attempt and fence fields are ignored.
+    CompleteActivationRequest completed = 4;
+    // Its project, run, activation, attempt and fence fields are ignored.
+    FailActivationRequest failed = 5;
+  }
+}
+
+// ActivationWriteOutcome says what happened to one write.
+enum ActivationWriteOutcome {
+  ACTIVATION_WRITE_OUTCOME_UNSPECIFIED = 0;
+  // The write's records are durable.
+  ACTIVATION_WRITE_OUTCOME_WRITTEN = 1;
+  // An earlier delivery of this exact write is durable; nothing new was
+  // written.
+  ACTIVATION_WRITE_OUTCOME_REPLAYED = 2;
+  // The step already has another recorded state, so nothing was written.
+  // `decision` is what BeginActivation would answer.
+  ACTIVATION_WRITE_OUTCOME_DECIDED = 3;
+  // The runtime refused the write and wrote nothing; `error` says why.
+  ACTIVATION_WRITE_OUTCOME_REFUSED = 4;
+  // An earlier write of the same run was not written, so this one was not
+  // tried.
+  ACTIVATION_WRITE_OUTCOME_NOT_ATTEMPTED = 5;
+  // The outcome is unknown or the partition was unavailable. Send the same
+  // write again; a delivery that landed answers REPLAYED.
+  ACTIVATION_WRITE_OUTCOME_RETRY = 6;
+  // The node owning the run does not serve WriteActivations. Nothing was
+  // written; use the classic calls.
+  ACTIVATION_WRITE_OUTCOME_UNSUPPORTED = 7;
+}
+
+message ActivationWriteResult {
+  ActivationWriteOutcome outcome = 1;
+  string activation_id = 2;
+  uint32 attempt = 3;
+  // The offset of the write's last record, or of the record a replay matched.
+  uint64 accepted_journal_offset = 4;
+  // The step's status after the write: ACTIVE, COMPLETED, RETRY_READY,
+  // FAILED or UNKNOWN_OUTCOME.
+  ActivationStatus status = 5;
+  // The attempt's fence, for a write with no outcome, so the worker can
+  // settle the step with CompleteActivation or FailActivation.
+  bytes fence_token = 6;
+  // Set for DECIDED.
+  BeginActivationResponse decision = 7;
+  // Set for REFUSED.
+  ActivationErrorDetail error = 8;
+  // Why, for RETRY and UNSUPPORTED.
+  string message = 9;
+}
+
+message RunActivationWriteResults {
+  string run_id = 1;
+  // One result per write, in request order.
+  repeated ActivationWriteResult writes = 2;
+}
+
+message WriteActivationsResponse {
+  // One entry per run, in request order.
+  repeated RunActivationWriteResults runs = 1;
 }
 
 // EventStreamMessage carries a single ephemeral event from worker to engine.
