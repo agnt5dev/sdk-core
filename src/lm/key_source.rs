@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 
-use crate::error::{ErrorCode, Result, SdkError};
+use crate::error::{Result, SdkError};
 use crate::hosted_worker_identity::{self, HostedWorkloadIdentity};
 
 pub(crate) const MODEL_KEYS_ENV: &str = "AGNT5_MODEL_KEYS";
@@ -161,18 +161,7 @@ async fn broker_token() -> Result<String> {
             ),
             field: Some(MODEL_KEYS_ENV.to_string()),
         })?;
-    let shared = hosted_worker_identity::credentials(identity).await;
-    let value = shared.read().unwrap_or_else(|p| p.into_inner()).clone();
-    let unavailable = || {
-        SdkError::Connection {
-        message: "the credential broker's token is not available yet: the workload broker has not answered".to_string(),
-        code: ErrorCode::ConnectionFailed,
-        source: None,
-    }
-    };
-    let value = value.ok_or_else(unavailable)?;
-    let header = value.to_str().map_err(|_| unavailable())?;
-    Ok(header.strip_prefix("Bearer ").unwrap_or(header).to_string())
+    hosted_worker_identity::credentials_token(identity).await
 }
 
 /// Lets provider tests stand in for the workload broker.

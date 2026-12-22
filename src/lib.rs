@@ -1,10 +1,12 @@
 // AGNT5 SDK Core - Simple, focused foundation for worker coordination
 
+pub mod activation_writes;
 pub mod adk;
 pub mod chat;
 pub mod client;
 pub mod context;
 pub mod core_metrics;
+pub mod credential_broker;
 pub mod error;
 pub mod eval;
 pub mod external_worker_identity;

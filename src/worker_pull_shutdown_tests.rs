@@ -1,5 +1,6 @@
 //! Drive real pull slots and connection teardown through a local unary Engine
 //! transport. Handler and completion barriers make shutdown races deterministic.
+//! The same fixture checks the step-write keys a pulled dispatch carries.
 use super::*;
 use crate::pb::*;
 use std::collections::VecDeque;
@@ -22,6 +23,12 @@ struct RuntimeFixture {
     revoked_on_later_polls: std::sync::Mutex<VecDeque<Vec<RevokedRun>>>,
     /// Revoked runs the first poll returns beside its job.
     revoked_with_job: std::sync::Mutex<Vec<RevokedRun>>,
+    /// The protocol capabilities the runtime offers when the worker registers.
+    runtime_capabilities: std::sync::Mutex<Vec<String>>,
+    /// Metadata the first job carries beside the project and deployment.
+    job_metadata: std::sync::Mutex<HashMap<String, String>>,
+    /// The metadata of each dispatch the handler got.
+    dispatched: std::sync::Mutex<Vec<HashMap<String, String>>>,
 }
 
 impl RuntimeFixture {
@@ -38,6 +45,9 @@ impl RuntimeFixture {
             completions: std::sync::Mutex::new(Vec::new()),
             revoked_on_later_polls: std::sync::Mutex::new(VecDeque::new()),
             revoked_with_job: std::sync::Mutex::new(Vec::new()),
+            runtime_capabilities: std::sync::Mutex::new(Vec::new()),
+            job_metadata: std::sync::Mutex::new(HashMap::new()),
+            dispatched: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -47,6 +57,7 @@ impl RuntimeFixture {
         RegisterWorkerSessionResponse {
             worker_session_id: "shutdown-test-session".into(),
             expires_at_ms: current_time_ms() + 300_000,
+            supported_protocol_capabilities: self.runtime_capabilities.lock().unwrap().clone(),
             ..Default::default()
         }
     }
@@ -64,6 +75,11 @@ impl RuntimeFixture {
             }
         }
         if poll == 0 {
+            let mut metadata = HashMap::from([
+                ("project_id".into(), "shutdown-project".into()),
+                ("deployment_id".into(), "shutdown-deployment".into()),
+            ]);
+            metadata.extend(self.job_metadata.lock().unwrap().clone());
             PollJobResponse {
                 job: Some(JobAssignment {
                     job_id: "shutdown-test-run".into(),
@@ -74,10 +90,7 @@ impl RuntimeFixture {
                     lease_expires_at_ms: current_time_ms() + 300_000,
                     attempt: 3,
                     input_data: b"{}".to_vec(),
-                    metadata: HashMap::from([
-                        ("project_id".into(), "shutdown-project".into()),
-                        ("deployment_id".into(), "shutdown-deployment".into()),
-                    ]),
+                    metadata,
                     ..Default::default()
                 }),
                 revoked_runs: std::mem::take(&mut *self.revoked_with_job.lock().unwrap()),
@@ -117,6 +130,10 @@ impl RuntimeFixture {
         };
         assert_eq!(request.invocation_id, "shutdown-test-run");
         assert_eq!(request.metadata["dispatch_mode"], "pull");
+        self.dispatched
+            .lock()
+            .unwrap()
+            .push(request.metadata.clone());
         self.handler_entered.add_permits(1);
         self.handler_release.acquire().await.unwrap().forget();
         Ok(Some(ServiceMessage {
@@ -752,4 +769,112 @@ fn a_revocation_matches_an_assignment_only_on_its_own_lease() {
         &[revoked("other-run", "lease")]
     ));
     assert!(!assignment_is_revoked(&job, &[]));
+}
+
+/// Pull one job through a real parked poll slot from a runtime that offers
+/// `runtime_capabilities`, and return the metadata its dispatch carried.
+async fn pulled_dispatch_metadata(
+    runtime_capabilities: &[&str],
+    job_metadata: &[(&str, &str)],
+) -> HashMap<String, String> {
+    let (fixture, worker, server) = fixture_worker().await;
+    *fixture.runtime_capabilities.lock().unwrap() = runtime_capabilities
+        .iter()
+        .map(|capability| capability.to_string())
+        .collect();
+    fixture.job_metadata.lock().unwrap().extend(
+        job_metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
+    let handler_fixture = fixture.clone();
+    let handler = move |message, _| {
+        let fixture = handler_fixture.clone();
+        async move { fixture.handle(message).await }
+    };
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    // The worker offers both; what the session negotiates is up to the
+    // runtime.
+    let task = worker.spawn_parked_poll_task(
+        flume::unbounded().0,
+        handler,
+        rx,
+        1,
+        Arc::new(AtomicUsize::new(0)),
+        vec![
+            crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string(),
+            crate::client::ACTIVATION_WRITES_V1_CAPABILITY.to_string(),
+        ],
+        vec![],
+    );
+    tokio::time::timeout(Duration::from_secs(2), fixture.handler_entered.acquire())
+        .await
+        .expect("the job was dispatched")
+        .unwrap()
+        .forget();
+    let metadata = fixture.dispatched.lock().unwrap()[0].clone();
+    fixture.handler_release.add_permits(1);
+    fixture.completion_release.add_permits(1);
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+    metadata
+}
+
+fn step_write_keys(metadata: &HashMap<String, String>) -> (Option<&str>, Option<&str>) {
+    (
+        metadata.get("activation_writes_v1").map(String::as_str),
+        metadata.get("activations_recorded").map(String::as_str),
+    )
+}
+
+#[tokio::test]
+async fn a_pulled_fresh_run_gets_step_writes_when_the_session_negotiated_them() {
+    let metadata = pulled_dispatch_metadata(
+        &[
+            crate::client::DURABLE_ACTIVATION_V1_CAPABILITY,
+            crate::client::ACTIVATION_WRITES_V1_CAPABILITY,
+        ],
+        &[("activations_recorded", "none")],
+    )
+    .await;
+    assert_eq!(
+        metadata.get("durable_activation_v1").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(step_write_keys(&metadata), (Some("true"), Some("none")));
+}
+
+#[tokio::test]
+async fn a_pulled_run_without_negotiated_durable_activation_gets_no_step_writes() {
+    // The runtime offers step writes but not durable activation, and the
+    // run's own metadata claims both: the dispatch must not write steps.
+    let metadata = pulled_dispatch_metadata(
+        &[crate::client::ACTIVATION_WRITES_V1_CAPABILITY],
+        &[
+            ("activations_recorded", "none"),
+            ("durable_activation_v1", "true"),
+            ("activation_writes_v1", "true"),
+        ],
+    )
+    .await;
+    assert_eq!(step_write_keys(&metadata), (None, Some("none")));
+}
+
+#[tokio::test]
+async fn a_pulled_run_with_something_recorded_gets_no_step_writes() {
+    // No mark on this assignment: keys a caller put in the run's metadata
+    // are stripped, though the session negotiated everything.
+    let metadata = pulled_dispatch_metadata(
+        &[
+            crate::client::DURABLE_ACTIVATION_V1_CAPABILITY,
+            crate::client::ACTIVATION_WRITES_V1_CAPABILITY,
+        ],
+        &[("activation_writes_v1", "true")],
+    )
+    .await;
+    assert_eq!(step_write_keys(&metadata), (None, None));
 }
