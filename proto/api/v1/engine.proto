@@ -514,6 +514,9 @@ message ModelUsage {
   // Number of LM events (lm.completed + lm.call.completed + lm.stream.completed)
   // observed for this model in this run.
   int32 call_count = 7;
+  int64 web_search_requests = 8;
+  // Web search fees in micro-USD, included in cost_micros.
+  int64 web_search_cost_micros = 9;
 }
 
 // =============================================================================
@@ -1938,10 +1941,12 @@ message ActivationUsage {
   string provider = 5;
   string model = 6;
   int64 cached_tokens = 7;
+  // Web search billing units observed in the provider response.
+  int64 web_search_requests = 8;
 }
 
-// ModelCallBounds is the most one model call can cost, which the runtime
-// reserves against the run's cost cap before the call runs.
+// ModelCallBounds lets the runtime reserve the maximum token cost before the
+// call runs. Search fees are booked when the provider reports usage.
 message ModelCallBounds {
   string provider = 1;
   string model = 2;

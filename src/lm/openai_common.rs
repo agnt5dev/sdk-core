@@ -461,6 +461,7 @@ fn usage_from_api(usage: Option<ApiUsage>) -> Option<TokenUsage> {
         total_tokens: usage.total_tokens,
         cached_tokens: usage.prompt_tokens_details.and_then(|d| d.cached_tokens),
         cache_creation_tokens: None,
+        web_search_requests: 0,
     })
 }
 

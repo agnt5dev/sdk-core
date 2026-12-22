@@ -1073,6 +1073,36 @@ struct GeminiResponse {
     usage_metadata: Option<GeminiUsageMetadata>,
 }
 
+fn grounding_usage(
+    usage: Option<GeminiUsageMetadata>,
+    query_count: usize,
+    model: &str,
+) -> Option<TokenUsage> {
+    // Gemini 2 charges once per grounded prompt. Gemini 3 and newer charge
+    // per query, and may omit uncited queries from the response.
+    let model = model.rsplit('/').next().unwrap_or(model);
+    let web_search_requests = if model.starts_with("gemini-2") {
+        u32::from(query_count > 0)
+    } else {
+        query_count as u32
+    };
+    match usage {
+        Some(u) => Some(TokenUsage {
+            prompt_tokens: u.prompt_token_count,
+            completion_tokens: u.candidates_token_count,
+            total_tokens: u.total_token_count,
+            cached_tokens: u.cached_content_token_count,
+            cache_creation_tokens: None,
+            web_search_requests,
+        }),
+        None if web_search_requests > 0 => Some(TokenUsage {
+            web_search_requests,
+            ..Default::default()
+        }),
+        None => None,
+    }
+}
+
 impl GeminiResponse {
     fn into_generate_response(
         self,
@@ -1084,11 +1114,13 @@ impl GeminiResponse {
         let mut finish_reason = None;
         let mut tool_calls = Vec::new();
         let mut citations = Vec::new();
+        let mut queries = std::collections::HashSet::new();
 
         if let Some(candidates) = &self.candidates {
             if let Some(candidate) = candidates.first() {
                 finish_reason = candidate.finish_reason.clone();
                 candidate.collect_citations(&mut citations);
+                candidate.collect_search_queries(&mut queries);
                 if let Some(content) = &candidate.content {
                     for part in &content.parts {
                         if let Some(t) = &part.text {
@@ -1107,13 +1139,7 @@ impl GeminiResponse {
             ResponseFormat::Json | ResponseFormat::JsonSchema(_) => Some(parse_json_value(&text)?),
         };
 
-        let usage = self.usage_metadata.map(|u| TokenUsage {
-            prompt_tokens: u.prompt_token_count,
-            completion_tokens: u.candidates_token_count,
-            total_tokens: u.total_token_count,
-            cached_tokens: u.cached_content_token_count,
-            cache_creation_tokens: None,
-        });
+        let usage = grounding_usage(self.usage_metadata, queries.len(), model);
 
         Ok(GenerateResponse {
             id: response_id,
@@ -1147,6 +1173,18 @@ struct GeminiCandidate {
 }
 
 impl GeminiCandidate {
+    fn collect_search_queries(&self, queries: &mut std::collections::HashSet<String>) {
+        if let Some(metadata) = &self.grounding_metadata {
+            queries.extend(
+                metadata
+                    .web_search_queries
+                    .iter()
+                    .filter(|query| !query.trim().is_empty())
+                    .cloned(),
+            );
+        }
+    }
+
     fn collect_citations(&self, citations: &mut Vec<Citation>) {
         let Some(metadata) = &self.grounding_metadata else {
             return;
@@ -1176,6 +1214,8 @@ impl GeminiCandidate {
 struct GeminiGroundingMetadata {
     #[serde(rename = "groundingChunks", default)]
     grounding_chunks: Vec<GeminiGroundingChunk>,
+    #[serde(rename = "webSearchQueries", default)]
+    web_search_queries: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1240,6 +1280,7 @@ struct PartialResponse {
     finish_reason: Option<String>,
     tool_calls: Vec<ToolCall>,
     citations: Vec<Citation>,
+    search_queries: std::collections::HashSet<String>,
 }
 
 impl PartialResponse {
@@ -1251,6 +1292,7 @@ impl PartialResponse {
             finish_reason: None,
             tool_calls: Vec::new(),
             citations: Vec::new(),
+            search_queries: Default::default(),
         }
     }
 
@@ -1266,6 +1308,7 @@ impl PartialResponse {
                     self.finish_reason = Some(reason);
                 }
                 candidate.collect_citations(&mut self.citations);
+                candidate.collect_search_queries(&mut self.search_queries);
 
                 if let Some(content) = candidate.content {
                     for part in content.parts {
@@ -1300,13 +1343,7 @@ impl PartialResponse {
             }
         };
 
-        let usage = self.usage.map(|u| TokenUsage {
-            prompt_tokens: u.prompt_token_count,
-            completion_tokens: u.candidates_token_count,
-            total_tokens: u.total_token_count,
-            cached_tokens: u.cached_content_token_count,
-            cache_creation_tokens: None,
-        });
+        let usage = grounding_usage(self.usage, self.search_queries.len(), &self.model);
 
         Ok(GenerateResponse {
             id: self.id,
@@ -1749,6 +1786,7 @@ mod tests {
             generate_response_from_body(body.clone(), "gemini-3.5-flash", ResponseFormat::Text)
                 .unwrap();
 
+        assert_eq!(response.usage.as_ref().unwrap().web_search_requests, 1);
         assert_eq!(response.text, "Firms like it for billing.");
         assert_eq!(response.citations, grounded_citations());
         assert_eq!(response.raw, Some(body));
@@ -1758,11 +1796,13 @@ mod tests {
     fn streaming_grounded_response_surfaces_sources_from_last_chunk() {
         let mut partial = PartialResponse::new("gemini-3.5-flash".to_string());
         let first: GeminiStreamResponse = serde_json::from_value(json!({
-            "candidates": [{"content": {"parts": [{"text": "Firms like it "}], "role": "model"}}]
+            "candidates": [{"content": {"parts": [{"text": "Firms like it "}], "role": "model"}, "groundingMetadata": {"webSearchQueries": ["best CRM for accountants", "office billing", ""]}}]
         }))
         .unwrap();
         let mut last_candidate = grounded_candidate();
         last_candidate["content"] = json!({"parts": [{"text": "for billing."}], "role": "model"});
+        last_candidate["groundingMetadata"]["webSearchQueries"] =
+            json!(["best CRM for accountants", "software reviews"]);
         let last: GeminiStreamResponse =
             serde_json::from_value(json!({"candidates": [last_candidate]})).unwrap();
 
@@ -1772,6 +1812,7 @@ mod tests {
             .into_generate_response(text, ResponseFormat::Text)
             .unwrap();
 
+        assert_eq!(response.usage.unwrap().web_search_requests, 3);
         assert_eq!(response.text, "Firms like it for billing.");
         assert_eq!(response.citations, grounded_citations());
     }
