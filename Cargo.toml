@@ -17,6 +17,7 @@ include = [
     "proto/**",
     "tests/**",
     "test-fixtures/**",
+    "conformance/contracts/decisions-v1.json",
     "build.rs",
     "README.md",
     "CHANGELOG.md",
