@@ -9,10 +9,23 @@ use serde_json::Value;
 
 use crate::error::{Result as SdkResult, SdkError};
 
+use super::decisions::{DecisionRequest, DecisionResponse};
+
 #[async_trait]
 pub trait LanguageModel: Send + Sync {
     async fn generate(&self, request: GenerateRequest) -> SdkResult<GenerateResponse>;
     async fn stream(&self, request: StreamRequest) -> SdkResult<StreamHandle>;
+
+    /// Asks the model typed questions about the request's evidence.
+    ///
+    /// Only providers with a decisions API override this. Every other
+    /// provider fails before any call with `UnsupportedFunctionality`,
+    /// functionality `decisions`, naming the model's provider and model.
+    ///
+    /// Experimental.
+    async fn decide(&self, request: DecisionRequest) -> SdkResult<DecisionResponse> {
+        Err(super::decisions::unsupported(&request.model))
+    }
 }
 
 pub async fn generate<M>(model: &M, request: GenerateRequest) -> SdkResult<GenerateResponse>
@@ -27,6 +40,14 @@ where
     M: LanguageModel,
 {
     model.stream(request).await
+}
+
+/// Asks `model` the request's questions. Experimental.
+pub async fn decide<M>(model: &M, request: DecisionRequest) -> SdkResult<DecisionResponse>
+where
+    M: LanguageModel + ?Sized,
+{
+    model.decide(request).await
 }
 
 #[derive(Clone, Debug)]

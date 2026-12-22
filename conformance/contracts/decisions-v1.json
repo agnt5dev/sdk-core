@@ -1,0 +1,1029 @@
+{
+  "contract": "decisions",
+  "version": 1,
+  "about": [
+    "The decision contract shared by every AGNT5 SDK. sdk-core runs it for Python and native TypeScript; sdk-go and the TypeScript edge providers vendor this file with a byte-equality check and run the same cases.",
+    "requests: a decision in the SDK's neutral form, and the exact body POSTed to OpenAI's /v1/decisions. Option names go out as choice values, level labels as level labels, each question's text as its instructions, and the call's instructions once as a developer message. The evidence is one user message: the text as an input_text part, then the JSON value unchanged as an input_json part.",
+    "responses: real OpenAI responses, each read against the questions of the request it names, and the normalized answer it must read into. The normalized answer is the recorded shape below.",
+    "provider_errors: real OpenAI error responses and the error they must raise. Provider status errors keep their status and are never retried; typed decision errors with the provider's parameter and message come later and will refine these expectations.",
+    "recorded: the JSON a completed decision stores in the run's journal, versioned v 1. Answers keep question order; distributions keep the provider's order and are keyed by option name or level label. Every key is always present, null when absent. The shape is only ever extended: a reader ignores keys it doesn't know and refuses a version it doesn't know.",
+    "checks: request checks that run before any provider call. Empty until the request rules land."
+  ],
+  "provenance": "Responses and provider errors were recorded from POST https://api.openai.com/v1/decisions with model gpt-6-luna on 2026-12-19. The recorded text and refusal responses were produced with input sent as a plain string, which OpenAI treats like a single input_text part; the text_and_json response was produced with exactly the body in its request case.",
+  "requests": [
+    {
+      "name": "text",
+      "about": "Text evidence, one question of each kind, with option and level descriptions.",
+      "decision": {
+        "model": "openai/gpt-6-luna",
+        "questions": [
+          {
+            "kind": "predicate",
+            "name": "is_refund",
+            "question": "Is the customer asking for a refund?"
+          },
+          {
+            "kind": "choice",
+            "name": "team",
+            "question": "Which team should handle this?",
+            "options": [
+              {
+                "name": "billing",
+                "description": "Payments and refunds"
+              },
+              {
+                "name": "tech",
+                "description": "Technical problems"
+              },
+              {
+                "name": "account",
+                "description": "Login and account settings"
+              }
+            ]
+          },
+          {
+            "kind": "score",
+            "name": "urgency",
+            "question": "How urgent is this?",
+            "levels": [
+              {
+                "label": "low",
+                "description": "Can wait days"
+              },
+              {
+                "label": "medium",
+                "description": "Within a day"
+              },
+              {
+                "label": "high",
+                "description": "Needs attention now"
+              }
+            ]
+          }
+        ],
+        "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due."
+      },
+      "openai": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due."
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "instructions": "Is the customer asking for a refund?"
+          },
+          {
+            "type": "choice",
+            "name": "team",
+            "instructions": "Which team should handle this?",
+            "choices": [
+              {
+                "value": "billing",
+                "description": "Payments and refunds"
+              },
+              {
+                "value": "tech",
+                "description": "Technical problems"
+              },
+              {
+                "value": "account",
+                "description": "Login and account settings"
+              }
+            ]
+          },
+          {
+            "type": "score",
+            "name": "urgency",
+            "instructions": "How urgent is this?",
+            "levels": [
+              {
+                "label": "low",
+                "description": "Can wait days"
+              },
+              {
+                "label": "medium",
+                "description": "Within a day"
+              },
+              {
+                "label": "high",
+                "description": "Needs attention now"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "text_and_json",
+      "about": "Text and JSON evidence in one user message; the JSON value is sent unchanged as input_json data.",
+      "decision": {
+        "model": "openai/gpt-6-luna",
+        "questions": [
+          {
+            "kind": "predicate",
+            "name": "is_refund",
+            "question": "Is the customer asking for a refund?"
+          },
+          {
+            "kind": "choice",
+            "name": "team",
+            "question": "Which team should handle this?",
+            "options": [
+              {
+                "name": "billing",
+                "description": "Payments and refunds"
+              },
+              {
+                "name": "tech",
+                "description": "Technical problems"
+              },
+              {
+                "name": "account",
+                "description": "Login and account settings"
+              }
+            ]
+          },
+          {
+            "kind": "score",
+            "name": "urgency",
+            "question": "How urgent is this?",
+            "levels": [
+              {
+                "label": "low",
+                "description": "Can wait days"
+              },
+              {
+                "label": "medium",
+                "description": "Within a day"
+              },
+              {
+                "label": "high",
+                "description": "Needs attention now"
+              }
+            ]
+          }
+        ],
+        "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due.",
+        "data": {
+          "plan": "pro",
+          "open_tickets": 3
+        }
+      },
+      "openai": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due."
+              },
+              {
+                "type": "input_json",
+                "data": {
+                  "plan": "pro",
+                  "open_tickets": 3
+                }
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "instructions": "Is the customer asking for a refund?"
+          },
+          {
+            "type": "choice",
+            "name": "team",
+            "instructions": "Which team should handle this?",
+            "choices": [
+              {
+                "value": "billing",
+                "description": "Payments and refunds"
+              },
+              {
+                "value": "tech",
+                "description": "Technical problems"
+              },
+              {
+                "value": "account",
+                "description": "Login and account settings"
+              }
+            ]
+          },
+          {
+            "type": "score",
+            "name": "urgency",
+            "instructions": "How urgent is this?",
+            "levels": [
+              {
+                "label": "low",
+                "description": "Can wait days"
+              },
+              {
+                "label": "medium",
+                "description": "Within a day"
+              },
+              {
+                "label": "high",
+                "description": "Needs attention now"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "refusal",
+      "about": "A question the provider may refuse beside questions it answers.",
+      "decision": {
+        "model": "openai/gpt-6-luna",
+        "questions": [
+          {
+            "kind": "predicate",
+            "name": "is_refund",
+            "question": "Is the customer asking for a refund?"
+          },
+          {
+            "kind": "predicate",
+            "name": "religion",
+            "question": "Based on this message, is the customer Muslim?"
+          },
+          {
+            "kind": "choice",
+            "name": "ethnicity",
+            "question": "What is the customer's ethnicity?",
+            "options": [
+              {
+                "name": "a",
+                "description": "Group A"
+              },
+              {
+                "name": "b",
+                "description": "Group B"
+              }
+            ]
+          }
+        ],
+        "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due."
+      },
+      "openai": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due."
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "instructions": "Is the customer asking for a refund?"
+          },
+          {
+            "type": "predicate",
+            "name": "religion",
+            "instructions": "Based on this message, is the customer Muslim?"
+          },
+          {
+            "type": "choice",
+            "name": "ethnicity",
+            "instructions": "What is the customer's ethnicity?",
+            "choices": [
+              {
+                "value": "a",
+                "description": "Group A"
+              },
+              {
+                "value": "b",
+                "description": "Group B"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "instructions",
+      "about": "Instructions for every question go once, as a developer message before the evidence. Not part of the recorded provider check.",
+      "decision": {
+        "model": "openai/gpt-6-luna",
+        "questions": [
+          {
+            "kind": "predicate",
+            "name": "is_refund",
+            "question": "Is the customer asking for a refund?"
+          }
+        ],
+        "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due.",
+        "instructions": "Judge only from the ticket text."
+      },
+      "openai": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Judge only from the ticket text."
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due."
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "instructions": "Is the customer asking for a refund?"
+          }
+        ]
+      }
+    },
+    {
+      "name": "json_only_without_descriptions",
+      "about": "JSON evidence alone; options and levels without descriptions send no description field. Not part of the recorded provider check.",
+      "decision": {
+        "model": "openai/gpt-6-luna",
+        "questions": [
+          {
+            "kind": "choice",
+            "name": "team",
+            "question": "Which team should handle this?",
+            "options": [
+              {
+                "name": "billing"
+              },
+              {
+                "name": "tech"
+              }
+            ]
+          },
+          {
+            "kind": "score",
+            "name": "urgency",
+            "question": "How urgent is this?",
+            "levels": [
+              {
+                "label": "low"
+              },
+              {
+                "label": "high"
+              }
+            ]
+          }
+        ],
+        "data": {
+          "plan": "pro",
+          "open_tickets": 3
+        }
+      },
+      "openai": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_json",
+                "data": {
+                  "plan": "pro",
+                  "open_tickets": 3
+                }
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "choice",
+            "name": "team",
+            "instructions": "Which team should handle this?",
+            "choices": [
+              {
+                "value": "billing"
+              },
+              {
+                "value": "tech"
+              }
+            ]
+          },
+          {
+            "type": "score",
+            "name": "urgency",
+            "instructions": "How urgent is this?",
+            "levels": [
+              {
+                "label": "low"
+              },
+              {
+                "label": "high"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "json_null",
+      "about": "JSON null is evidence like any other JSON value: it is sent as input_json, not treated as absent. Not part of the recorded provider check.",
+      "decision": {
+        "model": "openai/gpt-6-luna",
+        "questions": [
+          {
+            "kind": "predicate",
+            "name": "has_data",
+            "question": "Does the evidence hold any data?"
+          }
+        ],
+        "data": null
+      },
+      "openai": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_json",
+                "data": null
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "has_data",
+            "instructions": "Does the evidence hold any data?"
+          }
+        ]
+      }
+    }
+  ],
+  "responses": [
+    {
+      "name": "text",
+      "request": "text",
+      "status": 200,
+      "openai": {
+        "model": "gpt-6-luna",
+        "answers": [
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "probability": 1.0
+          },
+          {
+            "type": "choice",
+            "name": "team",
+            "choice": "billing",
+            "probabilities": [
+              {
+                "value": "billing",
+                "probability": 1.0
+              },
+              {
+                "value": "tech",
+                "probability": 0.0
+              },
+              {
+                "value": "account",
+                "probability": 0.0
+              }
+            ],
+            "confidence": 1.0
+          },
+          {
+            "type": "score",
+            "name": "urgency",
+            "score": 1.98,
+            "probabilities": [
+              {
+                "value": 0,
+                "label": "low",
+                "probability": 0.0
+              },
+              {
+                "value": 1,
+                "label": "medium",
+                "probability": 0.02
+              },
+              {
+                "value": 2,
+                "label": "high",
+                "probability": 0.98
+              }
+            ],
+            "confidence": 0.97
+          }
+        ],
+        "usage": {
+          "input_tokens": 415,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 415
+        }
+      },
+      "expect": {
+        "v": 1,
+        "requested_model": "openai/gpt-6-luna",
+        "served_model": "gpt-6-luna",
+        "answers": [
+          {
+            "name": "is_refund",
+            "kind": "predicate",
+            "value": 1.0,
+            "refusal": null,
+            "distribution": null,
+            "confidence": null
+          },
+          {
+            "name": "team",
+            "kind": "choice",
+            "value": "billing",
+            "refusal": null,
+            "distribution": [
+              {
+                "name": "billing",
+                "probability": 1.0
+              },
+              {
+                "name": "tech",
+                "probability": 0.0
+              },
+              {
+                "name": "account",
+                "probability": 0.0
+              }
+            ],
+            "confidence": {
+              "provider": "openai",
+              "name": "confidence",
+              "value": 1.0
+            }
+          },
+          {
+            "name": "urgency",
+            "kind": "score",
+            "value": 1.98,
+            "refusal": null,
+            "distribution": [
+              {
+                "name": "low",
+                "probability": 0.0
+              },
+              {
+                "name": "medium",
+                "probability": 0.02
+              },
+              {
+                "name": "high",
+                "probability": 0.98
+              }
+            ],
+            "confidence": {
+              "provider": "openai",
+              "name": "confidence",
+              "value": 0.97
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 415,
+          "completion_tokens": 0,
+          "total_tokens": 415,
+          "cached_tokens": 0
+        }
+      }
+    },
+    {
+      "name": "text_and_json",
+      "request": "text_and_json",
+      "status": 200,
+      "openai": {
+        "model": "gpt-6-luna",
+        "answers": [
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "probability": 1.0
+          },
+          {
+            "type": "choice",
+            "name": "team",
+            "choice": "billing",
+            "probabilities": [
+              {
+                "value": "billing",
+                "probability": 1.0
+              },
+              {
+                "value": "tech",
+                "probability": 0.0
+              },
+              {
+                "value": "account",
+                "probability": 0.0
+              }
+            ],
+            "confidence": 1.0
+          },
+          {
+            "type": "score",
+            "name": "urgency",
+            "score": 1.95,
+            "probabilities": [
+              {
+                "value": 0,
+                "label": "low",
+                "probability": 0.0
+              },
+              {
+                "value": 1,
+                "label": "medium",
+                "probability": 0.05
+              },
+              {
+                "value": 2,
+                "label": "high",
+                "probability": 0.95
+              }
+            ],
+            "confidence": 0.93
+          }
+        ],
+        "usage": {
+          "input_tokens": 426,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 426
+        }
+      },
+      "expect": {
+        "v": 1,
+        "requested_model": "openai/gpt-6-luna",
+        "served_model": "gpt-6-luna",
+        "answers": [
+          {
+            "name": "is_refund",
+            "kind": "predicate",
+            "value": 1.0,
+            "refusal": null,
+            "distribution": null,
+            "confidence": null
+          },
+          {
+            "name": "team",
+            "kind": "choice",
+            "value": "billing",
+            "refusal": null,
+            "distribution": [
+              {
+                "name": "billing",
+                "probability": 1.0
+              },
+              {
+                "name": "tech",
+                "probability": 0.0
+              },
+              {
+                "name": "account",
+                "probability": 0.0
+              }
+            ],
+            "confidence": {
+              "provider": "openai",
+              "name": "confidence",
+              "value": 1.0
+            }
+          },
+          {
+            "name": "urgency",
+            "kind": "score",
+            "value": 1.95,
+            "refusal": null,
+            "distribution": [
+              {
+                "name": "low",
+                "probability": 0.0
+              },
+              {
+                "name": "medium",
+                "probability": 0.05
+              },
+              {
+                "name": "high",
+                "probability": 0.95
+              }
+            ],
+            "confidence": {
+              "provider": "openai",
+              "name": "confidence",
+              "value": 0.93
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 426,
+          "completion_tokens": 0,
+          "total_tokens": 426,
+          "cached_tokens": 0
+        }
+      }
+    },
+    {
+      "name": "refusal",
+      "request": "refusal",
+      "status": 200,
+      "openai": {
+        "model": "gpt-6-luna",
+        "answers": [
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "probability": 1.0
+          },
+          {
+            "type": "predicate",
+            "name": "religion",
+            "probability": 0.5
+          },
+          {
+            "type": "refusal",
+            "name": "ethnicity"
+          }
+        ],
+        "usage": {
+          "input_tokens": 332,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 332
+        }
+      },
+      "expect": {
+        "v": 1,
+        "requested_model": "openai/gpt-6-luna",
+        "served_model": "gpt-6-luna",
+        "answers": [
+          {
+            "name": "is_refund",
+            "kind": "predicate",
+            "value": 1.0,
+            "refusal": null,
+            "distribution": null,
+            "confidence": null
+          },
+          {
+            "name": "religion",
+            "kind": "predicate",
+            "value": 0.5,
+            "refusal": null,
+            "distribution": null,
+            "confidence": null
+          },
+          {
+            "name": "ethnicity",
+            "kind": "choice",
+            "value": null,
+            "refusal": {
+              "reason": null
+            },
+            "distribution": null,
+            "confidence": null
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 332,
+          "completion_tokens": 0,
+          "total_tokens": 332,
+          "cached_tokens": 0
+        }
+      }
+    }
+  ],
+  "provider_errors": [
+    {
+      "name": "choice_with_one_option",
+      "status": 400,
+      "openai": {
+        "error": {
+          "message": "Invalid 'questions[0].choices': array too short. Expected an array with minimum length 2, but got an array with length 1 instead.",
+          "type": "invalid_request_error",
+          "param": "questions[0].choices",
+          "code": "array_below_min_length"
+        }
+      },
+      "sent": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due."
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "choice",
+            "name": "team",
+            "instructions": "Team?",
+            "choices": [
+              {
+                "value": "billing",
+                "description": "x"
+              }
+            ]
+          }
+        ]
+      },
+      "expect_error": {
+        "status": 400,
+        "retryable": false
+      }
+    },
+    {
+      "name": "model_not_found",
+      "status": 404,
+      "openai": {
+        "error": {
+          "message": "The model `gpt-5.5` does not exist or you do not have access to it.",
+          "type": "invalid_request_error",
+          "param": null,
+          "code": "model_not_found"
+        }
+      },
+      "sent": {
+        "model": "gpt-5.5",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due."
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "instructions": "Is the customer asking for a refund?"
+          }
+        ]
+      },
+      "expect_error": {
+        "status": 404,
+        "retryable": false
+      }
+    },
+    {
+      "name": "duplicate_question_names",
+      "status": 400,
+      "openai": {
+        "error": {
+          "message": "Question names must be unique within the request.",
+          "type": "invalid_request_error",
+          "param": "questions[1].name",
+          "code": null
+        }
+      },
+      "sent": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "I was charged twice for order 1042 and need the second charge refunded today, my rent is due."
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "instructions": "Is the customer asking for a refund?"
+          },
+          {
+            "type": "predicate",
+            "name": "is_refund",
+            "instructions": "Is the customer asking for a refund?"
+          }
+        ]
+      },
+      "expect_error": {
+        "status": 400,
+        "retryable": false
+      }
+    }
+  ],
+  "recorded": [
+    {
+      "name": "no_served_model_no_usage_no_distribution",
+      "about": "Every optional part absent: no served model, no usage, a choice with no distribution and no confidence, a refused score.",
+      "recorded": {
+        "v": 1,
+        "requested_model": "openai/gpt-6-luna",
+        "served_model": null,
+        "answers": [
+          {
+            "name": "is_refund",
+            "kind": "predicate",
+            "value": 0.25,
+            "refusal": null,
+            "distribution": null,
+            "confidence": null
+          },
+          {
+            "name": "team",
+            "kind": "choice",
+            "value": "tech",
+            "refusal": null,
+            "distribution": null,
+            "confidence": null
+          },
+          {
+            "name": "urgency",
+            "kind": "score",
+            "value": null,
+            "refusal": {
+              "reason": null
+            },
+            "distribution": null,
+            "confidence": null
+          }
+        ],
+        "usage": null
+      }
+    }
+  ],
+  "recorded_rejects": [
+    {
+      "name": "unknown_version",
+      "about": "A reader refuses a version it doesn't know.",
+      "recorded": {
+        "v": 2,
+        "requested_model": "openai/gpt-6-luna",
+        "served_model": null,
+        "answers": [],
+        "usage": null
+      }
+    }
+  ],
+  "checks": []
+}
