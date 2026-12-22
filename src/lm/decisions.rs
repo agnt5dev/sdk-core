@@ -408,6 +408,7 @@ impl TryFrom<RecordedV1> for DecisionResponse {
                 total_tokens: usage.total_tokens,
                 cached_tokens: usage.cached_tokens,
                 cache_creation_tokens: None,
+                web_search_requests: 0,
             }),
         })
     }
@@ -574,6 +575,7 @@ pub(crate) fn read_openai_response(
             total_tokens: usage.total_tokens,
             cached_tokens: usage.input_tokens_details.and_then(|d| d.cached_tokens),
             cache_creation_tokens: None,
+            web_search_requests: 0,
         }),
     })
 }
