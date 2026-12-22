@@ -5,6 +5,8 @@
 ### Added
 
 - `credential_broker::access()` gives a language SDK the credential broker's address and this worker's current credentials token, so it can send a request for a connected account through the broker. It doesn't read `AGNT5_MODEL_KEYS`. It returns `None` in a process that isn't a deployed AGNT5-hosted worker or isn't told of the broker, and an error while the token isn't available yet. `credential_broker::base_url()` gives the address alone. `BrokerAccess` leaves the token out of its debug output.
+- Decisions (experimental): `LanguageModel::decide` and `OpenAiProvider::decide` ask a model typed questions about text and JSON evidence through OpenAI's `/v1/decisions`. A predicate is answered with the probability it is true, a choice with one of its options and the distribution over them, and a score with its expected level and the distribution over its levels. A question the provider refuses comes back as a refusal while the others keep their answers. Every other provider returns `UnsupportedFunctionality` with functionality `decisions`, before any call.
+- `DecisionResponse::to_recorded` and `from_recorded` write and read the JSON a completed decision records, versioned `"v": 1`. `conformance/contracts/decisions-v1.json` holds the OpenAI request bodies, real OpenAI responses with the answers they read into, and the recorded shape, for every SDK to test against.
 
 ## 0.7.2 - 2026-12-18
 

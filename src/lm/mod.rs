@@ -2,6 +2,7 @@ mod anthropic;
 mod azure;
 mod baseten;
 mod bedrock;
+mod decisions;
 mod deepseek;
 mod embedder;
 mod fireworks;
@@ -31,6 +32,11 @@ pub use anthropic::{AnthropicConfig, AnthropicProvider};
 pub use azure::{AzureOpenAiConfig, AzureOpenAiProvider};
 pub use baseten::{BasetenConfig, BasetenProvider};
 pub use bedrock::{BedrockConfig, BedrockProvider};
+pub use decisions::{
+    Answer, AnswerKind, AnswerValue, ChoiceOption, DecisionRequest, DecisionResponse,
+    DistributionEntry, Level, ProviderConfidence, Question, QuestionKind, Refusal,
+    RECORDED_DECISION_VERSION,
+};
 pub use deepseek::{DeepSeekConfig, DeepSeekProvider};
 pub use embedder::{
     Embedder, EmbedderRegistry, OpenAiEmbedder, OpenAiEmbedderConfig, OpenAiEmbeddingModel,
@@ -41,10 +47,10 @@ pub use groq::{GroqConfig, GroqProvider};
 pub use http::RetryConfig;
 pub use huggingface::{HuggingFaceConfig, HuggingFaceProvider};
 pub use interface::{
-    generate, stream, BuiltInTool, Citation, ContentBlockType, GenerateRequest, GenerateResponse,
-    GenerationConfig, JsonSchemaFormat, LanguageModel, Message, MessageRole, Modality,
-    PromptCacheConfig, PromptRef, ReasoningEffort, ResponseFormat, ResponseMetadata, StreamChunk,
-    StreamHandle, StreamRequest, TokenUsage, ToolCall, ToolChoice, ToolDefinition,
+    decide, generate, stream, BuiltInTool, Citation, ContentBlockType, GenerateRequest,
+    GenerateResponse, GenerationConfig, JsonSchemaFormat, LanguageModel, Message, MessageRole,
+    Modality, PromptCacheConfig, PromptRef, ReasoningEffort, ResponseFormat, ResponseMetadata,
+    StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolCall, ToolChoice, ToolDefinition,
 };
 pub use lepton::{LeptonConfig, LeptonProvider};
 pub use media::{
