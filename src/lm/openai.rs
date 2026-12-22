@@ -642,8 +642,8 @@ pub enum OutputItem {
     #[serde(rename = "web_search_call")]
     WebSearchCall {
         id: String,
-        #[serde(rename = "status", default)]
-        _status: String,
+        #[serde(default)]
+        status: String,
         #[serde(flatten)]
         provider_fields: Map<String, Value>,
     },
@@ -946,15 +946,14 @@ fn web_search_requests(output: &[OutputItem]) -> u32 {
         .filter_map(|item| match item {
             OutputItem::WebSearchCall {
                 id,
+                status,
                 provider_fields,
-                ..
-            } if provider_fields
-                .get("action")
-                .and_then(|action| action.get("type"))
-                .and_then(Value::as_str)
-                == Some("search") =>
-            {
-                Some(id)
+            } => {
+                let is_search = match provider_fields.get("action") {
+                    None | Some(Value::Null) => status == "completed",
+                    Some(action) => action.get("type").and_then(Value::as_str) == Some("search"),
+                };
+                is_search.then_some(id)
             }
             _ => None,
         })
@@ -2036,12 +2035,18 @@ mod tests {
 
     #[tokio::test]
     async fn responses_count_search_actions_in_json_and_sse() {
-        for count in [0, 1, 3] {
+        for (count, omit_action) in [(0, false), (1, false), (3, false), (1, true)] {
             let mut output = vec![
                 serde_json::json!({"type": "web_search_call", "id": "page", "action": {"type": "open_page"}}),
                 serde_json::json!({"type": "web_search_call", "id": "find", "action": {"type": "find_in_page"}}),
+                serde_json::json!({"type": "web_search_call", "id": "pending", "status": "in_progress"}),
             ];
-            for index in 0..count {
+            if omit_action {
+                output.push(serde_json::json!({
+                    "type": "web_search_call", "id": "complete", "status": "completed"
+                }));
+            }
+            for index in 0..(count - u32::from(omit_action)) {
                 output.push(serde_json::json!({
                     "type": "web_search_call", "id": format!("search_{index}"),
                     "action": {"type": "search", "queries": ["one", "two"]}
