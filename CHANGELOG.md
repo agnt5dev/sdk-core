@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A pull worker's jobs carry on when its session expires, which happens once an hour. Each try of a completion uses the session the worker holds at that moment; before, every retry repeated the expired one, so the finished job waited out its lease and ran again. A lease renewal refused for an expired session registers a new session and renews under it; before, a worker whose slots were all busy cancelled the healthy run. A run still stops when its lease runs out without a renewal.
+
 ## 0.7.3 - 2026-12-23
 
 ### Added
