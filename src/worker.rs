@@ -32,10 +32,16 @@ const PARKED_WORKER_SESSION_TRANSIENT_RETRY_MAX_MS: u64 = 32_000;
 // after the broker recovers.
 const PARKED_WORKER_SESSION_TOKEN_WAIT_MAX: Duration = Duration::from_secs(5);
 const PARKED_SLOT_RAMP_THROTTLE_MS: u64 = 1_000;
-const PARKED_COMPLETION_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const PARKED_COMPLETE_JOB_ATTEMPTS: usize = 3;
 const PARKED_COMPLETE_JOB_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 const PARKED_COMPLETE_JOB_RETRY_DELAY: Duration = Duration::from_millis(100);
+const PARKED_COMPLETE_JOB_MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
+// A lease renews for as long as the worker asks, so a result the runtime can
+// never take would otherwise hold its slot for good. Longer than any leader
+// change should last.
+const PARKED_COMPLETE_JOB_GIVE_UP_AFTER: Duration = Duration::from_secs(300);
+// Short enough to try again well inside a lease when a runtime stops answering.
+const ACTIVE_LEASE_RENEWAL_TIMEOUT: Duration = Duration::from_secs(10);
 const PARKED_WORKER_SESSION_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 const REFUSED_RESULT_ERROR_CODE: &str = "RESULT_REFUSED";
 // One budget for all received pull assignments and their terminal acknowledgements.
@@ -1971,68 +1977,130 @@ async fn parked_runtime_service_response<S: EntityStateSender>(
     })
 }
 
+/// A finished run's hold on its lease, which the renewal task keeps and gives
+/// up through `revoked_executions`.
+struct HeldLease<'a> {
+    revoked_executions: &'a Arc<std::sync::Mutex<HashSet<String>>>,
+    run_id: &'a str,
+    give_up_at: tokio::time::Instant,
+}
+
+impl<'a> HeldLease<'a> {
+    fn new(
+        revoked_executions: &'a Arc<std::sync::Mutex<HashSet<String>>>,
+        run_id: &'a str,
+    ) -> Self {
+        Self {
+            revoked_executions,
+            run_id,
+            give_up_at: tokio::time::Instant::now() + PARKED_COMPLETE_JOB_GIVE_UP_AFTER,
+        }
+    }
+
+    /// Whether delivering the run's result is still this worker's to try.
+    fn may_deliver(&self) -> bool {
+        tokio::time::Instant::now() < self.give_up_at
+            && !execution_is_revoked(self.revoked_executions, self.run_id)
+    }
+}
+
+/// How `complete_job_with_retry` spaces and bounds its tries.
+struct CompletionRetry {
+    /// Tries for a refusal that isn't known to be final.
+    refused_attempts: usize,
+    attempt_timeout: Duration,
+    /// The first pause. It doubles up to `max_delay`.
+    delay: Duration,
+    max_delay: Duration,
+}
+
+const PARKED_COMPLETION_RETRY: CompletionRetry = CompletionRetry {
+    refused_attempts: PARKED_COMPLETE_JOB_ATTEMPTS,
+    attempt_timeout: PARKED_COMPLETE_JOB_ATTEMPT_TIMEOUT,
+    delay: PARKED_COMPLETE_JOB_RETRY_DELAY,
+    max_delay: PARKED_COMPLETE_JOB_MAX_RETRY_DELAY,
+};
+
+/// The runtime decided against this completion, so another try can't pass:
+/// the request is invalid, the lease is no longer this worker's, or the run
+/// already has another outcome.
+fn is_final_completion_refusal(error: &SdkError) -> bool {
+    match error {
+        SdkError::InvalidArgument { .. } => true,
+        SdkError::Rejected { status, .. } => {
+            status.code() == tonic::Code::AlreadyExists
+                || status.message().contains("lease fence mismatch")
+        }
+        _ => false,
+    }
+}
+
+/// Send a finished run's result until the runtime takes it. While a partition
+/// changes leader the runtime can't answer for longer than a few tries, and
+/// the run would be executed again if its result were dropped, so keep trying
+/// for as long as the worker holds the lease. Sending the same result twice is
+/// safe: the runtime matches it to the first.
 async fn complete_job_with_retry<S: CompleteJobSender>(
     sender: &mut S,
     request: &CompleteJobRequest,
     session: &dyn WorkerSessionSource,
-    attempts: usize,
-    attempt_timeout: Duration,
-    retry_delay: Duration,
+    lease: &HeldLease<'_>,
+    retry: &CompletionRetry,
 ) -> Result<()> {
-    let attempts = attempts.max(1);
-    let job_id = request.job_id.clone();
-    let mut last_error = None;
+    let job_id = &request.job_id;
+    let mut attempt = 0usize;
+    let mut refusals = 0usize;
+    let mut delay = retry.delay;
+    let mut retried_new_session = false;
 
-    for attempt in 1..=attempts {
+    loop {
+        attempt += 1;
         // The session can be replaced between two tries.
         let mut request = request.clone();
         request.worker_session_id = session.current().await;
         let sent_session = request.worker_session_id.clone();
-        let outcome =
-            tokio::time::timeout(attempt_timeout, sender.send_complete_job(request)).await;
-        match outcome {
-            Ok(Ok(response)) if response.acknowledged => return Ok(()),
-            Ok(Ok(_)) => {
-                last_error = Some(SdkError::Internal(format!(
-                    "CompleteJob was not acknowledged for job {job_id}"
-                )));
-            }
-            // The runtime refused this request, so sending it again gets the
-            // same answer.
-            Ok(Err(error @ SdkError::InvalidArgument { .. })) => return Err(error),
-            Ok(Err(error)) => {
-                last_error = Some(error);
-            }
-            Err(_) => {
-                last_error = Some(SdkError::Timeout {
+        let error =
+            match tokio::time::timeout(retry.attempt_timeout, sender.send_complete_job(request))
+                .await
+            {
+                Ok(Ok(response)) if response.acknowledged => return Ok(()),
+                Ok(Ok(_)) => {
+                    SdkError::Internal(format!("CompleteJob was not acknowledged for job {job_id}"))
+                }
+                Ok(Err(error)) if is_final_completion_refusal(&error) => return Err(error),
+                Ok(Err(error)) => error,
+                Err(_) => SdkError::Timeout {
                     message: format!("CompleteJob timed out for job {job_id}"),
                     operation: "CompleteJob".to_string(),
-                    duration_ms: Some(attempt_timeout.as_millis() as u64),
-                });
+                    duration_ms: Some(retry.attempt_timeout.as_millis() as u64),
+                },
+            };
+
+        let session_refused = is_worker_session_refresh_required_error(&error);
+        if matches!(error, SdkError::Rejected { .. }) && !session_refused {
+            refusals += 1;
+            if refusals >= retry.refused_attempts {
+                return Err(error);
             }
         }
-
-        if attempt < attempts {
-            warn!(
-                "CompleteJob attempt {}/{} failed for job_id={}; retrying",
-                attempt, attempts, job_id
-            );
-            if last_error
-                .as_ref()
-                .is_some_and(is_worker_session_refresh_required_error)
-                && session.refresh(&sent_session).await
-            {
-                continue;
-            }
-            tokio::time::sleep(retry_delay).await;
+        if !lease.may_deliver() {
+            return Err(error);
+        }
+        warn!("CompleteJob attempt {attempt} failed for job_id={job_id}; retrying: {error}");
+        // Go again at once under a new session, but only once: a runtime that
+        // refuses that one too must not be asked for sessions without a pause.
+        if session_refused && session.refresh(&sent_session).await && !retried_new_session {
+            retried_new_session = true;
+        } else {
+            // Spread out, because every run on the partition is waiting for
+            // the same leader.
+            tokio::time::sleep(delay.mul_f64(1.0 - rand::random::<f64>() * 0.2)).await;
+            delay = (delay * 2).min(retry.max_delay);
+        }
+        if !lease.may_deliver() {
+            return Err(error);
         }
     }
-
-    Err(last_error.unwrap_or_else(|| {
-        SdkError::Internal(format!(
-            "CompleteJob failed without an outcome for job {job_id}"
-        ))
-    }))
 }
 
 fn polled_job_completion_from_service_message(
@@ -2109,8 +2177,8 @@ async fn wait_for_parked_run_events_flush(
     journal_queue: &JournalEventQueue,
     journal_flush_locks: &RunFlushLocks,
     run_id: &str,
+    lease: &HeldLease<'_>,
 ) -> bool {
-    let deadline = tokio::time::Instant::now() + PARKED_COMPLETION_FLUSH_TIMEOUT;
     // Subscribed before the first check, so a drain between the check and
     // the wait still wakes us.
     let mut drained = journal_queue.subscribe_drained();
@@ -2124,16 +2192,16 @@ async fn wait_for_parked_run_events_flush(
                 return true;
             }
         }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+        // While the runtime can't take events, the result waits behind them.
+        if !lease.may_deliver() {
             return false;
         }
         // The completion is waiting on this run's events, so ask for them
         // now, then wake when events leave the queue. Rechecking after an
         // interval anyway keeps a drain the signal missed from stranding us.
         journal_queue.flush_soon();
-        let recheck = now + Duration::from_millis(journal_queue.flush_interval_ms().max(1));
-        let _ = tokio::time::timeout_at(recheck.min(deadline), drained.changed()).await;
+        let recheck = Duration::from_millis(journal_queue.flush_interval_ms().clamp(1, 1_000));
+        let _ = tokio::time::timeout(recheck, drained.changed()).await;
     }
 }
 
@@ -2300,6 +2368,7 @@ async fn complete_polled_job_with_client(
     tenant_id: &str,
     completion: PolledJobCompletion,
     lifecycle_records: Vec<Record>,
+    lease: &HeldLease<'_>,
 ) -> Result<()> {
     let job_id = completion.job_id.clone();
     let worker_session_id = session.current().await;
@@ -2310,7 +2379,7 @@ async fn complete_polled_job_with_client(
         completion,
         lifecycle_records,
     );
-    match complete_polled_job(client, request, session).await {
+    match complete_polled_job(client, request, session, lease).await {
         Ok(()) => {
             debug!("CompleteJob succeeded: job_id={}", job_id);
             Ok(())
@@ -2330,20 +2399,15 @@ async fn complete_polled_job<S: CompleteJobSender>(
     sender: &mut S,
     request: CompleteJobRequest,
     session: &dyn WorkerSessionSource,
+    lease: &HeldLease<'_>,
 ) -> Result<()> {
-    let refusal = match complete_job_with_retry(
-        sender,
-        &request,
-        session,
-        PARKED_COMPLETE_JOB_ATTEMPTS,
-        PARKED_COMPLETE_JOB_ATTEMPT_TIMEOUT,
-        PARKED_COMPLETE_JOB_RETRY_DELAY,
-    )
-    .await
-    {
-        Err(SdkError::InvalidArgument { message, .. }) if request.success => message,
-        outcome => return outcome,
-    };
+    let refusal =
+        match complete_job_with_retry(sender, &request, session, lease, &PARKED_COMPLETION_RETRY)
+            .await
+        {
+            Err(SdkError::InvalidArgument { message, .. }) if request.success => message,
+            outcome => return outcome,
+        };
     warn!(
         "Runtime refused the result of job_id={}; failing the run: {}",
         request.job_id, refusal
@@ -2352,9 +2416,8 @@ async fn complete_polled_job<S: CompleteJobSender>(
         sender,
         &refused_result_failure(request, &refusal),
         session,
-        PARKED_COMPLETE_JOB_ATTEMPTS,
-        PARKED_COMPLETE_JOB_ATTEMPT_TIMEOUT,
-        PARKED_COMPLETE_JOB_RETRY_DELAY,
+        lease,
+        &PARKED_COMPLETION_RETRY,
     )
     .await
 }
@@ -2451,6 +2514,7 @@ async fn complete_or_forward_parked_response(
     response_tx: &flume::Sender<ServiceMessage>,
     journal_queue: &JournalEventQueue,
     journal_flush_locks: &RunFlushLocks,
+    revoked_executions: &Arc<std::sync::Mutex<HashSet<String>>>,
 ) -> bool {
     if is_cancelled_worker_response(&service_message) {
         debug!(
@@ -2543,7 +2607,9 @@ async fn complete_or_forward_parked_response(
         &job_id,
     )
     .await;
-    if !wait_for_parked_run_events_flush(journal_queue, journal_flush_locks, &job_id).await {
+    let lease = HeldLease::new(revoked_executions, &job_id);
+    if !wait_for_parked_run_events_flush(journal_queue, journal_flush_locks, &job_id, &lease).await
+    {
         warn!(
             "Parked poll slot {} refusing to overtake unflushed events for job_id={}",
             slot_idx, job_id
@@ -2558,6 +2624,7 @@ async fn complete_or_forward_parked_response(
         tenant_id,
         completion,
         lifecycle_records,
+        &lease,
     )
     .await
     {
@@ -3733,6 +3800,7 @@ where
                         &ctx.response_tx,
                         &ctx.journal_queue,
                         &ctx.journal_flush_locks,
+                        &ctx.revoked_executions,
                     )
                     .await;
                 }
@@ -3774,6 +3842,7 @@ where
                         &ctx.response_tx,
                         &ctx.journal_queue,
                         &ctx.journal_flush_locks,
+                        &ctx.revoked_executions,
                     )
                     .await
                         || completed;
@@ -3898,7 +3967,21 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
 
             let request = authority.renewal_request().await;
             let sent_session = request.worker_session_id.clone();
-            let outcome = client.send_lease_renewal(request).await;
+            // A runtime that stops answering must not hold this task past the
+            // lease's end, or past the run's.
+            let outcome = tokio::select! {
+                _ = &mut stop_rx => return,
+                outcome = tokio::time::timeout(
+                    ACTIVE_LEASE_RENEWAL_TIMEOUT.min(Duration::from_millis(
+                        lease_expires_at_ms.saturating_sub(current_time_ms()).max(1) as u64,
+                    )),
+                    client.send_lease_renewal(request),
+                ) => outcome.unwrap_or_else(|_| Err(SdkError::Timeout {
+                    message: format!("RenewJobLease timed out for run {}", authority.run_id),
+                    operation: "RenewJobLease".to_string(),
+                    duration_ms: None,
+                })),
+            };
             // An expired session says nothing about the lease, which is still
             // this worker's until it runs out. Renew it under a new session
             // rather than stop a healthy run.
@@ -7894,8 +7977,10 @@ fn is_cancelled_worker_response(service_message: &ServiceMessage) -> bool {
 mod tests {
     use super::{
         current_time_ms, is_registration_env_var, set_dev_source_metadata,
-        spawn_active_lease_renewal, LeaseRenewalSender, WorkerSessionSource, DEV_SOURCE_ENV,
-        DEV_SOURCE_METADATA,
+        spawn_active_lease_renewal, HeldLease, LeaseRenewalSender, WorkerSessionSource,
+        DEV_SOURCE_ENV, DEV_SOURCE_METADATA, PARKED_COMPLETE_JOB_ATTEMPTS,
+        PARKED_COMPLETE_JOB_GIVE_UP_AFTER, PARKED_COMPLETE_JOB_MAX_RETRY_DELAY,
+        PARKED_COMPLETION_RETRY,
     };
     use crate::pb::{LeaseRenewalOutcome, RenewJobLeaseRequest, RenewJobLeaseResponse};
     use std::collections::HashSet;
@@ -8055,6 +8140,207 @@ mod tests {
         }
     }
 
+    fn held(revoked: &Arc<std::sync::Mutex<HashSet<String>>>) -> HeldLease<'_> {
+        HeldLease::new(revoked, "run-1")
+    }
+
+    fn unavailable() -> SdkError {
+        SdkError::Connection {
+            message: "partition has no leader".to_string(),
+            code: ErrorCode::ConnectionFailed,
+            source: None,
+        }
+    }
+
+    fn refusal(code: tonic::Code, message: &str) -> SdkError {
+        SdkError::Rejected {
+            operation: "CompleteJob".to_string(),
+            code: ErrorCode::StaleAuthority,
+            status: Box::new(tonic::Status::new(code, message)),
+        }
+    }
+
+    /// Sends one result to a runtime that answers `outcomes` in turn, then
+    /// `unavailable`. Returns the outcome, and how many times it was sent.
+    async fn deliver(
+        outcomes: Vec<crate::error::Result<CompleteJobResponse>>,
+        revoked: &Arc<std::sync::Mutex<HashSet<String>>>,
+    ) -> (crate::error::Result<()>, Vec<CompleteJobRequest>) {
+        struct Runtime(
+            VecDeque<crate::error::Result<CompleteJobResponse>>,
+            Vec<CompleteJobRequest>,
+        );
+        #[async_trait::async_trait]
+        impl CompleteJobSender for Runtime {
+            async fn send_complete_job(
+                &mut self,
+                request: CompleteJobRequest,
+            ) -> crate::error::Result<CompleteJobResponse> {
+                self.1.push(request);
+                self.0.pop_front().unwrap_or_else(|| Err(unavailable()))
+            }
+        }
+        let mut runtime = Runtime(outcomes.into(), Vec::new());
+        let outcome = complete_job_with_retry(
+            &mut runtime,
+            &CompleteJobRequest {
+                job_id: "run-1".to_string(),
+                lease_id: "lease-7".to_string(),
+                attempt: Some(0),
+                output_data: b"done".to_vec(),
+                ..Default::default()
+            },
+            &ScriptedSession::new(&["session-1"]),
+            &held(revoked),
+            &PARKED_COMPLETION_RETRY,
+        )
+        .await;
+        (outcome, runtime.1)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_is_sent_unchanged_until_the_runtime_can_take_it() {
+        let mut outcomes: Vec<_> = (0..20).map(|_| Err(unavailable())).collect();
+        outcomes.push(Ok(CompleteJobResponse {
+            acknowledged: true,
+            ..Default::default()
+        }));
+        let started = tokio::time::Instant::now();
+        let (outcome, sent) = deliver(outcomes, &Default::default()).await;
+        outcome.expect("the result is delivered once the runtime is back");
+        assert_eq!(sent.len(), 21);
+        assert!(sent.iter().all(|request| *request == sent[0]));
+        // Twenty tries at the first pause would take two seconds.
+        assert!(started.elapsed() > Duration::from_secs(20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_is_not_sent_after_its_lease_is_lost() {
+        let revoked: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
+        let lose_lease = {
+            let revoked = revoked.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                revoked.lock().unwrap().insert("run-1".to_string());
+            })
+        };
+        let started = tokio::time::Instant::now();
+        let (outcome, sent) = deliver(Vec::new(), &revoked).await;
+        lose_lease.await.unwrap();
+        assert!(outcome.is_err());
+        assert!(sent.len() > PARKED_COMPLETE_JOB_ATTEMPTS);
+        assert!(started.elapsed() <= Duration::from_secs(10) + PARKED_COMPLETE_JOB_MAX_RETRY_DELAY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_the_runtime_decided_against_is_sent_once() {
+        for error in [
+            refusal(
+                tonic::Code::FailedPrecondition,
+                "lease fence mismatch for run run-1: lease was released (timeout)",
+            ),
+            refusal(tonic::Code::AlreadyExists, "the run has another outcome"),
+        ] {
+            let (outcome, sent) = deliver(vec![Err(error)], &Default::default()).await;
+            assert!(matches!(outcome, Err(SdkError::Rejected { .. })));
+            assert_eq!(sent.len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_may_pass_gets_three_tries() {
+        let refused = || Err(refusal(tonic::Code::PermissionDenied, "not this worker's"));
+        let (outcome, sent) = deliver(
+            vec![refused(), refused(), refused(), refused()],
+            &Default::default(),
+        )
+        .await;
+        assert!(matches!(outcome, Err(SdkError::Rejected { .. })));
+        assert_eq!(sent.len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_the_runtime_never_takes_gives_its_slot_back() {
+        let started = tokio::time::Instant::now();
+        let (outcome, _) = deliver(Vec::new(), &Default::default()).await;
+        assert!(outcome.is_err());
+        assert!(
+            started.elapsed()
+                <= PARKED_COMPLETE_JOB_GIVE_UP_AFTER + PARKED_COMPLETE_JOB_MAX_RETRY_DELAY
+        );
+    }
+
+    /// A renewal nobody answers must not keep a run alive past its lease.
+    #[tokio::test]
+    async fn an_unanswered_renewal_ends_with_the_lease() {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl LeaseRenewalSender for Silent {
+            async fn send_lease_renewal(
+                &mut self,
+                _: RenewJobLeaseRequest,
+            ) -> crate::error::Result<RenewJobLeaseResponse> {
+                std::future::pending().await
+            }
+        }
+        let revoked: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
+        let (_stop, stop_rx) = tokio::sync::oneshot::channel();
+        let task = spawn_active_lease_renewal(
+            Silent,
+            ActiveLeaseAuthority {
+                worker_id: "worker-1".into(),
+                project_id: "project-1".into(),
+                deployment_id: "deployment-1".into(),
+                run_id: "run-1".into(),
+                lease_id: "lease-7".into(),
+                attempt: 0,
+                lease_timeout_ms: 300,
+                lease_expires_at_ms: current_time_ms() + 300,
+                session: ActiveLeaseSession::Pull(Arc::new(ScriptedSession::new(&["session-1"]))),
+            },
+            revoked.clone(),
+            Default::default(),
+            Default::default(),
+            stop_rx,
+        )
+        .expect("a leased run is renewed");
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the renewal outlived the lease")
+            .unwrap();
+        assert!(execution_is_revoked(&revoked, "run-1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_waits_behind_its_events_while_the_runtime_cannot_take_them() {
+        let queue = JournalEventQueue::new(JournalQueueConfig::default());
+        queue
+            .push(JournalEventMessage {
+                run_id: "run-1".to_string(),
+                event_type: "function.completed".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let runtime_back = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                queue.drain_run_events("run-1");
+            })
+        };
+        assert!(
+            wait_for_parked_run_events_flush(
+                &queue,
+                &RunFlushLocks::default(),
+                "run-1",
+                &held(&Default::default()),
+            )
+            .await,
+            "the result was dropped while its lease was still held"
+        );
+        runtime_back.await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_completion_refused_under_an_expired_session_goes_again_under_the_new_one() {
         let mut runtime = OneLiveSession {
@@ -8073,6 +8359,7 @@ mod tests {
             &mut runtime,
             request,
             &ScriptedSession::new(&["session-1", "session-2"]),
+            &held(&Default::default()),
         )
         .await
         .expect("the run's result is accepted under the worker's new session");
@@ -9958,9 +10245,8 @@ mod tests {
             &mut sender,
             &request,
             &ScriptedSession::new(&["session-1"]),
-            3,
-            std::time::Duration::from_millis(50),
-            std::time::Duration::ZERO,
+            &held(&Default::default()),
+            &PARKED_COMPLETION_RETRY,
         )
         .await
         .expect("third acknowledged response should succeed");
@@ -10014,9 +10300,8 @@ mod tests {
             &mut sender,
             &paused_completion_request(),
             &ScriptedSession::new(&["session-1"]),
-            3,
-            std::time::Duration::from_millis(50),
-            std::time::Duration::ZERO,
+            &held(&Default::default()),
+            &PARKED_COMPLETION_RETRY,
         )
         .await
         .expect_err("a refused request should fail");
@@ -10042,6 +10327,7 @@ mod tests {
             &mut sender,
             paused_completion_request(),
             &ScriptedSession::new(&["session-1"]),
+            &held(&Default::default()),
         )
         .await
         .expect("the failure should be acknowledged");
@@ -10080,10 +10366,14 @@ mod tests {
         let mut request = paused_completion_request();
         request.success = false;
 
-        let error =
-            complete_polled_job(&mut sender, request, &ScriptedSession::new(&["session-1"]))
-                .await
-                .expect_err("a refused failure should surface");
+        let error = complete_polled_job(
+            &mut sender,
+            request,
+            &ScriptedSession::new(&["session-1"]),
+            &held(&Default::default()),
+        )
+        .await
+        .expect_err("a refused failure should surface");
 
         assert!(matches!(error, SdkError::InvalidArgument { .. }));
         assert_eq!(sender.requests.len(), 1);
@@ -10115,9 +10405,14 @@ mod tests {
                 requests: Vec::new(),
             };
 
-            complete_polled_job(&mut sender, request, &ScriptedSession::new(&["session-1"]))
-                .await
-                .expect("the bounded failure should be acknowledged");
+            complete_polled_job(
+                &mut sender,
+                request,
+                &ScriptedSession::new(&["session-1"]),
+                &held(&Default::default()),
+            )
+            .await
+            .expect("the bounded failure should be acknowledged");
 
             let failure = &sender.requests[1];
             let metadata_bytes: usize = failure
@@ -10236,7 +10531,15 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         });
 
-        assert!(wait_for_parked_run_events_flush(&queue, &flush_locks, "run-1").await);
+        assert!(
+            wait_for_parked_run_events_flush(
+                &queue,
+                &flush_locks,
+                "run-1",
+                &held(&Default::default())
+            )
+            .await
+        );
         sender.await.unwrap();
         assert!(!queue.contains_run("run-1"));
     }
@@ -10266,7 +10569,15 @@ mod tests {
         });
 
         let started = tokio::time::Instant::now();
-        assert!(wait_for_parked_run_events_flush(&queue, &flush_locks, "run-1").await);
+        assert!(
+            wait_for_parked_run_events_flush(
+                &queue,
+                &flush_locks,
+                "run-1",
+                &held(&Default::default())
+            )
+            .await
+        );
 
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
         sender.await.unwrap();
