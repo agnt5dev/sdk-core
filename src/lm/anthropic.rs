@@ -939,6 +939,13 @@ struct Usage {
     cache_creation_input_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_read_input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_tool_use: Option<ServerToolUsage>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct ServerToolUsage {
+    web_search_requests: Option<u32>,
 }
 
 /// Merge a streaming usage update into the accumulated usage, overwriting only
@@ -962,6 +969,12 @@ fn merge_stream_usage(target: &mut Option<Usage>, update: Usage) {
             }
             if update.cache_read_input_tokens.is_some() {
                 existing.cache_read_input_tokens = update.cache_read_input_tokens;
+            }
+            if let Some(search_usage) = update
+                .server_tool_use
+                .filter(|usage| usage.web_search_requests.is_some())
+            {
+                existing.server_tool_use = Some(search_usage);
             }
         }
         None => *target = Some(update),
@@ -989,6 +1002,10 @@ fn usage_from_api(usage: Option<Usage>) -> Option<TokenUsage> {
             total_tokens,
             cached_tokens: cache_read,
             cache_creation_tokens: cache_creation,
+            web_search_requests: usage
+                .server_tool_use
+                .and_then(|usage| usage.web_search_requests)
+                .unwrap_or(0),
         }
     })
 }
@@ -1580,6 +1597,7 @@ mod tests {
         let usage: Usage =
             serde_json::from_str(r#"{"input_tokens": 10, "output_tokens": 5}"#).unwrap();
         let normalized = usage_from_api(Some(usage)).unwrap();
+        assert_eq!(normalized.web_search_requests, 0);
         assert_eq!(normalized.prompt_tokens, Some(10));
         assert_eq!(normalized.total_tokens, Some(15));
         assert_eq!(normalized.cached_tokens, None);
@@ -1641,7 +1659,7 @@ mod tests {
                 }
             ],
             "stop_reason": "end_turn",
-            "usage": {"input_tokens": 10, "output_tokens": 5}
+            "usage": {"input_tokens": 10, "output_tokens": 5, "server_tool_use": {"web_search_requests": 1}}
         })
     }
 
@@ -1650,6 +1668,7 @@ mod tests {
         let generated =
             generate_response_from_body(web_search_response_body(), ResponseFormat::Text).unwrap();
 
+        assert_eq!(generated.usage.as_ref().unwrap().web_search_requests, 1);
         assert_eq!(
             generated.text,
             "Firms like it for billing. It also syncs mail."
@@ -1704,7 +1723,8 @@ mod tests {
             }}),
             json!({"type": "content_block_stop", "index": 0}),
             json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-                "usage": {"output_tokens": 5}}),
+                "usage": {"output_tokens": 5, "server_tool_use": {"web_search_requests": 3}}}),
+            json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 6}}),
             json!({"type": "message_stop"}),
         ];
         let body: String = events
@@ -1729,6 +1749,7 @@ mod tests {
         let completed = completed.expect("stream should complete");
 
         assert_eq!(completed.text, "Firms like it.");
+        assert_eq!(completed.usage.unwrap().web_search_requests, 3);
         assert_eq!(
             completed.citations,
             vec![Citation {

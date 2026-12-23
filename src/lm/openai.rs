@@ -642,8 +642,8 @@ pub enum OutputItem {
     #[serde(rename = "web_search_call")]
     WebSearchCall {
         id: String,
-        #[serde(rename = "status", default)]
-        _status: String,
+        #[serde(default)]
+        status: String,
         #[serde(flatten)]
         provider_fields: Map<String, Value>,
     },
@@ -792,13 +792,7 @@ impl ResponsesApiResponse {
         let object = parse_structured_object(&text, response_format);
 
         // Convert usage
-        let usage = self.usage.map(|u| super::interface::TokenUsage {
-            prompt_tokens: u.prompt_tokens,
-            completion_tokens: u.completion_tokens,
-            total_tokens: u.total_tokens,
-            cached_tokens: u.input_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_tokens: None,
-        });
+        let usage = responses_usage(self.usage, web_search_requests(&self.output));
 
         Ok(GenerateResponse {
             id: self.id,
@@ -946,6 +940,45 @@ fn extract_openai_error_message(value: &Value) -> Option<String> {
     None
 }
 
+fn web_search_requests(output: &[OutputItem]) -> u32 {
+    output
+        .iter()
+        .filter_map(|item| match item {
+            OutputItem::WebSearchCall {
+                id,
+                status,
+                provider_fields,
+            } => {
+                let is_search = match provider_fields.get("action") {
+                    None | Some(Value::Null) => status == "completed",
+                    Some(action) => action.get("type").and_then(Value::as_str) == Some("search"),
+                };
+                is_search.then_some(id)
+            }
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u32
+}
+
+fn responses_usage(usage: Option<ApiUsage>, web_search_requests: u32) -> Option<TokenUsage> {
+    match usage {
+        Some(u) => Some(TokenUsage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total_tokens,
+            cached_tokens: u.input_tokens_details.and_then(|d| d.cached_tokens),
+            cache_creation_tokens: None,
+            web_search_requests,
+        }),
+        None if web_search_requests > 0 => Some(TokenUsage {
+            web_search_requests,
+            ..Default::default()
+        }),
+        None => None,
+    }
+}
+
 fn openai_streaming_error(data: &str) -> SdkError {
     let message = serde_json::from_str::<Value>(data)
         .ok()
@@ -1055,6 +1088,7 @@ struct StreamingState {
     model: Option<String>,
     created_at: Option<i64>,
     usage: Option<ApiUsage>,
+    web_search_requests: u32,
     tool_calls: Vec<ToolCall>,
 }
 
@@ -1083,13 +1117,7 @@ impl StreamingState {
             model: self.model.unwrap_or_default(),
             created: self.created_at.map(|t| t as u64),
             text,
-            usage: self.usage.map(|u| TokenUsage {
-                prompt_tokens: u.prompt_tokens,
-                completion_tokens: u.completion_tokens,
-                total_tokens: u.total_tokens,
-                cached_tokens: u.input_tokens_details.and_then(|d| d.cached_tokens),
-                cache_creation_tokens: None,
-            }),
+            usage: responses_usage(self.usage, self.web_search_requests),
             finish_reason: Some("completed".to_string()),
             tool_calls: if self.tool_calls.is_empty() {
                 None
@@ -1195,6 +1223,7 @@ fn build_responses_stream(
                     "response.completed" => {
                         if let Ok(completed) = serde_json::from_str::<ResponseCompletedEvent>(&data) {
                             let tool_calls = tool_calls_from_output(&completed.response.output);
+                            state.web_search_requests = web_search_requests(&completed.response.output);
                             state.usage = completed.response.usage;
                             state.response_id = Some(completed.response.id);
                             state.model = Some(completed.response.model);
@@ -2002,6 +2031,51 @@ mod tests {
                 "results": [{"file_id": "file_1"}]
             })
         );
+    }
+
+    #[tokio::test]
+    async fn responses_count_search_actions_in_json_and_sse() {
+        for (count, omit_action) in [(0, false), (1, false), (3, false), (1, true)] {
+            let mut output = vec![
+                serde_json::json!({"type": "web_search_call", "id": "page", "action": {"type": "open_page"}}),
+                serde_json::json!({"type": "web_search_call", "id": "find", "action": {"type": "find_in_page"}}),
+                serde_json::json!({"type": "web_search_call", "id": "pending", "status": "in_progress"}),
+            ];
+            if omit_action {
+                output.push(serde_json::json!({
+                    "type": "web_search_call", "id": "complete", "status": "completed"
+                }));
+            }
+            for index in 0..(count - u32::from(omit_action)) {
+                output.push(serde_json::json!({
+                    "type": "web_search_call", "id": format!("search_{index}"),
+                    "action": {"type": "search", "queries": ["one", "two"]}
+                }));
+            }
+            let body = serde_json::json!({
+                "id": "response", "created_at": 1, "model": "gpt-6-luna", "status": "completed",
+                "output": output, "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}
+            });
+            let response: ResponsesApiResponse = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(
+                response
+                    .into_generate_response(&ResponseFormat::Text)
+                    .unwrap()
+                    .usage
+                    .unwrap()
+                    .web_search_requests,
+                count,
+            );
+            let event = serde_json::json!({"response": body});
+            let response = reqwest::Response::from(::http::Response::new(format!(
+                "event: response.completed\ndata: {event}\n\n"
+            )));
+            let mut stream = build_responses_stream(response, ResponseFormat::Text, 10).unwrap();
+            let Some(Ok(StreamChunk::Completed(response))) = stream.next().await else {
+                panic!("expected completion");
+            };
+            assert_eq!(response.usage.unwrap().web_search_requests, count);
+        }
     }
 
     #[test]

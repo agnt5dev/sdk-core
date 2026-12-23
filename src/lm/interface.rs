@@ -712,6 +712,8 @@ pub struct TokenUsage {
     /// are billed at a premium and are also counted within `prompt_tokens`.
     /// `None` for providers that do not report or charge for cache creation.
     pub cache_creation_tokens: Option<u32>,
+    /// Web search billing units observed in the provider response.
+    pub web_search_requests: u32,
 }
 
 /// Type of content block in a streaming response.

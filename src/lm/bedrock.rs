@@ -1182,6 +1182,7 @@ fn token_usage(prompt_tokens: Option<u32>, completion_tokens: Option<u32>) -> Op
         },
         cached_tokens: None,
         cache_creation_tokens: None,
+        web_search_requests: 0,
     })
 }
 
@@ -1651,6 +1652,7 @@ impl BedrockPartialResponse {
                 },
                 cached_tokens: self.cached_tokens,
                 cache_creation_tokens: self.cache_creation_tokens,
+                web_search_requests: 0,
             })
         };
 
@@ -1723,6 +1725,7 @@ impl BedrockUsage {
             total_tokens: total,
             cached_tokens: cache_read,
             cache_creation_tokens: cache_creation,
+            web_search_requests: 0,
         })
     }
 }

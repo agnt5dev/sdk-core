@@ -731,6 +731,12 @@ pub fn set_token_usage_attributes(span: &mut impl Span, usage: &TokenUsage) {
         ));
     }
 
+    if usage.web_search_requests > 0 {
+        span.set_attribute(KeyValue::new(
+            "agnt5.usage.web_search_requests",
+            i64::from(usage.web_search_requests),
+        ));
+    }
     if let Some(cached_tokens) = usage.cached_tokens {
         span.set_attribute(KeyValue::new(
             attributes::USAGE_CACHE_READ_TOKENS,
