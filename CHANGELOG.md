@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.3 - 2026-12-23
+
+### Added
+
+- `TokenUsage::web_search_requests` counts the provider-hosted web searches a model call is billed for, in streamed and complete responses. It is 0 when there were none.
+  - OpenAI Responses: each distinct search action. Opening a page or finding text in one doesn't count.
+  - Anthropic: the `web_search_requests` count Claude reports.
+  - Google: one per grounded prompt on Gemini 2, and one per distinct reported query on Gemini 3 and newer. Google may leave uncited queries out of the response, so that count can be low.
+- `ActivationUsage` and `ModelUsage` in the engine contract carry `web_search_requests`, and `ModelUsage` carries `web_search_cost_micros`, so the runtime can add search fees to a run's cost. Model call spans record a count above 0 as `agnt5.usage.web_search_requests`.
+
+### Upgrade
+
+- Code that builds `TokenUsage`, `ActivationUsage` or `ModelUsage` with every field listed has to set the new fields or end with `..Default::default()`.
+
 ## 0.7.2 - 2026-12-22
 
 ### Added
