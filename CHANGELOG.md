@@ -5,6 +5,7 @@
 ### Fixed
 
 - A pull worker's jobs carry on when its session expires, which happens once an hour. Each try of a completion uses the session the worker holds at that moment; before, every retry repeated the expired one, so the finished job waited out its lease and ran again. A lease renewal refused for an expired session registers a new session and renews under it; before, a worker whose slots were all busy cancelled the healthy run. A run still stops when its lease runs out without a renewal.
+- A connection to the runtime that goes silent during its TLS handshake no longer blocks the worker until the kernel drops it, about 16 minutes on Linux. The handshake now times out after 10 seconds, on first connects and reconnects, and a connect opens up to two more connections before it fails.
 
 ## 0.7.3 - 2026-12-23
 

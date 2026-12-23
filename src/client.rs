@@ -86,9 +86,22 @@ fn external_worker_ca_bundle() -> Result<Option<Vec<u8>>> {
     crate::external_worker_identity::server_ca_pem()
 }
 
+/// How long the other side may take to answer a TLS handshake. tonic's
+/// `connect_timeout` ends once TCP connects, so without this a connection that
+/// goes silent during the handshake waits until the kernel gives up on it,
+/// about 16 minutes on Linux.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many more connections one connect may open after a TLS handshake times
+/// out.
+const TLS_HANDSHAKE_RETRIES: usize = 2;
+
+/// Turn on TLS for an `https` endpoint, or with `tls` when given, and limit
+/// its handshake. The limit also applies when the channel reconnects.
 fn configure_channel_tls(
     endpoint: Endpoint,
     tls: Option<ClientTlsConfig>,
+    handshake_timeout: Duration,
 ) -> std::result::Result<Endpoint, tonic::transport::Error> {
     let tls = match tls {
         Some(tls) => Some(tls),
@@ -98,9 +111,43 @@ fn configure_channel_tls(
         None => None,
     };
     match tls {
-        Some(tls) => endpoint.tls_config(tls),
+        Some(tls) => endpoint.tls_config(tls.timeout(handshake_timeout)),
         None => Ok(endpoint),
     }
+}
+
+/// Connect, opening a new connection when a TLS handshake times out. Safe to
+/// repeat: no request goes out before the handshake is done. Other failures
+/// return at once, for the caller's own reconnect to handle.
+async fn connect_channel(
+    endpoint: &Endpoint,
+    handshake_retries: &mut usize,
+) -> std::result::Result<Channel, tonic::transport::Error> {
+    loop {
+        match endpoint.connect().await {
+            Err(error) if *handshake_retries > 0 && is_tls_handshake_timeout(&error) => {
+                *handshake_retries -= 1;
+                warn!(
+                    "TLS handshake with {} timed out; opening a new connection",
+                    endpoint.uri()
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
+/// tonic keeps the type of its handshake timeout private, so this goes by the
+/// message. The connect tests fail if a tonic upgrade changes it.
+fn is_tls_handshake_timeout(error: &tonic::transport::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.to_string().contains("TLS handshake timeout") {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 impl ExternalWorkerAuthority {
@@ -790,6 +837,13 @@ fn is_idle_poll_timeout(status: &tonic::Status) -> bool {
 impl WorkerCoordinatorClient {
     /// Create a new client connected to the Worker Coordinator
     pub async fn connect(endpoint: String) -> Result<Self> {
+        Self::connect_with_handshake_timeout(endpoint, TLS_HANDSHAKE_TIMEOUT).await
+    }
+
+    async fn connect_with_handshake_timeout(
+        endpoint: String,
+        handshake_timeout: Duration,
+    ) -> Result<Self> {
         let ConnectionAuth {
             endpoint,
             interceptor,
@@ -805,16 +859,19 @@ impl WorkerCoordinatorClient {
             code: crate::error::ErrorCode::ConnectionFailed,
             source: None,
         })?;
-        let channel = configure_channel_tls(channel, tls).map_err(|e| SdkError::Connection {
-            message: format!("Invalid worker TLS configuration: {}", e),
-            code: crate::error::ErrorCode::ConnectionFailed,
-            source: None,
+        let channel = configure_channel_tls(channel, tls, handshake_timeout).map_err(|e| {
+            SdkError::Connection {
+                message: format!("Invalid worker TLS configuration: {}", e),
+                code: crate::error::ErrorCode::ConnectionFailed,
+                source: None,
+            }
         })?;
         let channel = channel
             .connect_timeout(Duration::from_secs(10))
             .timeout(WORKER_COORDINATOR_RPC_TIMEOUT)
-            .http2_adaptive_window(true)
-            .connect()
+            .http2_adaptive_window(true);
+        let mut handshake_retries = TLS_HANDSHAKE_RETRIES;
+        let channel = connect_channel(&channel, &mut handshake_retries)
             .await
             .map_err(|e| {
                 // Expected during reconnection — debug level to avoid noisy logs
@@ -1658,6 +1715,13 @@ impl WriteActivationsCaller {
 impl EngineClient {
     /// Connect to the engine at the given endpoint with a pool of connections.
     pub async fn connect(endpoint: &str) -> Result<Self> {
+        Self::connect_with_handshake_timeout(endpoint, TLS_HANDSHAKE_TIMEOUT).await
+    }
+
+    async fn connect_with_handshake_timeout(
+        endpoint: &str,
+        handshake_timeout: Duration,
+    ) -> Result<Self> {
         let ConnectionAuth {
             endpoint,
             interceptor,
@@ -1677,6 +1741,9 @@ impl EngineClient {
         };
 
         let mut clients = Vec::with_capacity(ENGINE_POOL_SIZE);
+        // The whole pool shares the retries, so a silent endpoint can't cost a
+        // full set of timeouts for each of its connections.
+        let mut handshake_retries = TLS_HANDSHAKE_RETRIES;
         for i in 0..ENGINE_POOL_SIZE {
             let channel = Channel::from_shared(uri.clone()).map_err(|e| SdkError::Connection {
                 message: format!("Invalid engine endpoint {}: {}", endpoint, e),
@@ -1684,16 +1751,18 @@ impl EngineClient {
                 source: None,
             })?;
             let channel =
-                configure_channel_tls(channel, tls.clone()).map_err(|e| SdkError::Connection {
-                    message: format!("Invalid worker TLS configuration: {}", e),
-                    code: crate::error::ErrorCode::ConnectionFailed,
-                    source: None,
+                configure_channel_tls(channel, tls.clone(), handshake_timeout).map_err(|e| {
+                    SdkError::Connection {
+                        message: format!("Invalid worker TLS configuration: {}", e),
+                        code: crate::error::ErrorCode::ConnectionFailed,
+                        source: None,
+                    }
                 })?;
             let channel = channel
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
-                .http2_adaptive_window(true)
-                .connect()
+                .http2_adaptive_window(true);
+            let channel = connect_channel(&channel, &mut handshake_retries)
                 .await
                 .map_err(|e| {
                     debug!("Engine connection {} to {} failed: {:?}", i, endpoint, e);
@@ -2572,7 +2641,7 @@ mod tests {
 
         let endpoint = Channel::from_shared(format!("https://{address}"))
             .expect("test endpoint should be valid");
-        let error = configure_channel_tls(endpoint, None)
+        let error = configure_channel_tls(endpoint, None, TLS_HANDSHAKE_TIMEOUT)
             .expect("default HTTPS TLS configuration should be valid")
             .connect_timeout(Duration::from_secs(1))
             .connect()
@@ -2585,6 +2654,190 @@ mod tests {
             !error.contains("HttpsUriWithoutTlsSupport"),
             "HTTPS channel attempted to connect without TLS: {error}"
         );
+    }
+
+    const SHORT_HANDSHAKE: Duration = Duration::from_millis(200);
+    /// Far more than every attempt together needs, far less than the kernel
+    /// takes to drop a silent connection.
+    const NEVER_THIS_LONG: Duration = Duration::from_secs(10);
+
+    /// Accepts connections and never answers them. Returns its URL and how
+    /// many connections it has accepted.
+    async fn silent_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(listener.accept().await.unwrap());
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        (url, accepted)
+    }
+
+    #[tokio::test]
+    async fn engine_connect_gives_up_on_a_silent_tls_handshake() {
+        let (url, accepted) = silent_listener().await;
+        tokio::time::timeout(
+            NEVER_THIS_LONG,
+            EngineClient::connect_with_handshake_timeout(&url, SHORT_HANDSHAKE),
+        )
+        .await
+        .expect("connect must not outlast its handshake timeouts")
+        .expect_err("the listener never answers");
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1 + TLS_HANDSHAKE_RETRIES,
+            "one try and its retries for the whole pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_connect_gives_up_on_a_silent_tls_handshake() {
+        let (url, accepted) = silent_listener().await;
+        tokio::time::timeout(
+            NEVER_THIS_LONG,
+            WorkerCoordinatorClient::connect_with_handshake_timeout(url, SHORT_HANDSHAKE),
+        )
+        .await
+        .expect("connect must not outlast its handshake timeouts")
+        .expect_err("the listener never answers");
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1 + TLS_HANDSHAKE_RETRIES
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_handshake_that_did_not_time_out_is_not_retried() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                drop(listener.accept().await.unwrap());
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        // A long limit, so only the closed connection can end the handshake.
+        EngineClient::connect_with_handshake_timeout(&url, NEVER_THIS_LONG)
+            .await
+            .expect_err("the listener closes every connection");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A TLS server's configuration and the client configuration that trusts it.
+    fn test_tls() -> (tonic::transport::ServerTlsConfig, ClientTlsConfig) {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certificate = certified.cert.pem();
+        let identity = tonic::transport::Identity::from_pem(
+            certificate.clone(),
+            certified.signing_key.serialize_pem(),
+        );
+        (
+            tonic::transport::ServerTlsConfig::new().identity(identity),
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(certificate))
+                .domain_name("localhost"),
+        )
+    }
+
+    /// Serve gRPC over TLS on one accepted connection until told to stop.
+    fn serve_connection(
+        socket: tokio::net::TcpStream,
+        tls: tonic::transport::ServerTlsConfig,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let incoming = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(socket);
+                std::future::pending::<()>().await;
+            };
+            tonic::transport::Server::builder()
+                .tls_config(tls)
+                .unwrap()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming_shutdown(incoming, async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        stop
+    }
+
+    fn short_handshake_endpoint(
+        listener: &tokio::net::TcpListener,
+        tls: ClientTlsConfig,
+    ) -> Endpoint {
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        configure_channel_tls(
+            Channel::from_shared(url).unwrap(),
+            Some(tls),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_replaces_one_that_stalled_in_its_handshake() {
+        let (server_tls, client_tls) = test_tls();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = short_handshake_endpoint(&listener, client_tls);
+        let server = tokio::spawn(async move {
+            let (silent, _) = listener.accept().await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            (silent, serve_connection(socket, server_tls))
+        });
+
+        let mut retries = TLS_HANDSHAKE_RETRIES;
+        tokio::time::timeout(NEVER_THIS_LONG, connect_channel(&endpoint, &mut retries))
+            .await
+            .expect("connect must not outlast its handshake timeouts")
+            .expect("the second connection answers");
+        assert_eq!(retries, TLS_HANDSHAKE_RETRIES - 1);
+        drop(server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_gives_up_on_a_silent_tls_handshake() {
+        let (server_tls, client_tls) = test_tls();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = short_handshake_endpoint(&listener, client_tls);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            (listener, serve_connection(socket, server_tls))
+        });
+        let channel = connect_channel(&endpoint, &mut 0).await.unwrap();
+        let (listener, stop) = server.await.unwrap();
+        let mut client = EngineServiceClient::new(channel);
+        let status = client
+            .begin_activation(BeginActivationRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
+
+        // Close the working connection. The kernel still accepts the next one
+        // for the listener, but nothing answers it.
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status = tokio::time::timeout(
+            NEVER_THIS_LONG,
+            client.begin_activation(BeginActivationRequest::default()),
+        )
+        .await
+        .expect("the reconnect must not outlast its handshake timeout")
+        .unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+        assert!(
+            is_retryable_engine_status(&status),
+            "nothing was sent, so the call may be made again"
+        );
+        drop(listener);
     }
 
     #[test]
