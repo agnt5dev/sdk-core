@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A connection to the runtime that goes silent during its TLS handshake no longer blocks the worker until the kernel drops it, about 16 minutes on Linux. The handshake now times out after 10 seconds, on first connects and reconnects, and a connect opens up to two more connections before it fails.
+
 ## 0.7.3 - 2026-12-23
 
 ### Added
