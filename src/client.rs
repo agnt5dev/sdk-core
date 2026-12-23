@@ -834,6 +834,29 @@ fn is_idle_poll_timeout(status: &tonic::Status) -> bool {
         && status.message().to_ascii_lowercase().contains("timeout")
 }
 
+/// Keep a refused completion apart from a runtime that couldn't take it, so
+/// the caller knows whether sending it again can help.
+fn complete_job_error(e: tonic::Status) -> SdkError {
+    // The runtime refused the request itself, for example a result
+    // over the journal record limit. Keep that apart from a lost
+    // connection so the caller stops resending it.
+    if e.code() == tonic::Code::InvalidArgument {
+        return SdkError::InvalidArgument {
+            message: e.message().to_string(),
+            argument: None,
+        };
+    }
+    // A segment is sealed while its partition changes leader.
+    if e.message() == "segment sealed" {
+        return SdkError::Connection {
+            message: format!("CompleteJob failed: {e}"),
+            code: crate::error::ErrorCode::ConnectionFailed,
+            source: Some(Box::new(e)),
+        };
+    }
+    engine_append_status_error("CompleteJob", e)
+}
+
 impl WorkerCoordinatorClient {
     /// Create a new client connected to the Worker Coordinator
     pub async fn connect(endpoint: String) -> Result<Self> {
@@ -1451,20 +1474,7 @@ impl WorkerCoordinatorClient {
             .await
             .map_err(|e| {
                 error!("CompleteJob RPC failed: {}", e);
-                // The runtime refused the request itself, for example a result
-                // over the journal record limit. Keep that apart from a lost
-                // connection so the caller stops resending it.
-                if e.code() == tonic::Code::InvalidArgument {
-                    return SdkError::InvalidArgument {
-                        message: e.message().to_string(),
-                        argument: None,
-                    };
-                }
-                SdkError::Connection {
-                    message: format!("CompleteJob failed: {}", e),
-                    code: crate::error::ErrorCode::ConnectionFailed,
-                    source: None,
-                }
+                complete_job_error(e)
             })?
             .into_inner();
 
@@ -2967,6 +2977,27 @@ mod tests {
 
         let status = tonic::Status::failed_precondition("stale epoch on forward: 162 < 163");
         assert!(is_retryable_engine_status(&status));
+    }
+
+    #[test]
+    fn a_completion_during_a_leader_change_is_not_a_refusal() {
+        for status in [
+            tonic::Status::unavailable("partition not writable"),
+            tonic::Status::internal("not partition owner"),
+            tonic::Status::failed_precondition("segment sealed"),
+            tonic::Status::failed_precondition("stale epoch on forward: 162 < 163"),
+        ] {
+            let error = complete_job_error(status);
+            assert!(matches!(error, SdkError::Connection { .. }), "{error}");
+        }
+        for status in [
+            tonic::Status::failed_precondition("lease fence mismatch for run run-1: released"),
+            tonic::Status::already_exists("the run has another outcome"),
+            tonic::Status::permission_denied("worker session does not own this lease"),
+        ] {
+            let error = complete_job_error(status);
+            assert!(matches!(error, SdkError::Rejected { .. }), "{error}");
+        }
     }
 
     #[test]

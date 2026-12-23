@@ -27,6 +27,11 @@ struct RuntimeFixture {
     runtime_capabilities: std::sync::Mutex<Vec<String>>,
     /// Metadata the first job carries beside the project and deployment.
     job_metadata: std::sync::Mutex<HashMap<String, String>>,
+    /// The session the runtime holds as current, once another slot has
+    /// re-registered. CompleteJob under any other is refused, as the runtime
+    /// refuses it with "worker session is not active".
+    current_session: std::sync::Mutex<Option<String>>,
+    acknowledged: AtomicUsize,
     /// The metadata of each dispatch the handler got.
     dispatched: std::sync::Mutex<Vec<HashMap<String, String>>>,
 }
@@ -48,6 +53,8 @@ impl RuntimeFixture {
             runtime_capabilities: std::sync::Mutex::new(Vec::new()),
             job_metadata: std::sync::Mutex::new(HashMap::new()),
             dispatched: std::sync::Mutex::new(Vec::new()),
+            current_session: std::sync::Mutex::new(None),
+            acknowledged: AtomicUsize::new(0),
         })
     }
 
@@ -113,14 +120,26 @@ impl RuntimeFixture {
         }
     }
 
-    async fn complete(&self, request: CompleteJobRequest) -> CompleteJobResponse {
+    async fn complete(
+        &self,
+        request: CompleteJobRequest,
+    ) -> std::result::Result<CompleteJobResponse, tonic::Status> {
+        let session = request.worker_session_id.clone();
         self.completions.lock().unwrap().push(request);
         self.completion_entered.add_permits(1);
         self.completion_release.acquire().await.unwrap().forget();
-        CompleteJobResponse {
+        if let Some(current) = self.current_session.lock().unwrap().as_ref() {
+            if *current != session {
+                return Err(tonic::Status::permission_denied(
+                    "worker session is not active",
+                ));
+            }
+        }
+        self.acknowledged.fetch_add(1, Ordering::SeqCst);
+        Ok(CompleteJobResponse {
             acknowledged: true,
             ..Default::default()
-        }
+        })
     }
 
     async fn handle(&self, message: RuntimeMessage) -> Result<Option<ServiceMessage>> {
@@ -215,7 +234,28 @@ where
                 unary!(RenewJobLeaseRequest, RenewJobLeaseResponse, renew)
             }
             "/api.v1.EngineService/CompleteJob" => {
-                unary!(CompleteJobRequest, CompleteJobResponse, complete)
+                struct Method(Arc<RuntimeFixture>);
+                impl tonic::server::UnaryService<CompleteJobRequest> for Method {
+                    type Response = CompleteJobResponse;
+                    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                    fn call(
+                        &mut self,
+                        request: tonic::Request<CompleteJobRequest>,
+                    ) -> Self::Future {
+                        let fixture = self.0.clone();
+                        Box::pin(async move {
+                            fixture
+                                .complete(request.into_inner())
+                                .await
+                                .map(tonic::Response::new)
+                        })
+                    }
+                }
+                let method = Method(self.0.clone());
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(method, request).await)
+                })
             }
             _ => Box::pin(async {
                 Ok(http::Response::builder()
@@ -877,4 +917,160 @@ async fn a_pulled_run_with_something_recorded_gets_no_step_writes() {
     )
     .await;
     assert_eq!(step_write_keys(&metadata), (None, None));
+}
+
+/// The runtime holds every CompleteJob without answering while a partition
+/// has no leader. That can take longer than a few tries, but not longer than
+/// the lease, so the result has to arrive once it answers again.
+#[tokio::test]
+async fn result_survives_a_leader_change_shorter_than_the_lease() {
+    let (fixture, worker, server) = fixture_worker().await;
+    let handler_fixture = fixture.clone();
+    let handled = Arc::new(AtomicUsize::new(0));
+    let runs = handled.clone();
+    let handler = move |message, _| {
+        let fixture = handler_fixture.clone();
+        runs.fetch_add(1, Ordering::SeqCst);
+        async move { fixture.handle(message).await }
+    };
+    let (_shutdown, rx) = tokio::sync::watch::channel(false);
+    let task = worker.spawn_parked_poll_task(
+        flume::unbounded().0,
+        handler,
+        rx,
+        1,
+        Arc::new(AtomicUsize::new(0)),
+        vec![],
+        vec![],
+    );
+    fixture.handler_release.add_permits(1);
+    // Three tries of three seconds each are over by now.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    fixture.completion_release.add_permits(100);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while fixture.acknowledged.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    task.abort();
+    server.abort();
+    let completions = fixture.completions.lock().unwrap();
+    assert!(
+        fixture.acknowledged.load(Ordering::SeqCst) > 0,
+        "the worker dropped a finished run's result after {} tries, with its lease still valid",
+        completions.len()
+    );
+    assert!(completions
+        .iter()
+        .all(|completion| *completion == completions[0]));
+    assert_eq!(handled.load(Ordering::SeqCst), 1, "the run executed again");
+}
+
+/// A result the runtime won't take must not hold up a stopping worker.
+#[tokio::test]
+async fn pull_drain_deadline_ends_a_completion_the_runtime_never_answers() {
+    let (fixture, worker, server) = fixture_worker().await;
+    let handler_fixture = fixture.clone();
+    let handler = move |message, _| {
+        let fixture = handler_fixture.clone();
+        async move { fixture.handle(message).await }
+    };
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let task = worker.spawn_parked_poll_task(
+        flume::unbounded().0,
+        handler,
+        rx,
+        1,
+        Arc::new(AtomicUsize::new(0)),
+        vec![],
+        vec![],
+    );
+    fixture.handler_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), fixture.completion_entered.acquire())
+        .await
+        .expect("no CompleteJob was sent")
+        .unwrap()
+        .forget();
+    tokio::time::pause();
+    let stopping = tokio::time::Instant::now();
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+    assert!(stopping.elapsed() <= PULL_SHUTDOWN_DRAIN_TIMEOUT + Duration::from_secs(1));
+    server.abort();
+}
+
+/// A session another slot replaces; this slot never can.
+struct SharedSession(TokioMutex<String>);
+
+#[async_trait::async_trait]
+impl WorkerSessionSource for SharedSession {
+    async fn current(&self) -> String {
+        self.0.lock().await.clone()
+    }
+
+    async fn refresh(&self, observed: &str) -> bool {
+        self.current().await != observed
+    }
+}
+
+/// Another slot re-registers the worker while a completion is in flight. The
+/// runtime then refuses the session the completion was built with.
+#[tokio::test]
+async fn result_survives_another_slot_refreshing_the_worker_session() {
+    let (fixture, worker, server) = fixture_worker().await;
+    let session = Arc::new(SharedSession(TokioMutex::new("session-1".to_string())));
+    let mut client = WorkerCoordinatorClient::connect(worker.config.coordinator_endpoint.clone())
+        .await
+        .unwrap();
+    let completing = {
+        let session = session.clone();
+        let (queue, locks) = (worker.journal_queue.clone(), RunFlushLocks::default());
+        tokio::spawn(async move {
+            complete_or_forward_parked_response(
+                &mut client,
+                ServiceMessage {
+                    message_type: Some(service_message::MessageType::FunctionResponse(
+                        DispatchComponentResponse {
+                            success: true,
+                            event_type: "run.completed".into(),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+                "run",
+                "lease",
+                0,
+                &HashMap::new(),
+                "worker",
+                session.as_ref(),
+                "project",
+                0,
+                &flume::unbounded().0,
+                &queue,
+                &locks,
+                &Default::default(),
+            )
+            .await
+        })
+    };
+    fixture.completion_entered.acquire().await.unwrap().forget();
+    // The first attempt is in flight under session-1 when the refresh lands.
+    *fixture.current_session.lock().unwrap() = Some("session-2".into());
+    *session.0.lock().await = "session-2".into();
+    fixture.completion_release.add_permits(100);
+    let started = Instant::now();
+    let completed = completing.await.unwrap();
+    let sent: Vec<_> = fixture
+        .completions
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.worker_session_id.clone())
+        .collect();
+    server.abort();
+    assert!(
+        completed,
+        "the worker gave up {:?} after the refresh; it sent {sent:?}",
+        started.elapsed()
+    );
 }
