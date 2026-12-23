@@ -3993,9 +3993,17 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
             };
             if session_refused && matches!(authority.session, ActiveLeaseSession::Pull(_)) {
                 crate::telemetry::record_lease_renewal(authority.mode_label(), "session_inactive");
+                // A registration that stalls must not keep the run going past
+                // its lease.
+                let remaining = Duration::from_millis(
+                    lease_expires_at_ms.saturating_sub(current_time_ms()).max(0) as u64,
+                );
                 let refreshed = tokio::select! {
                     _ = &mut stop_rx => return,
-                    refreshed = authority.refresh_session(&sent_session) => refreshed,
+                    refreshed = tokio::time::timeout(
+                        remaining,
+                        authority.refresh_session(&sent_session),
+                    ) => refreshed.unwrap_or(false),
                 };
                 warn!(
                     "Execution lease renewal was refused under an inactive worker session: run_id={} lease_id={} refreshed={}",
@@ -8414,6 +8422,52 @@ mod tests {
         let (sent, stopped) = renew_for(&sessions, 500, Duration::from_millis(900)).await;
         assert!(stopped, "a run must not outlive its lease");
         assert!(sent.len() <= 12, "{} renewals in one lease", sent.len());
+    }
+
+    /// Registering a new session can stall for longer than the lease has left.
+    #[tokio::test]
+    async fn a_stalled_session_refresh_does_not_keep_a_run_past_its_lease() {
+        struct StalledRefresh;
+        #[async_trait::async_trait]
+        impl WorkerSessionSource for StalledRefresh {
+            async fn current(&self) -> String {
+                "session-1".to_string()
+            }
+
+            async fn refresh(&self, _: &str) -> bool {
+                std::future::pending().await
+            }
+        }
+        let revoked: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
+        let (_stop, stop_rx) = tokio::sync::oneshot::channel();
+        let task = spawn_active_lease_renewal(
+            OneLiveSession {
+                live: "session-2",
+                completions: Vec::new(),
+                renewals: Default::default(),
+            },
+            ActiveLeaseAuthority {
+                worker_id: "worker-1".into(),
+                project_id: "project-1".into(),
+                deployment_id: "deployment-1".into(),
+                run_id: "run-1".into(),
+                lease_id: "lease-7".into(),
+                attempt: 0,
+                lease_timeout_ms: 300,
+                lease_expires_at_ms: current_time_ms() + 300,
+                session: ActiveLeaseSession::Pull(Arc::new(StalledRefresh)),
+            },
+            revoked.clone(),
+            Default::default(),
+            Default::default(),
+            stop_rx,
+        )
+        .expect("a leased run is renewed");
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the refresh outlived the lease")
+            .unwrap();
+        assert!(execution_is_revoked(&revoked, "run-1"));
     }
 
     #[tokio::test]
