@@ -324,6 +324,9 @@ impl Drop for WorkerSlotPhaseGuard {
 #[path = "checkpoint_writer.rs"]
 mod checkpoint_writer;
 use checkpoint_writer::{CheckpointWrite, RunFlushLocks};
+#[path = "run_start.rs"]
+mod run_start;
+use run_start::{commit_run_start, run_started_record, RunStart, RunStartMode, RUN_START_RETRY};
 
 async fn await_checkpoint_ack<F, T>(
     future: F,
@@ -1030,6 +1033,7 @@ pub struct Worker {
     /// triggered only after `run.started`, preventing a blocked language event
     /// loop from claiming the worker's full concurrency budget.
     slot_phases: WorkerSlotPhases,
+    run_start_mode: RunStartMode,
 }
 
 // Implement Debug manually to avoid requiring Debug on JournalEventQueue's internals
@@ -3263,6 +3267,7 @@ struct ParkedPollContext {
     journal_queue: JournalEventQueue,
     journal_flush_locks: RunFlushLocks,
     slot_phases: WorkerSlotPhases,
+    run_start_mode: RunStartMode,
     open_poll_slots: Arc<std::sync::atomic::AtomicUsize>,
     /// Live slot count (parked + busy), shared with the supervisor.
     total_slots: Arc<std::sync::atomic::AtomicUsize>,
@@ -3616,7 +3621,6 @@ where
                 // ramp decisions must see accurate demand even if the handler
                 // panics or is cancelled.
                 let _busy = InFlightGuard::enter(&ctx.busy_slots);
-                let running = InFlightGuard::enter(&ctx.running_slots);
                 // The runtime's "nothing recorded" mark, read from this
                 // assignment before the job becomes a dispatch.
                 let assignment_has_nothing_recorded =
@@ -3732,6 +3736,69 @@ where
                     .as_ref()
                     .map(|handle| AbortTaskOnDrop(handle.abort_handle()));
 
+                let mut committed_start = None;
+                if ctx.run_start_mode.commits(
+                    crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY,
+                    |capability| client.negotiated_protocol_capability(capability),
+                ) {
+                    if let Some(record) = run_started_record(&runtime_message, &ctx.project_id) {
+                        let lease_left_ms = if lease_expires_at_ms > 0 {
+                            lease_expires_at_ms.saturating_sub(current_time_ms())
+                        } else {
+                            lease_timeout_ms
+                        };
+                        let lease_ends = tokio::time::Instant::now()
+                            + Duration::from_millis(lease_left_ms.max(0) as u64);
+                        let start = commit_run_start(
+                            &mut client,
+                            record,
+                            session.as_ref(),
+                            lease_ends,
+                            || execution_is_revoked(&ctx.revoked_executions, &run_id),
+                            &RUN_START_RETRY,
+                        )
+                        .await;
+                        match start {
+                            RunStart::Committed => {
+                                committed_start = Some(
+                                    ctx.journal_queue.hold_committed_start(&run_id, &lease_id),
+                                );
+                            }
+                            RunStart::Unsupported => {}
+                            RunStart::NotOurs => {
+                                info!(
+                                    agnt5.run.id = %run_id,
+                                    lease_id = %lease_id,
+                                    "Dropping an assignment whose start was not committed"
+                                );
+                                // The run may have come back to another slot of
+                                // this worker, whose tracking this isn't.
+                                let still_tracked = ctx
+                                    .pending_lease_ids
+                                    .lock()
+                                    .map(|mut map| {
+                                        map.get(&run_id) == Some(&lease_id)
+                                            && map.remove(&run_id).is_some()
+                                    })
+                                    .unwrap_or(false);
+                                if still_tracked {
+                                    ctx.journal_queue.release_run(&run_id);
+                                    if let Ok(mut map) = ctx.streaming_runs.lock() {
+                                        map.remove(&run_id);
+                                    }
+                                }
+                                let _ = renew_stop_tx.send(());
+                                if let Some(handle) = renewal {
+                                    let _ = handle.await;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let _committed_start = committed_start;
+
+                let running = InFlightGuard::enter(&ctx.running_slots);
                 let (slot_response_tx, slot_response_rx) = flume::unbounded::<ServiceMessage>();
                 let handler_future = execute_runtime_message_for_response(
                     &worker_name,
@@ -4128,6 +4195,7 @@ impl Worker {
             engine_client: Arc::new(TokioMutex::new(None)),
             journal_flush_locks: RunFlushLocks::default(),
             slot_phases: WorkerSlotPhases::default(),
+            run_start_mode: RunStartMode::from_env(),
         }
     }
 
@@ -5067,6 +5135,12 @@ impl Worker {
         if event_type == "run.started" {
             self.mark_execution_started(&run_id);
         }
+        if self
+            .journal_queue
+            .start_already_committed(&run_id, &event_type)
+        {
+            return Ok(());
+        }
         let mut merged = self.metadata_for_request(metadata);
         let project_id = canonical_project_id_from_metadata(&merged).unwrap_or_default();
         merged = with_project_metadata(merged, &project_id);
@@ -5682,7 +5756,7 @@ impl Worker {
     /// (run_id, event_type, data, sequence, metadata, timestamp_ns)
     pub async fn emit_checkpoint_batch(
         &self,
-        events: Vec<(String, String, Vec<u8>, i64, HashMap<String, String>, i64)>,
+        mut events: Vec<(String, String, Vec<u8>, i64, HashMap<String, String>, i64)>,
     ) -> Result<()> {
         if events.is_empty() {
             return Ok(());
@@ -5692,6 +5766,14 @@ impl Worker {
             if event_type == "run.started" {
                 self.mark_execution_started(run_id);
             }
+        }
+        events.retain(|(run_id, event_type, ..)| {
+            !self
+                .journal_queue
+                .start_already_committed(run_id, event_type)
+        });
+        if events.is_empty() {
+            return Ok(());
         }
 
         let mut run_ids: Vec<_> = events.iter().map(|event| event.0.clone()).collect();
@@ -7597,6 +7679,15 @@ impl Worker {
         let journal_queue = self.journal_queue.clone();
         let journal_flush_locks = self.journal_flush_locks.clone();
         let slot_phases = self.slot_phases.clone();
+        let run_start_mode = self.run_start_mode;
+        // Offered here and not with the shared list, since only pulled jobs
+        // commit their start.
+        let mut supported_protocol_capabilities = supported_protocol_capabilities;
+        supported_protocol_capabilities.extend(
+            run_start_mode
+                .advertised(crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY)
+                .map(str::to_string),
+        );
         let cancel_tokens = self.cancel_tokens.clone();
         let cancel_hook = self.cancel_hook.clone();
         let revoked_executions = self.revoked_executions.clone();
@@ -7752,6 +7843,7 @@ impl Worker {
                 journal_queue,
                 journal_flush_locks,
                 slot_phases,
+                run_start_mode,
                 open_poll_slots,
                 total_slots: total_slots.clone(),
                 busy_slots: busy_slots.clone(),
@@ -11370,6 +11462,10 @@ mod checkpoint_contract_tests;
 #[cfg(test)]
 #[path = "worker_pull_shutdown_tests.rs"]
 mod pull_shutdown_tests;
+
+#[cfg(test)]
+#[path = "run_start_tests.rs"]
+mod run_start_tests;
 
 #[cfg(test)]
 #[path = "worker_slot_growth_tests.rs"]

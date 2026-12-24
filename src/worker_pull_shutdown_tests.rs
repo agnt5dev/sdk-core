@@ -8,23 +8,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use tonic::codegen::{Body, BoxFuture, Service, StdError};
 
-struct RuntimeFixture {
-    polls: AtomicUsize,
+pub(super) struct RuntimeFixture {
+    pub(super) polls: AtomicUsize,
     register_entered: Semaphore,
     register_release: Semaphore,
     poll_entered: Semaphore,
     handler_entered: Semaphore,
     handler_release: Semaphore,
     completion_entered: Semaphore,
-    completion_release: Semaphore,
-    completions: std::sync::Mutex<Vec<CompleteJobRequest>>,
+    pub(super) completion_release: Semaphore,
+    pub(super) completions: std::sync::Mutex<Vec<CompleteJobRequest>>,
     /// Revoked runs the polls after the first return in turn, early and with
     /// no job. Once they run out, polls park until the test ends.
     revoked_on_later_polls: std::sync::Mutex<VecDeque<Vec<RevokedRun>>>,
     /// Revoked runs the first poll returns beside its job.
     revoked_with_job: std::sync::Mutex<Vec<RevokedRun>>,
     /// The protocol capabilities the runtime offers when the worker registers.
-    runtime_capabilities: std::sync::Mutex<Vec<String>>,
+    pub(super) runtime_capabilities: std::sync::Mutex<Vec<String>>,
     /// Metadata the first job carries beside the project and deployment.
     job_metadata: std::sync::Mutex<HashMap<String, String>>,
     /// The session the runtime holds as current, once another slot has
@@ -34,6 +34,14 @@ struct RuntimeFixture {
     acknowledged: AtomicUsize,
     /// The metadata of each dispatch the handler got.
     dispatched: std::sync::Mutex<Vec<HashMap<String, String>>>,
+    /// Jobs the polls after the first return in turn.
+    pub(super) later_jobs: std::sync::Mutex<VecDeque<JobAssignment>>,
+    /// Every record sent through Append or AppendBatch, whatever the answer.
+    pub(super) appended: std::sync::Mutex<Vec<Record>>,
+    /// How AppendBatch answers its next calls. Once they run out, it accepts.
+    pub(super) append_answers: std::sync::Mutex<VecDeque<tonic::Status>>,
+    pub(super) append_entered: Semaphore,
+    pub(super) append_release: Semaphore,
 }
 
 impl RuntimeFixture {
@@ -55,30 +63,48 @@ impl RuntimeFixture {
             dispatched: std::sync::Mutex::new(Vec::new()),
             current_session: std::sync::Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
+            later_jobs: std::sync::Mutex::new(VecDeque::new()),
+            appended: std::sync::Mutex::new(Vec::new()),
+            append_answers: std::sync::Mutex::new(VecDeque::new()),
+            append_entered: Semaphore::new(0),
+            append_release: Semaphore::new(1_000),
         })
     }
 
-    async fn register(&self, _: RegisterWorkerSessionRequest) -> RegisterWorkerSessionResponse {
+    async fn register(
+        &self,
+        _: RegisterWorkerSessionRequest,
+    ) -> std::result::Result<RegisterWorkerSessionResponse, tonic::Status> {
         self.register_entered.add_permits(1);
         self.register_release.acquire().await.unwrap().forget();
-        RegisterWorkerSessionResponse {
+        Ok(RegisterWorkerSessionResponse {
             worker_session_id: "shutdown-test-session".into(),
             expires_at_ms: current_time_ms() + 300_000,
             supported_protocol_capabilities: self.runtime_capabilities.lock().unwrap().clone(),
             ..Default::default()
-        }
+        })
     }
 
-    async fn poll(&self, request: PollJobRequest) -> PollJobResponse {
+    async fn poll(
+        &self,
+        request: PollJobRequest,
+    ) -> std::result::Result<PollJobResponse, tonic::Status> {
         assert_eq!(request.worker_session_id, "shutdown-test-session");
         self.poll_entered.add_permits(1);
         let poll = self.polls.fetch_add(1, Ordering::SeqCst);
         if poll > 0 {
             if let Some(revoked_runs) = self.revoked_on_later_polls.lock().unwrap().pop_front() {
-                return PollJobResponse {
+                return Ok(PollJobResponse {
                     revoked_runs,
                     ..Default::default()
-                };
+                });
+            }
+            let job = self.later_jobs.lock().unwrap().pop_front();
+            if job.is_some() {
+                return Ok(PollJobResponse {
+                    job,
+                    ..Default::default()
+                });
             }
         }
         if poll == 0 {
@@ -87,7 +113,7 @@ impl RuntimeFixture {
                 ("deployment_id".into(), "shutdown-deployment".into()),
             ]);
             metadata.extend(self.job_metadata.lock().unwrap().clone());
-            PollJobResponse {
+            Ok(PollJobResponse {
                 job: Some(JobAssignment {
                     job_id: "shutdown-test-run".into(),
                     run_id: "shutdown-test-run".into(),
@@ -102,22 +128,28 @@ impl RuntimeFixture {
                 }),
                 revoked_runs: std::mem::take(&mut *self.revoked_with_job.lock().unwrap()),
                 ..Default::default()
-            }
+            })
         } else {
             std::future::pending().await
         }
     }
 
-    async fn capacity(&self, _: ReportWorkerCapacityRequest) -> ReportWorkerCapacityResponse {
-        ReportWorkerCapacityResponse::default()
+    async fn capacity(
+        &self,
+        _: ReportWorkerCapacityRequest,
+    ) -> std::result::Result<ReportWorkerCapacityResponse, tonic::Status> {
+        Ok(ReportWorkerCapacityResponse::default())
     }
 
-    async fn renew(&self, _: RenewJobLeaseRequest) -> RenewJobLeaseResponse {
-        RenewJobLeaseResponse {
+    async fn renew(
+        &self,
+        _: RenewJobLeaseRequest,
+    ) -> std::result::Result<RenewJobLeaseResponse, tonic::Status> {
+        Ok(RenewJobLeaseResponse {
             renewed: true,
             lease_expires_at_ms: current_time_ms() + 300_000,
             ..Default::default()
-        }
+        })
     }
 
     async fn complete(
@@ -138,6 +170,34 @@ impl RuntimeFixture {
         self.acknowledged.fetch_add(1, Ordering::SeqCst);
         Ok(CompleteJobResponse {
             acknowledged: true,
+            ..Default::default()
+        })
+    }
+
+    async fn append_batch(
+        &self,
+        request: AppendBatchRequest,
+    ) -> std::result::Result<AppendBatchResponse, tonic::Status> {
+        let count = request.records.len();
+        self.appended.lock().unwrap().extend(request.records);
+        self.append_entered.add_permits(1);
+        self.append_release.acquire().await.unwrap().forget();
+        if let Some(refusal) = self.append_answers.lock().unwrap().pop_front() {
+            return Err(refusal);
+        }
+        Ok(AppendBatchResponse {
+            offsets: (1..=count as u64).collect(),
+            written_count: count as i32,
+        })
+    }
+
+    async fn append(
+        &self,
+        request: AppendRequest,
+    ) -> std::result::Result<AppendResponse, tonic::Status> {
+        self.appended.lock().unwrap().extend(request.record);
+        Ok(AppendResponse {
+            offset: 1,
             ..Default::default()
         })
     }
@@ -205,9 +265,10 @@ where
                     fn call(&mut self, request: tonic::Request<$request>) -> Self::Future {
                         let fixture = self.0.clone();
                         Box::pin(async move {
-                            Ok(tonic::Response::new(
-                                fixture.$method(request.into_inner()).await,
-                            ))
+                            fixture
+                                .$method(request.into_inner())
+                                .await
+                                .map(tonic::Response::new)
                         })
                     }
                 }
@@ -234,28 +295,11 @@ where
                 unary!(RenewJobLeaseRequest, RenewJobLeaseResponse, renew)
             }
             "/api.v1.EngineService/CompleteJob" => {
-                struct Method(Arc<RuntimeFixture>);
-                impl tonic::server::UnaryService<CompleteJobRequest> for Method {
-                    type Response = CompleteJobResponse;
-                    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-                    fn call(
-                        &mut self,
-                        request: tonic::Request<CompleteJobRequest>,
-                    ) -> Self::Future {
-                        let fixture = self.0.clone();
-                        Box::pin(async move {
-                            fixture
-                                .complete(request.into_inner())
-                                .await
-                                .map(tonic::Response::new)
-                        })
-                    }
-                }
-                let method = Method(self.0.clone());
-                Box::pin(async move {
-                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                    Ok(grpc.unary(method, request).await)
-                })
+                unary!(CompleteJobRequest, CompleteJobResponse, complete)
+            }
+            "/api.v1.EngineService/Append" => unary!(AppendRequest, AppendResponse, append),
+            "/api.v1.EngineService/AppendBatch" => {
+                unary!(AppendBatchRequest, AppendBatchResponse, append_batch)
             }
             _ => Box::pin(async {
                 Ok(http::Response::builder()
@@ -269,7 +313,7 @@ where
     }
 }
 
-async fn fixture_worker() -> (Arc<RuntimeFixture>, Worker, tokio::task::JoinHandle<()>) {
+pub(super) async fn fixture_worker() -> (Arc<RuntimeFixture>, Worker, tokio::task::JoinHandle<()>) {
     let fixture = RuntimeFixture::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());

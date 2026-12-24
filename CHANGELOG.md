@@ -5,6 +5,7 @@
 ### Added
 
 - A pull worker names its run when it reads saved state, as it already did when it wrote it, and `RuntimeServiceRequest` carries `run_id`. A runtime that keeps a dev session's saved state apart from production's needs this. Workers announce it as `saved_data_environment_v1`. If the worker's session has expired, the read is sent again on a new one.
+- A pull worker can commit `run.started` as soon as it receives a run, and run user code only after the runtime has it. It does so for every attempt, resumed workflows included, with one extra durable append per attempt. The start is sent again, unchanged, until the runtime answers or the assignment's lease ends. If the lease has moved or ended, the worker drops the job without running user code. If the runtime doesn't take the record, the run goes on as before, with the start in its usual place. The rest of the lifecycle still travels with `CompleteJob`, and the start isn't repeated there. This is off by default; `AGNT5_RUN_STARTED_ON_RECEIPT=enabled` turns it on while the protocol capability that negotiates it is being settled. Push and serverless workers are unchanged.
 
 ### Upgrade
 

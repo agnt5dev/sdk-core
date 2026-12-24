@@ -658,6 +658,12 @@ pub const SAVED_DATA_ENVIRONMENT_V1_CAPABILITY: &str = "saved_data_environment_v
 /// `AGNT5_ACTIVATION_WRITES=classic` stops advertising it, and a runtime
 /// without it leaves the worker on the classic calls.
 pub const ACTIVATION_WRITES_V1_CAPABILITY: &str = "activation_writes_v1";
+/// The worker commits `run.started` for each assignment before user code runs,
+/// so a runtime that negotiated it can expect the start soon after the grant.
+/// The protocol hasn't settled on a name yet, so nothing is advertised. Naming
+/// it here is all it takes to offer it and to commit only for sessions that
+/// negotiated it.
+pub(crate) const RUN_STARTED_ON_RECEIPT_CAPABILITY: Option<&str> = None;
 
 fn pull_completion_lifecycle_enabled() -> bool {
     !std::env::var("AGNT5_PULL_COMPLETION_LIFECYCLE")
