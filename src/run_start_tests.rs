@@ -1,0 +1,1072 @@
+//! A pulled run's start is on the journal before its user code runs, once per
+//! lease, and not at all where the runtime or the switch says so.
+use super::pull_shutdown_tests::{fixture_worker, RuntimeFixture};
+use super::run_start::{RunStartSender, RUN_START_EXTENDS_LEASE_FOR};
+use super::*;
+use crate::pb::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const NAME: &str = "a_name_for_tests";
+
+#[test]
+fn the_switch_reads_enabled_and_disabled_and_nothing_else() {
+    for (value, mode) in [
+        (Some("enabled"), RunStartMode::Enabled),
+        (Some(" Enabled "), RunStartMode::Enabled),
+        (Some("DISABLED"), RunStartMode::Disabled),
+        (Some("true"), RunStartMode::Negotiated),
+        (Some(""), RunStartMode::Negotiated),
+        (None, RunStartMode::Negotiated),
+    ] {
+        assert_eq!(RunStartMode::parse(value), mode, "{value:?}");
+    }
+}
+
+#[test]
+fn an_unnamed_capability_is_never_advertised_and_needs_the_switch() {
+    for mode in [
+        RunStartMode::Negotiated,
+        RunStartMode::Enabled,
+        RunStartMode::Disabled,
+    ] {
+        assert_eq!(mode.advertised(None), None);
+        assert_eq!(
+            mode.commits(None, |_| panic!("nothing to negotiate")),
+            mode == RunStartMode::Enabled
+        );
+    }
+}
+
+#[test]
+fn a_named_capability_is_advertised_and_used_only_where_negotiated() {
+    for mode in [RunStartMode::Negotiated, RunStartMode::Enabled] {
+        assert_eq!(mode.advertised(Some(NAME)), Some(NAME));
+        assert!(mode.commits(Some(NAME), |capability| capability == NAME));
+        assert!(
+            !mode.commits(Some(NAME), |_| false),
+            "an older runtime keeps the lifecycle it knows"
+        );
+    }
+    assert_eq!(RunStartMode::Disabled.advertised(Some(NAME)), None);
+    assert!(!RunStartMode::Disabled.commits(Some(NAME), |_| true));
+}
+
+fn dispatch(input: &[u8]) -> RuntimeMessage {
+    let (mut message, ..) = runtime_message_from_job_assignment(
+        JobAssignment {
+            job_id: "0123456789".into(),
+            run_id: "0123456789".into(),
+            component_name: "greet".into(),
+            component_type: ComponentType::Workflow as i32,
+            input_data: input.to_vec(),
+            lease_id: "lease-1".into(),
+            attempt: 2,
+            metadata: HashMap::from([
+                ("project_id".into(), "project-1".into()),
+                ("assignment_commit_offset".into(), "42".into()),
+                ("caller_secret".into(), "not ours to copy".into()),
+            ]),
+            ..Default::default()
+        },
+        30_000,
+    )
+    .unwrap();
+    stamp_execution_authority_metadata(&mut message, "worker-1", "session-1", "pull");
+    message
+}
+
+#[test]
+fn the_start_carries_the_lease_it_is_for() {
+    let record = run_started_record(&dispatch(br#"{"name":"Ada"}"#), "unused").unwrap();
+    assert_eq!(record.event_type, "run.started");
+    assert_eq!(record.project_id, "project-1");
+    assert_eq!(record.run_id, "0123456789");
+    // Component records name this as their parent, in every SDK.
+    assert_eq!(record.correlation_id, "01234567");
+    assert_eq!(record.parent_event_id, "");
+    for (key, value) in [
+        ("dispatch_mode", "pull"),
+        ("worker_id", "worker-1"),
+        ("worker_session_id", "session-1"),
+        ("lease_id", "lease-1"),
+        ("lease_attempt", "2"),
+        ("assignment_commit_offset", "42"),
+    ] {
+        assert_eq!(record.metadata.get(key).map(String::as_str), Some(value));
+    }
+    assert!(!record.metadata.contains_key("caller_secret"));
+    let data: serde_json::Value = serde_json::from_slice(&record.data).unwrap();
+    assert_eq!(data["name"], "greet");
+    assert_eq!(data["component_type"], "run");
+    assert_eq!(data["attempt"], 2);
+    assert_eq!(data["input_data"]["name"], "Ada");
+}
+
+#[test]
+fn input_that_is_not_json_is_left_out_of_the_start() {
+    let record = run_started_record(&dispatch(&[0xff, 0x00]), "unused").unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&record.data).unwrap();
+    assert!(data.get("input_data").is_none());
+}
+
+/// The time a language SDK counts from stays right however long the commit took.
+#[test]
+fn the_runs_time_moves_on_with_the_wait() {
+    let mut message = dispatch(b"{}");
+    advance_run_time(&mut message, Duration::from_secs(1));
+    assert!(!metadata(&mut message).contains_key("run_time_ns"));
+    metadata(&mut message).insert("run_time_ns".into(), "5000000000".into());
+    advance_run_time(&mut message, Duration::from_secs(2));
+    assert_eq!(metadata(&mut message)["run_time_ns"], "7000000000");
+}
+
+fn metadata(message: &mut RuntimeMessage) -> &mut HashMap<String, String> {
+    let Some(runtime_message::MessageData::DispatchComponent(request)) =
+        message.message_data.as_mut()
+    else {
+        panic!("expected a dispatch");
+    };
+    &mut request.metadata
+}
+
+#[derive(Clone)]
+enum Answer {
+    Written,
+    /// Accepted but not written: the run has its outcome already.
+    NotWritten,
+    Silence,
+    Refusal(tonic::Code, &'static str),
+}
+
+const STALE: Answer = Answer::Refusal(
+    tonic::Code::FailedPrecondition,
+    "worker lifecycle mutation rejected: authority_stale",
+);
+const EXPIRED_SESSION: Answer = Answer::Refusal(
+    tonic::Code::PermissionDenied,
+    "worker session is not active",
+);
+const NO_LEADER: Answer = Answer::Refusal(tonic::Code::Unavailable, "no leader");
+
+struct Sessions {
+    held: std::sync::Mutex<&'static str>,
+    next: Option<&'static str>,
+    refreshes: AtomicUsize,
+}
+
+impl Sessions {
+    fn new(held: &'static str, next: Option<&'static str>) -> Self {
+        Self {
+            held: std::sync::Mutex::new(held),
+            next,
+            refreshes: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerSessionSource for Sessions {
+    async fn current(&self) -> String {
+        self.held.lock().unwrap().to_string()
+    }
+
+    async fn refresh(&self, _: &str) -> bool {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        let Some(next) = self.next else { return false };
+        *self.held.lock().unwrap() = next;
+        true
+    }
+}
+
+const LEASE: Duration = Duration::from_secs(30);
+
+/// One start's wait on a paused clock. `on_send` runs as each try leaves, with
+/// its number from 1.
+struct Start<'a> {
+    answers: Vec<Answer>,
+    /// The answer once `answers` run out.
+    then: Answer,
+    session: &'a Sessions,
+    lease: Arc<StartLease>,
+    negotiated: bool,
+    on_send: Box<dyn Fn(usize) + Send + Sync + 'a>,
+    revoked: &'a std::sync::atomic::AtomicBool,
+    stopping: &'a std::sync::atomic::AtomicBool,
+}
+
+static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl<'a> Start<'a> {
+    fn new(session: &'a Sessions, answers: Vec<Answer>) -> Self {
+        Self {
+            answers,
+            then: Answer::Written,
+            session,
+            lease: StartLease::new(0, LEASE.as_millis() as i64),
+            negotiated: false,
+            on_send: Box::new(|_| {}),
+            revoked: &NEVER,
+            stopping: &NEVER,
+        }
+    }
+
+    /// The lease is granted to `session-1`, whichever session is held now.
+    async fn commit(self) -> (RunStart, Vec<Record>) {
+        struct Runtime<'b, 'a>(&'b Start<'a>, Vec<Record>);
+        #[async_trait::async_trait]
+        impl RunStartSender for Runtime<'_, '_> {
+            async fn send_run_start(&mut self, record: Record) -> Result<bool> {
+                self.1.push(record);
+                (self.0.on_send)(self.1.len());
+                let answer = self.0.answers.get(self.1.len() - 1).unwrap_or(&self.0.then);
+                match answer {
+                    Answer::Written => Ok(true),
+                    Answer::NotWritten => Ok(false),
+                    Answer::Silence => std::future::pending().await,
+                    Answer::Refusal(code, message) => {
+                        Err(crate::client::engine_append_status_error(
+                            "Engine AppendBatch",
+                            tonic::Status::new(*code, *message),
+                        ))
+                    }
+                }
+            }
+        }
+        let is_revoked = || self.revoked.load(Ordering::SeqCst);
+        let is_stopping = || self.stopping.load(Ordering::SeqCst);
+        let mut runtime = Runtime(&self, Vec::new());
+        let wait = RunStartWait {
+            granted_session: "session-1",
+            session: self.session,
+            lease: &self.lease,
+            negotiated: self.negotiated,
+            is_revoked: &is_revoked,
+            is_stopping: &is_stopping,
+            retry: &RUN_START_RETRY,
+        };
+        let commit = commit_run_start(
+            &mut runtime,
+            run_started_record(&dispatch(b"{}"), "project-1").unwrap(),
+            &wait,
+        );
+        // A wait that never ends fails here instead of hanging.
+        let start = tokio::time::timeout(Duration::from_secs(600), commit)
+            .await
+            .expect("the wait ends");
+        let sent = runtime.1;
+        (start, sent)
+    }
+}
+
+fn reason(start: &RunStart) -> &'static str {
+    match start {
+        RunStart::Dropped { reason, .. } => reason,
+        other => panic!("expected a dropped job, got {other:?}"),
+    }
+}
+
+fn sessions(sent: &[Record]) -> Vec<&str> {
+    sent.iter()
+        .map(|record| record.metadata["worker_session_id"].as_str())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_is_resent_unchanged_until_the_runtime_answers() {
+    let session = Sessions::new("session-1", None);
+    let (start, sent) = Start::new(
+        &session,
+        vec![
+            NO_LEADER,
+            Answer::Silence,
+            Answer::Refusal(tonic::Code::Internal, "overloaded"),
+            Answer::Refusal(tonic::Code::ResourceExhausted, "slow down"),
+            // The worker's own token is being replaced.
+            Answer::Refusal(tonic::Code::Unauthenticated, "workload token has expired"),
+            // The runtime hasn't committed the assignment yet.
+            Answer::Refusal(
+                tonic::Code::Unavailable,
+                "worker assignment is not yet committed",
+            ),
+        ],
+    )
+    .commit()
+    .await;
+    assert_eq!(start, RunStart::Committed);
+    assert_eq!(sent.len(), 7);
+    assert!(sent.iter().all(|record| *record == sent[0]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_try_nobody_answers_is_given_five_seconds() {
+    let session = Sessions::new("session-1", None);
+    let began = tokio::time::Instant::now();
+    let (start, sent) = Start::new(&session, vec![Answer::Silence]).commit().await;
+    assert_eq!((start, sent.len()), (RunStart::Committed, 2));
+    let took = began.elapsed();
+    assert!(
+        (Duration::from_secs(5)..Duration::from_millis(5_200)).contains(&took),
+        "{took:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_cannot_commit_is_dropped_as_its_lease_ends() {
+    for then in [NO_LEADER, Answer::Silence] {
+        let session = Sessions::new("session-1", None);
+        let began = tokio::time::Instant::now();
+        let mut start = Start::new(&session, vec![]);
+        start.then = then;
+        let (start, sent) = start.commit().await;
+        assert_eq!(reason(&start), "lease_ended");
+        assert!(
+            matches!(start, RunStart::Dropped { last_error: Some(error), .. }
+                if error.contains("no leader") || error.contains("timed out"))
+        );
+        assert!(sent.len() > 3);
+        let took = began.elapsed();
+        assert!(
+            (LEASE..LEASE + Duration::from_millis(100)).contains(&took),
+            "{took:?}"
+        );
+    }
+}
+
+/// Renews without end, `LEASE` at a time, and counts the calls that reach it.
+struct Renewals(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl LeaseRenewalSender for Renewals {
+    async fn send_lease_renewal(
+        &mut self,
+        _: RenewJobLeaseRequest,
+    ) -> Result<RenewJobLeaseResponse> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(RenewJobLeaseResponse {
+            renewed: true,
+            lease_expires_at_ms: current_time_ms() + LEASE.as_millis() as i64,
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewed_lease_lengthens_the_wait_and_then_runs_out() {
+    let session = Sessions::new("session-1", None);
+    let began = tokio::time::Instant::now();
+    let mut start = Start::new(&session, vec![]);
+    start.then = NO_LEADER;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut renewals = StartLeaseRenewal {
+        client: Renewals(calls.clone()),
+        lease: start.lease.clone(),
+    };
+    let renewing = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(LEASE / 2).await;
+            let _ = renewals
+                .send_lease_renewal(RenewJobLeaseRequest::default())
+                .await;
+        }
+    });
+    let (start, _) = start.commit().await;
+    renewing.abort();
+    assert_eq!(reason(&start), "lease_ended");
+    // Renewed at 15, 30 and 45 s and not after a minute, so nothing holds the
+    // lease once the job is dropped.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let took = began.elapsed();
+    let ends = Duration::from_secs(45) + LEASE;
+    assert!(
+        (ends - Duration::from_millis(100)..ends + Duration::from_millis(100)).contains(&took),
+        "{took:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_started_run_is_renewed_for_as_long_as_it_runs() {
+    let session = Sessions::new("session-1", None);
+    let start = Start::new(&session, vec![]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut renewals = StartLeaseRenewal {
+        client: Renewals(calls.clone()),
+        lease: start.lease.clone(),
+    };
+    assert_eq!(start.commit().await.0, RunStart::Committed);
+    tokio::time::sleep(RUN_START_EXTENDS_LEASE_FOR * 10).await;
+    let renewed = renewals
+        .send_lease_renewal(RenewJobLeaseRequest::default())
+        .await
+        .unwrap();
+    assert!(renewed.renewed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_goes_first_under_the_session_its_lease_was_granted_to() {
+    // The worker registered twice since, and the runtime may not know the new
+    // sessions on the node that answers.
+    let session = Sessions::new("session-3", None);
+    let (start, sent) = Start::new(&session, vec![]).commit().await;
+    assert_eq!(start, RunStart::Committed);
+    assert_eq!(sessions(&sent), ["session-1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_session_gives_way_to_each_newer_one() {
+    for refusal in [STALE, EXPIRED_SESSION] {
+        let session = Sessions::new("session-2", None);
+        let mut start = Start::new(&session, vec![refusal.clone(), refusal]);
+        // Another job registers a third session while the second is tried.
+        start.on_send = Box::new(|try_number| {
+            if try_number == 2 {
+                *session.held.lock().unwrap() = "session-3";
+            }
+        });
+        let (start, sent) = start.commit().await;
+        assert_eq!(start, RunStart::Committed);
+        assert_eq!(sessions(&sent), ["session-1", "session-2", "session-3"]);
+        assert_eq!(session.refreshes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lease_refused_under_the_newest_session_is_gone() {
+    for held in ["session-1", "session-2"] {
+        let session = Sessions::new(held, Some("session-9"));
+        let mut start = Start::new(&session, vec![]);
+        start.then = STALE;
+        let (start, sent) = start.commit().await;
+        assert_eq!(reason(&start), "lease_refused");
+        assert_eq!(sessions(&sent).last(), Some(&held));
+        assert_eq!(sent.len(), if held == "session-1" { 1 } else { 2 });
+        assert_eq!(session.refreshes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_session_is_replaced_and_the_start_goes_again() {
+    let session = Sessions::new("session-1", Some("session-2"));
+    let (start, sent) = Start::new(&session, vec![EXPIRED_SESSION]).commit().await;
+    assert_eq!(start, RunStart::Committed);
+    assert_eq!(sessions(&sent), ["session-1", "session-2"]);
+    assert_eq!(session.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_after_the_runs_outcome_drops_the_job() {
+    let session = Sessions::new("session-1", None);
+    let (start, sent) = Start::new(&session, vec![Answer::NotWritten])
+        .commit()
+        .await;
+    assert_eq!(reason(&start), "run_already_ended");
+    assert_eq!(sent.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_without_permission_does_not_hold_the_slot() {
+    let session = Sessions::new("session-1", Some("session-2"));
+    let refusal = Answer::Refusal(
+        tonic::Code::PermissionDenied,
+        "token is not valid for this project",
+    );
+    let (start, sent) = Start::new(&session, vec![refusal]).commit().await;
+    assert_eq!(reason(&start), "not_permitted");
+    assert!(
+        matches!(start, RunStart::Dropped { last_error: Some(error), .. }
+        if error.contains("not valid for this project"))
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(session.refreshes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_runtime_that_never_offered_starts_may_go_without_one() {
+    for code in [
+        tonic::Code::Unimplemented,
+        tonic::Code::InvalidArgument,
+        tonic::Code::OutOfRange,
+    ] {
+        for negotiated in [false, true] {
+            let session = Sessions::new("session-1", None);
+            let mut start = Start::new(&session, vec![Answer::Refusal(code, "no")]);
+            start.negotiated = negotiated;
+            let (start, sent) = start.commit().await;
+            if negotiated {
+                assert_eq!(reason(&start), "start_not_accepted");
+            } else {
+                assert_eq!(start, RunStart::Unsupported);
+            }
+            assert_eq!(sent.len(), 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_or_a_stop_ends_the_wait_whatever_the_runtime_answers() {
+    for answer in [Answer::Written, Answer::Silence, NO_LEADER] {
+        for stops in [false, true] {
+            let session = Sessions::new("session-1", None);
+            let raised = std::sync::atomic::AtomicBool::new(false);
+            let mut start = Start::new(&session, vec![]);
+            start.then = answer.clone();
+            start.on_send = Box::new(|_| raised.store(true, Ordering::SeqCst));
+            if stops {
+                start.stopping = &raised;
+            } else {
+                start.revoked = &raised;
+            }
+            let began = tokio::time::Instant::now();
+            let (start, _) = start.commit().await;
+            assert_eq!(
+                reason(&start),
+                if stops {
+                    "worker_stopping"
+                } else {
+                    "cancelled_or_lease_lost"
+                }
+            );
+            assert!(began.elapsed() < Duration::from_millis(200));
+        }
+    }
+}
+
+/// How the fixture's handler writes its lifecycle, one per path a language
+/// binding uses.
+#[derive(Clone, Copy, PartialEq)]
+enum Lifecycle {
+    Queued,
+    QueuedPastTheWorker,
+    Acknowledged,
+    Batched,
+    /// A resumed workflow in an SDK that writes no start for it.
+    NoStart,
+}
+
+struct Pull {
+    fixture: Arc<RuntimeFixture>,
+    worker: Worker,
+    handled: Arc<std::sync::Mutex<Vec<String>>>,
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn emit(worker: &Worker, request: &DispatchComponentRequest, lifecycle: Lifecycle) {
+    let run_id = &request.invocation_id;
+    let mut metadata = request.metadata.clone();
+    metadata.insert("cid".into(), run_id.chars().take(8).collect());
+    let events: Vec<_> = ["run.started", "function.started"]
+        .into_iter()
+        .filter(|kind| lifecycle != Lifecycle::NoStart || *kind != "run.started")
+        .collect();
+    let message = |kind: &str| JournalEventMessage {
+        metadata: metadata.clone(),
+        ..JournalEventMessage::new(run_id.clone(), kind.into(), b"{}".to_vec())
+    };
+    match lifecycle {
+        Lifecycle::Queued | Lifecycle::NoStart => {
+            for kind in events {
+                worker.queue_event(message(kind)).unwrap();
+            }
+        }
+        Lifecycle::QueuedPastTheWorker => {
+            for kind in events {
+                worker.journal_queue().push(message(kind)).unwrap();
+            }
+        }
+        Lifecycle::Acknowledged => {
+            for (sequence, kind) in events.into_iter().enumerate() {
+                worker
+                    .emit_checkpoint_sync(
+                        run_id.clone(),
+                        kind.into(),
+                        b"{}".to_vec(),
+                        sequence as i64,
+                        metadata.clone(),
+                        1,
+                        2_000,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        Lifecycle::Batched => {
+            let batch = events
+                .into_iter()
+                .map(|kind| {
+                    (
+                        run_id.clone(),
+                        kind.to_string(),
+                        b"{}".to_vec(),
+                        0,
+                        metadata.clone(),
+                        1,
+                    )
+                })
+                .collect();
+            worker.emit_checkpoint_batch(batch).await.unwrap();
+        }
+    }
+}
+
+async fn pull(
+    mode: RunStartMode,
+    lifecycle: Lifecycle,
+    set_up: impl FnOnce(&RuntimeFixture),
+) -> Pull {
+    pull_with_slots(1, mode, lifecycle, set_up).await
+}
+
+/// A worker that starts with one slot and may grow to `slots`.
+async fn pull_with_slots(
+    slots: usize,
+    mode: RunStartMode,
+    lifecycle: Lifecycle,
+    set_up: impl FnOnce(&RuntimeFixture),
+) -> Pull {
+    let (fixture, mut worker, server) = fixture_worker().await;
+    worker.run_start_mode = mode;
+    *fixture.runtime_capabilities.lock().unwrap() = vec![
+        crate::client::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string(),
+        crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY
+            .unwrap()
+            .to_string(),
+    ];
+    fixture.completion_release.add_permits(100);
+    set_up(&fixture);
+    let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, language) = (handled.clone(), worker.clone());
+    let handler = move |message: RuntimeMessage, _| {
+        let (seen, language) = (seen.clone(), language.clone());
+        async move {
+            let Some(runtime_message::MessageData::DispatchComponent(request)) =
+                message.message_data
+            else {
+                panic!("expected a dispatched job");
+            };
+            seen.lock().unwrap().push(request.lease_id.clone());
+            emit(&language, &request, lifecycle).await;
+            Ok(Some(ServiceMessage {
+                message_type: Some(service_message::MessageType::FunctionResponse(
+                    DispatchComponentResponse {
+                        invocation_id: request.invocation_id,
+                        success: true,
+                        event_type: "run.completed".into(),
+                        result: Some(dispatch_component_response::Result::OutputData(
+                            b"done".to_vec(),
+                        )),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }))
+        }
+    };
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    // The claim timeout is what sets how often a lease is renewed.
+    let mut settings = worker.parked_slot_settings(slots, |_| None);
+    settings.claim_timeout_ms = CLAIM_TIMEOUT_MS;
+    let task = worker.spawn_parked_poll_task_with(
+        settings,
+        flume::unbounded().0,
+        handler,
+        stopped,
+        Arc::new(AtomicUsize::new(0)),
+        vec![crate::client::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string()],
+        vec![],
+    );
+    Pull {
+        fixture,
+        worker,
+        handled,
+        stop,
+        task,
+        server,
+    }
+}
+
+impl Pull {
+    async fn wait_for(&self, what: &str, done: impl Fn(&RuntimeFixture) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done(&self.fixture) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    async fn completions(&self, count: usize) {
+        self.wait_for("CompleteJob", |fixture| {
+            fixture.completions.lock().unwrap().len() >= count
+        })
+        .await;
+    }
+
+    async fn stop(self) {
+        self.stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), self.task)
+            .await
+            .unwrap()
+            .unwrap();
+        self.server.abort();
+    }
+
+    fn handled(&self) -> Vec<String> {
+        self.handled.lock().unwrap().clone()
+    }
+
+    /// The leases with a start on the journal, whichever call carried it.
+    fn started_leases(&self) -> Vec<String> {
+        let appended = self.fixture.appended.lock().unwrap();
+        let completions = self.fixture.completions.lock().unwrap();
+        appended
+            .iter()
+            .chain(completions.iter().flat_map(|job| &job.lifecycle_records))
+            .filter(|record| record.event_type == "run.started")
+            .map(|record| record.metadata["lease_id"].clone())
+            .collect()
+    }
+
+    fn bundled(&self, completion: usize) -> Vec<String> {
+        self.fixture.completions.lock().unwrap()[completion]
+            .lifecycle_records
+            .iter()
+            .map(|record| record.event_type.clone())
+            .collect()
+    }
+}
+
+const FIRST: &str = "shutdown-test-lease";
+const RUN: &str = "shutdown-test-run";
+const CLAIM_TIMEOUT_MS: i64 = 400;
+
+fn next_job(lease_id: &str, attempt: i32) -> JobAssignment {
+    JobAssignment {
+        job_id: "shutdown-test-run".into(),
+        run_id: "shutdown-test-run".into(),
+        component_name: "drain".into(),
+        component_type: ComponentType::Function as i32,
+        lease_id: lease_id.into(),
+        lease_expires_at_ms: current_time_ms() + 300_000,
+        attempt,
+        input_data: b"{}".to_vec(),
+        metadata: HashMap::from([
+            ("project_id".into(), "shutdown-project".into()),
+            ("deployment_id".into(), "shutdown-deployment".into()),
+        ]),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn user_code_waits_for_the_start_to_commit() {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        fixture.append_release.forget_permits(1_000);
+    })
+    .await;
+    pull.fixture
+        .append_entered
+        .acquire()
+        .await
+        .unwrap()
+        .forget();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(pull.handled().is_empty(), "user code ran before the commit");
+    pull.fixture.append_release.add_permits(1_000);
+    pull.completions(1).await;
+    assert_eq!(pull.handled(), [FIRST]);
+    pull.stop().await;
+}
+
+#[tokio::test]
+async fn every_attempt_commits_its_own_start_whichever_way_the_sdk_writes_one() {
+    for lifecycle in [
+        Lifecycle::Queued,
+        Lifecycle::QueuedPastTheWorker,
+        Lifecycle::Acknowledged,
+        Lifecycle::Batched,
+        Lifecycle::NoStart,
+    ] {
+        let pull = pull(RunStartMode::Negotiated, lifecycle, |fixture| {
+            fixture
+                .later_jobs
+                .lock()
+                .unwrap()
+                .extend([next_job("resumed", 3), next_job("retried", 4)]);
+        })
+        .await;
+        pull.completions(3).await;
+        assert_eq!(pull.handled(), [FIRST, "resumed", "retried"]);
+        assert_eq!(pull.started_leases(), [FIRST, "resumed", "retried"]);
+        if lifecycle == Lifecycle::Queued {
+            assert_eq!(pull.bundled(0), ["function.started"]);
+        }
+        // The mark goes with the job, so it can't hide a later run's start.
+        let queue = pull.worker.journal_queue();
+        pull.stop().await;
+        assert!(!queue.start_already_committed("shutdown-test-run", "run.started"));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_lease_runs_nothing_and_the_slot_moves_on() {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        fixture
+            .append_answers
+            .lock()
+            .unwrap()
+            .push_back(tonic::Status::failed_precondition(
+                "worker lifecycle mutation rejected: lease_expired",
+            ));
+        fixture
+            .later_jobs
+            .lock()
+            .unwrap()
+            .push_back(next_job("next", 4));
+    })
+    .await;
+    pull.completions(1).await;
+    assert_eq!(pull.handled(), ["next"]);
+    {
+        let completions = pull.fixture.completions.lock().unwrap();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].lease_id, "next");
+    }
+    pull.stop().await;
+}
+
+#[tokio::test]
+async fn a_start_the_runtime_could_not_take_yet_still_comes_before_user_code() {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        fixture.append_answers.lock().unwrap().extend([
+            tonic::Status::unavailable("no leader"),
+            tonic::Status::unavailable("no leader"),
+        ]);
+        fixture.append_release.forget_permits(1_000);
+        fixture.append_release.add_permits(2);
+    })
+    .await;
+    pull.wait_for("the third try", |fixture| {
+        fixture.appended.lock().unwrap().len() == 3
+    })
+    .await;
+    assert!(pull.handled().is_empty());
+    pull.fixture.append_release.add_permits(1_000);
+    pull.completions(1).await;
+    {
+        let appended = pull.fixture.appended.lock().unwrap();
+        assert!(appended.iter().all(|record| *record == appended[0]));
+    }
+    pull.stop().await;
+}
+
+/// The runtime has the last word: a session it didn't offer this to, or a
+/// worker that switched it off, sends exactly what a worker without it sends.
+#[tokio::test]
+async fn a_start_needs_the_runtimes_offer() {
+    const OFFER: &str = "run_started_on_receipt_v1";
+    for (mode, offers, commits) in [
+        (RunStartMode::Negotiated, true, true),
+        (RunStartMode::Negotiated, false, false),
+        (RunStartMode::Enabled, false, false),
+        (RunStartMode::Disabled, true, false),
+    ] {
+        let pull = pull(mode, Lifecycle::Queued, |fixture| {
+            let mut offered = fixture.runtime_capabilities.lock().unwrap();
+            offered.retain(|name| name != OFFER);
+            if offers {
+                offered.push(OFFER.to_string());
+            }
+            // Held back, so user code that didn't wait would show.
+            hold_appends(fixture);
+        })
+        .await;
+        if commits {
+            pull.fixture
+                .append_entered
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(pull.handled().is_empty(), "user code ran before the commit");
+            pull.fixture.append_release.add_permits(1_000);
+        }
+        pull.completions(1).await;
+        assert_eq!(pull.handled(), [FIRST]);
+        let appended = pull.fixture.appended.lock().unwrap().len();
+        if commits {
+            assert_eq!(appended, 1);
+            assert_eq!(pull.bundled(0), ["function.started"]);
+        } else {
+            assert_eq!(appended, 0);
+            assert_eq!(pull.bundled(0), ["run.started", "function.started"]);
+        }
+        {
+            let registered = pull.fixture.registered.lock().unwrap();
+            let advertises = registered[0]
+                .supported_protocol_capabilities
+                .iter()
+                .any(|name| name == OFFER);
+            assert_eq!(advertises, mode != RunStartMode::Disabled);
+            assert!(!registered[0]
+                .required_protocol_capabilities
+                .iter()
+                .any(|name| name == OFFER));
+        }
+        pull.stop().await;
+    }
+}
+
+/// Holds every answer to AppendBatch back until the test lets it go.
+fn hold_appends(fixture: &RuntimeFixture) {
+    fixture.append_release.forget_permits(1_000);
+}
+
+#[tokio::test]
+async fn a_run_that_already_ended_is_dropped() {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        fixture.runs_have_ended.store(true, Ordering::SeqCst);
+    })
+    .await;
+    // The slot is free again once it polls for more.
+    pull.wait_for("the next poll", |fixture| {
+        fixture.polls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert!(pull.handled().is_empty());
+    assert!(pull.fixture.completions.lock().unwrap().is_empty());
+    pull.stop().await;
+}
+
+/// Everything a dropped job had reserved, plus the lease's renewals.
+async fn assert_nothing_is_left(pull: &Pull) {
+    let worker = &pull.worker;
+    assert!(worker.pending_lease_ids.lock().unwrap().is_empty());
+    assert!(worker.streaming_runs.lock().unwrap().is_empty());
+    assert!(!worker.journal_queue().is_held(RUN));
+    assert!(!worker
+        .journal_queue()
+        .start_already_committed(RUN, "run.started"));
+    let renewals = pull.fixture.renewals.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(3 * CLAIM_TIMEOUT_MS as u64 / 2)).await;
+    assert_eq!(pull.fixture.renewals.load(Ordering::SeqCst), renewals);
+}
+
+#[tokio::test]
+async fn a_cancel_reaches_a_waiting_start_and_leaves_nothing_behind() {
+    let pull = pull_with_slots(2, RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        hold_appends(fixture);
+        // With the only slot stuck on its start, this poll comes only if the
+        // worker opened another.
+        fixture
+            .revoked_on_later_polls
+            .lock()
+            .unwrap()
+            .push_back(vec![RevokedRun {
+                run_id: RUN.into(),
+                lease_id: FIRST.into(),
+            }]);
+    })
+    .await;
+    // The two slots poll again once the job is dropped.
+    pull.wait_for("both slots to poll", |fixture| {
+        fixture.polls.load(Ordering::SeqCst) >= 4
+    })
+    .await;
+    assert!(pull.handled().is_empty());
+    assert_nothing_is_left(&pull).await;
+    pull.stop().await;
+}
+
+#[tokio::test]
+async fn a_lease_is_renewed_while_its_start_waits() {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        hold_appends(fixture);
+        *fixture.first_job.lock().unwrap() = Some(JobAssignment {
+            lease_expires_at_ms: current_time_ms() + CLAIM_TIMEOUT_MS,
+            ..next_job(FIRST, 3)
+        });
+    })
+    .await;
+    // Well past the expiry the job came with.
+    tokio::time::sleep(Duration::from_millis(2 * CLAIM_TIMEOUT_MS as u64)).await;
+    assert!(pull.fixture.renewals.load(Ordering::SeqCst) > 0);
+    assert!(pull.handled().is_empty());
+    pull.fixture.append_release.add_permits(1_000);
+    pull.completions(1).await;
+    assert_eq!(pull.handled(), [FIRST]);
+    pull.stop().await;
+}
+
+#[tokio::test]
+async fn stopping_the_worker_ends_a_waiting_start_without_running_it() {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, hold_appends).await;
+    pull.fixture
+        .append_entered
+        .acquire()
+        .await
+        .unwrap()
+        .forget();
+    let (fixture, handled) = (pull.fixture.clone(), pull.handled.clone());
+    // Waits for the slot, which nothing else would free.
+    pull.stop().await;
+    assert!(handled.lock().unwrap().is_empty());
+    assert!(fixture.completions.lock().unwrap().is_empty());
+}
+
+#[derive(Clone, Default)]
+struct Warnings(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Warnings {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_job_says_why_once() {
+    let warnings = Warnings::default();
+    let output = warnings.clone();
+    // With one subscriber, a log line first reached on a thread without it, as
+    // another test's is, stays off everywhere. With two, both are asked.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || output.clone())
+            .finish(),
+    );
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        fixture.append_answers.lock().unwrap().extend([
+            tonic::Status::unavailable("no leader"),
+            tonic::Status::unavailable("still no leader"),
+            tonic::Status::unavailable("no leader at all"),
+            tonic::Status::permission_denied("wrong project"),
+        ]);
+    })
+    .await;
+    pull.wait_for("the next poll", |fixture| {
+        fixture.polls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    pull.stop().await;
+    let lines = String::from_utf8(warnings.0.lock().unwrap().clone()).unwrap();
+    let about = |text: &str| lines.lines().filter(|line| line.contains(text)).count();
+    assert_eq!(about("run.started was not committed for"), 1, "{lines}");
+    assert_eq!(about("Dropping an assignment"), 1, "{lines}");
+    let dropped = lines
+        .lines()
+        .find(|line| line.contains("Dropping an assignment"))
+        .unwrap();
+    for part in [RUN, FIRST, "attempt=3", "not_permitted", "wrong project"] {
+        assert!(dropped.contains(part), "{part} missing: {dropped}");
+    }
+}

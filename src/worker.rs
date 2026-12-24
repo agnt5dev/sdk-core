@@ -91,6 +91,9 @@ struct WorkerSlotEntry {
     phase: WorkerSlotPhase,
     claimed_at: Instant,
     slot_scaling: Option<ServerSlotScalingHint>,
+    /// The supervisor already counted this job, because its start was slow to
+    /// commit.
+    counted_while_waiting: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +112,17 @@ struct WorkerSlotPhaseSnapshot {
 }
 
 impl WorkerSlotPhaseState {
+    /// The slots a claimed job keeps from polling, as the supervisor counts
+    /// them.
+    fn occupied(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry.phase != WorkerSlotPhase::ClaimedNotStarted || entry.counted_while_waiting
+            })
+            .count()
+    }
+
     fn snapshot(&self) -> WorkerSlotPhaseSnapshot {
         let mut snapshot = WorkerSlotPhaseSnapshot::default();
         for entry in self.entries.values() {
@@ -175,6 +189,7 @@ impl WorkerSlotPhases {
                         phase: WorkerSlotPhase::ClaimedNotStarted,
                         claimed_at: Instant::now(),
                         slot_scaling,
+                        counted_while_waiting: false,
                     },
                 )
                 .is_some();
@@ -214,7 +229,12 @@ impl WorkerSlotPhases {
             let slot_scaling = entry.slot_scaling;
             let slot_id = entry.slot_id;
             let generation = entry.generation;
-            let notifier = state.started_notifier.clone();
+            let notifier = if entry.counted_while_waiting {
+                None
+            } else {
+                state.started_notifier.clone()
+            };
+            let occupied = state.occupied();
             (
                 claim_to_start,
                 slot_scaling,
@@ -224,6 +244,7 @@ impl WorkerSlotPhases {
                 slot_id,
                 crate::core_metrics::now_ms(),
                 generation,
+                occupied,
             )
         };
         crate::telemetry::record_worker_claim_to_start("pull", transition.0.as_secs_f64());
@@ -237,10 +258,31 @@ impl WorkerSlotPhases {
             transition.6,
         );
         if let Some(notifier) = transition.2 {
-            let active_started = transition.3.executing + transition.3.terminalizing;
+            let _ = notifier.send(ParkedSlotEvent::Started {
+                active_started: transition.8,
+                slot_scaling: transition.1,
+            });
+        }
+    }
+
+    /// Count a claimed job whose start is slow to commit as occupying its
+    /// slot, so the supervisor opens another. Otherwise one stuck start would
+    /// stop a worker with one slot from polling.
+    fn count_while_waiting(&self, run_id: &str) {
+        let mut state = self.lock_state();
+        let Some(entry) = state.entries.get_mut(run_id) else {
+            return;
+        };
+        if entry.phase != WorkerSlotPhase::ClaimedNotStarted || entry.counted_while_waiting {
+            return;
+        }
+        entry.counted_while_waiting = true;
+        let slot_scaling = entry.slot_scaling;
+        let active_started = state.occupied();
+        if let Some(notifier) = &state.started_notifier {
             let _ = notifier.send(ParkedSlotEvent::Started {
                 active_started,
-                slot_scaling: transition.1,
+                slot_scaling,
             });
         }
     }
@@ -324,6 +366,12 @@ impl Drop for WorkerSlotPhaseGuard {
 #[path = "checkpoint_writer.rs"]
 mod checkpoint_writer;
 use checkpoint_writer::{CheckpointWrite, RunFlushLocks};
+#[path = "run_start.rs"]
+mod run_start;
+use run_start::{
+    advance_run_time, commit_run_start, run_started_record, RunStart, RunStartMode, RunStartWait,
+    StartLease, StartLeaseRenewal, RUN_START_RETRY, RUN_START_SLOW_AFTER,
+};
 
 async fn await_checkpoint_ack<F, T>(
     future: F,
@@ -1030,6 +1078,7 @@ pub struct Worker {
     /// triggered only after `run.started`, preventing a blocked language event
     /// loop from claiming the worker's full concurrency budget.
     slot_phases: WorkerSlotPhases,
+    run_start_mode: RunStartMode,
 }
 
 // Implement Debug manually to avoid requiring Debug on JournalEventQueue's internals
@@ -3263,6 +3312,7 @@ struct ParkedPollContext {
     journal_queue: JournalEventQueue,
     journal_flush_locks: RunFlushLocks,
     slot_phases: WorkerSlotPhases,
+    run_start_mode: RunStartMode,
     open_poll_slots: Arc<std::sync::atomic::AtomicUsize>,
     /// Live slot count (parked + busy), shared with the supervisor.
     total_slots: Arc<std::sync::atomic::AtomicUsize>,
@@ -3616,7 +3666,6 @@ where
                 // ramp decisions must see accurate demand even if the handler
                 // panics or is cancelled.
                 let _busy = InFlightGuard::enter(&ctx.busy_slots);
-                let running = InFlightGuard::enter(&ctx.running_slots);
                 // The runtime's "nothing recorded" mark, read from this
                 // assignment before the job becomes a dispatch.
                 let assignment_has_nothing_recorded =
@@ -3709,8 +3758,19 @@ where
                     slot_idx: slot_id,
                 });
                 let (renew_stop_tx, renew_handle) = tokio::sync::oneshot::channel::<()>();
+                let start_capability = crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY;
+                let commits_start = ctx.run_start_mode.commits(start_capability, |capability| {
+                    client.negotiated_protocol_capability(capability)
+                });
+                let start_lease = StartLease::new(lease_expires_at_ms, lease_timeout_ms);
+                if !commits_start {
+                    start_lease.started();
+                }
                 let renewal = spawn_active_lease_renewal(
-                    client.clone(),
+                    StartLeaseRenewal {
+                        client: client.clone(),
+                        lease: start_lease.clone(),
+                    },
                     ActiveLeaseAuthority {
                         worker_id: ctx.worker_id.clone(),
                         project_id: ctx.project_id.clone(),
@@ -3732,6 +3792,77 @@ where
                     .as_ref()
                     .map(|handle| AbortTaskOnDrop(handle.abort_handle()));
 
+                let mut committed_start = None;
+                let start_record = commits_start
+                    .then(|| run_started_record(&runtime_message, &ctx.project_id))
+                    .flatten();
+                if let Some(record) = start_record {
+                    let received = Instant::now();
+                    let is_revoked = || execution_is_revoked(&ctx.revoked_executions, &run_id);
+                    let is_stopping = || *ctx.stop_polling.borrow();
+                    let wait = RunStartWait {
+                        granted_session: &current_session_id,
+                        session: session.as_ref(),
+                        lease: &start_lease,
+                        negotiated: start_capability.is_some(),
+                        is_revoked: &is_revoked,
+                        is_stopping: &is_stopping,
+                        retry: &RUN_START_RETRY,
+                    };
+                    let start = {
+                        let commit = commit_run_start(&mut client, record, &wait);
+                        tokio::pin!(commit);
+                        match tokio::time::timeout(RUN_START_SLOW_AFTER, &mut commit).await {
+                            Ok(start) => start,
+                            Err(_) => {
+                                ctx.slot_phases.count_while_waiting(&run_id);
+                                commit.await
+                            }
+                        }
+                    };
+                    match start {
+                        RunStart::Committed => {
+                            committed_start =
+                                Some(ctx.journal_queue.hold_committed_start(&run_id, &lease_id));
+                        }
+                        RunStart::Unsupported => {}
+                        RunStart::Dropped { reason, last_error } => {
+                            warn!(
+                                agnt5.run.id = %run_id,
+                                lease_id = %lease_id,
+                                attempt = completion_attempt,
+                                reason,
+                                last_error = last_error.as_deref().unwrap_or(""),
+                                "Dropping an assignment without running it: its run.started was not committed"
+                            );
+                            let _ = renew_stop_tx.send(());
+                            if let Some(handle) = renewal {
+                                let _ = handle.await;
+                            }
+                            // The run may have come back to another slot of
+                            // this worker, whose tracking this isn't.
+                            let still_tracked = ctx
+                                .pending_lease_ids
+                                .lock()
+                                .map(|mut map| {
+                                    map.get(&run_id) == Some(&lease_id)
+                                        && map.remove(&run_id).is_some()
+                                })
+                                .unwrap_or(false);
+                            if still_tracked {
+                                ctx.journal_queue.release_run(&run_id);
+                                if let Ok(mut map) = ctx.streaming_runs.lock() {
+                                    map.remove(&run_id);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    advance_run_time(&mut runtime_message, received.elapsed());
+                }
+                let _committed_start = committed_start;
+
+                let running = InFlightGuard::enter(&ctx.running_slots);
                 let (slot_response_tx, slot_response_rx) = flume::unbounded::<ServiceMessage>();
                 let handler_future = execute_runtime_message_for_response(
                     &worker_name,
@@ -4128,6 +4259,7 @@ impl Worker {
             engine_client: Arc::new(TokioMutex::new(None)),
             journal_flush_locks: RunFlushLocks::default(),
             slot_phases: WorkerSlotPhases::default(),
+            run_start_mode: RunStartMode::from_env(),
         }
     }
 
@@ -5067,6 +5199,12 @@ impl Worker {
         if event_type == "run.started" {
             self.mark_execution_started(&run_id);
         }
+        if self
+            .journal_queue
+            .start_already_committed(&run_id, &event_type)
+        {
+            return Ok(());
+        }
         let mut merged = self.metadata_for_request(metadata);
         let project_id = canonical_project_id_from_metadata(&merged).unwrap_or_default();
         merged = with_project_metadata(merged, &project_id);
@@ -5682,7 +5820,7 @@ impl Worker {
     /// (run_id, event_type, data, sequence, metadata, timestamp_ns)
     pub async fn emit_checkpoint_batch(
         &self,
-        events: Vec<(String, String, Vec<u8>, i64, HashMap<String, String>, i64)>,
+        mut events: Vec<(String, String, Vec<u8>, i64, HashMap<String, String>, i64)>,
     ) -> Result<()> {
         if events.is_empty() {
             return Ok(());
@@ -5692,6 +5830,14 @@ impl Worker {
             if event_type == "run.started" {
                 self.mark_execution_started(run_id);
             }
+        }
+        events.retain(|(run_id, event_type, ..)| {
+            !self
+                .journal_queue
+                .start_already_committed(run_id, event_type)
+        });
+        if events.is_empty() {
+            return Ok(());
         }
 
         let mut run_ids: Vec<_> = events.iter().map(|event| event.0.clone()).collect();
@@ -7597,6 +7743,15 @@ impl Worker {
         let journal_queue = self.journal_queue.clone();
         let journal_flush_locks = self.journal_flush_locks.clone();
         let slot_phases = self.slot_phases.clone();
+        let run_start_mode = self.run_start_mode;
+        // Offered here and not with the shared list, since only pulled jobs
+        // commit their start.
+        let mut supported_protocol_capabilities = supported_protocol_capabilities;
+        supported_protocol_capabilities.extend(
+            run_start_mode
+                .advertised(crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY)
+                .map(str::to_string),
+        );
         let cancel_tokens = self.cancel_tokens.clone();
         let cancel_hook = self.cancel_hook.clone();
         let revoked_executions = self.revoked_executions.clone();
@@ -7752,6 +7907,7 @@ impl Worker {
                 journal_queue,
                 journal_flush_locks,
                 slot_phases,
+                run_start_mode,
                 open_poll_slots,
                 total_slots: total_slots.clone(),
                 busy_slots: busy_slots.clone(),
@@ -11370,6 +11526,10 @@ mod checkpoint_contract_tests;
 #[cfg(test)]
 #[path = "worker_pull_shutdown_tests.rs"]
 mod pull_shutdown_tests;
+
+#[cfg(test)]
+#[path = "run_start_tests.rs"]
+mod run_start_tests;
 
 #[cfg(test)]
 #[path = "worker_slot_growth_tests.rs"]
