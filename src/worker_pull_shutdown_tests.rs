@@ -48,6 +48,7 @@ pub(super) struct RuntimeFixture {
     /// What the first poll returns instead of the usual job.
     pub(super) first_job: std::sync::Mutex<Option<JobAssignment>>,
     pub(super) renewals: AtomicUsize,
+    pub(super) registered: std::sync::Mutex<Vec<RegisterWorkerSessionRequest>>,
 }
 
 impl RuntimeFixture {
@@ -77,13 +78,15 @@ impl RuntimeFixture {
             runs_have_ended: std::sync::atomic::AtomicBool::new(false),
             first_job: std::sync::Mutex::new(None),
             renewals: AtomicUsize::new(0),
+            registered: std::sync::Mutex::new(Vec::new()),
         })
     }
 
     async fn register(
         &self,
-        _: RegisterWorkerSessionRequest,
+        request: RegisterWorkerSessionRequest,
     ) -> std::result::Result<RegisterWorkerSessionResponse, tonic::Status> {
+        self.registered.lock().unwrap().push(request);
         self.register_entered.add_permits(1);
         self.register_release.acquire().await.unwrap().forget();
         Ok(RegisterWorkerSessionResponse {

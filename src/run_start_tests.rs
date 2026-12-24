@@ -626,8 +626,12 @@ async fn pull_with_slots(
 ) -> Pull {
     let (fixture, mut worker, server) = fixture_worker().await;
     worker.run_start_mode = mode;
-    *fixture.runtime_capabilities.lock().unwrap() =
-        vec![crate::client::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string()];
+    *fixture.runtime_capabilities.lock().unwrap() = vec![
+        crate::client::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string(),
+        crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY
+            .unwrap()
+            .to_string(),
+    ];
     fixture.completion_release.add_permits(100);
     set_up(&fixture);
     let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -757,7 +761,7 @@ fn next_job(lease_id: &str, attempt: i32) -> JobAssignment {
 
 #[tokio::test]
 async fn user_code_waits_for_the_start_to_commit() {
-    let pull = pull(RunStartMode::Enabled, Lifecycle::Queued, |fixture| {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
         fixture.append_release.forget_permits(1_000);
     })
     .await;
@@ -784,7 +788,7 @@ async fn every_attempt_commits_its_own_start_whichever_way_the_sdk_writes_one() 
         Lifecycle::Batched,
         Lifecycle::NoStart,
     ] {
-        let pull = pull(RunStartMode::Enabled, lifecycle, |fixture| {
+        let pull = pull(RunStartMode::Negotiated, lifecycle, |fixture| {
             fixture
                 .later_jobs
                 .lock()
@@ -807,7 +811,7 @@ async fn every_attempt_commits_its_own_start_whichever_way_the_sdk_writes_one() 
 
 #[tokio::test]
 async fn a_refused_lease_runs_nothing_and_the_slot_moves_on() {
-    let pull = pull(RunStartMode::Enabled, Lifecycle::Queued, |fixture| {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
         fixture
             .append_answers
             .lock()
@@ -834,7 +838,7 @@ async fn a_refused_lease_runs_nothing_and_the_slot_moves_on() {
 
 #[tokio::test]
 async fn a_start_the_runtime_could_not_take_yet_still_comes_before_user_code() {
-    let pull = pull(RunStartMode::Enabled, Lifecycle::Queued, |fixture| {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
         fixture.append_answers.lock().unwrap().extend([
             tonic::Status::unavailable("no leader"),
             tonic::Status::unavailable("no leader"),
@@ -857,37 +861,62 @@ async fn a_start_the_runtime_could_not_take_yet_still_comes_before_user_code() {
     pull.stop().await;
 }
 
+/// The runtime has the last word: a session it didn't offer this to, or a
+/// worker that switched it off, sends exactly what a worker without it sends.
 #[tokio::test]
-async fn an_older_runtime_gets_the_start_with_the_result() {
-    let pull = pull(RunStartMode::Enabled, Lifecycle::Queued, |fixture| {
-        fixture
-            .append_answers
-            .lock()
-            .unwrap()
-            .push_back(tonic::Status::unimplemented("unknown method"));
-    })
-    .await;
-    pull.completions(1).await;
-    assert_eq!(pull.handled(), [FIRST]);
-    assert_eq!(pull.bundled(0), ["run.started", "function.started"]);
-    pull.stop().await;
-}
-
-#[tokio::test]
-async fn nothing_changes_while_the_switch_is_off() {
-    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |_| {}).await;
-    pull.completions(1).await;
-    assert!(pull.fixture.appended.lock().unwrap().is_empty());
-    assert_eq!(pull.bundled(0), ["run.started", "function.started"]);
-    pull.stop().await;
-}
-
-#[tokio::test]
-async fn disabling_it_sends_nothing() {
-    let pull = pull(RunStartMode::Disabled, Lifecycle::Queued, |_| {}).await;
-    pull.completions(1).await;
-    assert!(pull.fixture.appended.lock().unwrap().is_empty());
-    pull.stop().await;
+async fn a_start_needs_the_runtimes_offer() {
+    const OFFER: &str = "run_started_on_receipt_v1";
+    for (mode, offers, commits) in [
+        (RunStartMode::Negotiated, true, true),
+        (RunStartMode::Negotiated, false, false),
+        (RunStartMode::Enabled, false, false),
+        (RunStartMode::Disabled, true, false),
+    ] {
+        let pull = pull(mode, Lifecycle::Queued, |fixture| {
+            let mut offered = fixture.runtime_capabilities.lock().unwrap();
+            offered.retain(|name| name != OFFER);
+            if offers {
+                offered.push(OFFER.to_string());
+            }
+            // Held back, so user code that didn't wait would show.
+            hold_appends(fixture);
+        })
+        .await;
+        if commits {
+            pull.fixture
+                .append_entered
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(pull.handled().is_empty(), "user code ran before the commit");
+            pull.fixture.append_release.add_permits(1_000);
+        }
+        pull.completions(1).await;
+        assert_eq!(pull.handled(), [FIRST]);
+        let appended = pull.fixture.appended.lock().unwrap().len();
+        if commits {
+            assert_eq!(appended, 1);
+            assert_eq!(pull.bundled(0), ["function.started"]);
+        } else {
+            assert_eq!(appended, 0);
+            assert_eq!(pull.bundled(0), ["run.started", "function.started"]);
+        }
+        {
+            let registered = pull.fixture.registered.lock().unwrap();
+            let advertises = registered[0]
+                .supported_protocol_capabilities
+                .iter()
+                .any(|name| name == OFFER);
+            assert_eq!(advertises, mode != RunStartMode::Disabled);
+            assert!(!registered[0]
+                .required_protocol_capabilities
+                .iter()
+                .any(|name| name == OFFER));
+        }
+        pull.stop().await;
+    }
 }
 
 /// Holds every answer to AppendBatch back until the test lets it go.
@@ -897,7 +926,7 @@ fn hold_appends(fixture: &RuntimeFixture) {
 
 #[tokio::test]
 async fn a_run_that_already_ended_is_dropped() {
-    let pull = pull(RunStartMode::Enabled, Lifecycle::Queued, |fixture| {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
         fixture.runs_have_ended.store(true, Ordering::SeqCst);
     })
     .await;
@@ -927,7 +956,7 @@ async fn assert_nothing_is_left(pull: &Pull) {
 
 #[tokio::test]
 async fn a_cancel_reaches_a_waiting_start_and_leaves_nothing_behind() {
-    let pull = pull_with_slots(2, RunStartMode::Enabled, Lifecycle::Queued, |fixture| {
+    let pull = pull_with_slots(2, RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
         hold_appends(fixture);
         // With the only slot stuck on its start, this poll comes only if the
         // worker opened another.
@@ -953,7 +982,7 @@ async fn a_cancel_reaches_a_waiting_start_and_leaves_nothing_behind() {
 
 #[tokio::test]
 async fn a_lease_is_renewed_while_its_start_waits() {
-    let pull = pull(RunStartMode::Enabled, Lifecycle::Queued, |fixture| {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
         hold_appends(fixture);
         *fixture.first_job.lock().unwrap() = Some(JobAssignment {
             lease_expires_at_ms: current_time_ms() + CLAIM_TIMEOUT_MS,
@@ -973,7 +1002,7 @@ async fn a_lease_is_renewed_while_its_start_waits() {
 
 #[tokio::test]
 async fn stopping_the_worker_ends_a_waiting_start_without_running_it() {
-    let pull = pull(RunStartMode::Enabled, Lifecycle::Queued, hold_appends).await;
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, hold_appends).await;
     pull.fixture
         .append_entered
         .acquire()
@@ -1015,7 +1044,7 @@ async fn a_dropped_job_says_why_once() {
             .with_writer(move || output.clone())
             .finish(),
     );
-    let pull = pull(RunStartMode::Enabled, Lifecycle::Queued, |fixture| {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
         fixture.append_answers.lock().unwrap().extend([
             tonic::Status::unavailable("no leader"),
             tonic::Status::unavailable("still no leader"),

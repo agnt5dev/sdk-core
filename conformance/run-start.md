@@ -1,12 +1,13 @@
 # A run's start, committed on receipt
 
 A pull worker appends `run.started` for each assignment, waits for the runtime to
-commit it, and only then runs user code. It does this only when the behavior is
-on: the session negotiated it, or, until its protocol capability has a name, the
-worker sets `AGNT5_RUN_STARTED_ON_RECEIPT=enabled`. `disabled` turns it off.
+commit it, and only then runs user code. It does this only under a session that
+negotiated `run_started_on_receipt_v1`. Under any other session it behaves as if
+the capability didn't exist. `AGNT5_RUN_STARTED_ON_RECEIPT=disabled` stops the
+worker from advertising it.
 
-The runtime must take one start for each lease, including the lease a paused run
-is resumed under, and must ignore a repeat.
+A runtime that offers the capability takes one start for each lease, including
+the lease a paused run is resumed under, and ignores a repeat.
 
 - Every attempt commits its own start: first, resumed and retried. CompleteJob's
   lifecycle records carry none.
@@ -24,9 +25,9 @@ is resumed under, and must ignore a repeat.
 - The job is dropped, with no user code, no CompleteJob and one warning, when the
   lease is refused or ends, the run is cancelled or has its outcome, the worker
   isn't permitted to write, or the worker is stopping.
-- User code runs without a committed start only if the runtime refuses the record
-  itself (`UNIMPLEMENTED`, `INVALID_ARGUMENT`, `OUT_OF_RANGE`) and never
-  negotiated the behavior. The start then travels as it does without it.
+- A runtime that negotiated the capability and still refuses the record itself
+  (`UNIMPLEMENTED`, `INVALID_ARGUMENT`, `OUT_OF_RANGE`) gets the job dropped too.
+  User code never runs without a committed start under such a session.
 
 Nothing runs these cases across the SDKs from a shared file.
 Regression coverage: `worker::run_start_tests` here, which Python and TypeScript

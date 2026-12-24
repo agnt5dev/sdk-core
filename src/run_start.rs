@@ -6,8 +6,8 @@
 //! here, resumed ones included, since each one is a new lease.
 use super::*;
 
-/// Turns the start on for tests and trials while the protocol has no settled
-/// name for it, and turns it off once it has one.
+/// `disabled` turns the start off. `enabled` turned it on for trials before the
+/// capability had a name; it can't force it on a runtime that doesn't offer it.
 const RUN_STARTED_ON_RECEIPT_ENV: &str = "AGNT5_RUN_STARTED_ON_RECEIPT";
 
 /// The dispatch metadata a language SDK copies onto its own lifecycle records.
