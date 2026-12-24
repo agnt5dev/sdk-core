@@ -17,16 +17,18 @@ use super::http;
 use super::interface::{
     generate as generate_via_model, stream as stream_via_model, BuiltInTool, Citation,
     ContentBlockType, GenerateRequest, GenerateResponse, GenerationConfig, LanguageModel, Message,
-    MessageRole, ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TokenUsage, ToolChoice,
-    ToolDefinition,
+    MessageRole, ReasoningEffort, ResponseFormat, StreamChunk, StreamHandle, StreamRequest,
+    TokenUsage, ToolCall, ToolChoice, ToolDefinition,
 };
+use super::kept_reasoning;
 use super::key_source::{self, Route};
 use super::media::{prepare_media, ContentPart, FileData, MediaKind, MediaProvider};
 use super::model_caps;
-use super::openai_common::warn_dropped_sampling_params;
+use super::openai_common::{warn_dropped_param, warn_dropped_sampling_params};
 use super::telemetry;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+const PROVIDER: &str = "anthropic";
 const DEFAULT_VERSION: &str = "2023-06-01";
 // 10 minutes, as in the official Anthropic SDK: a thinking model's non-streaming
 // response at the default max_tokens can take several minutes.
@@ -129,6 +131,46 @@ impl AnthropicProvider {
             .header("content-type", "application/json")
     }
 
+    /// Sends the request, and sends it once more without the thinking of
+    /// earlier steps if Claude refuses that. It does when the conversation
+    /// before a thinking block changed, as when old messages are trimmed.
+    async fn send(&self, request: &GenerateRequest, stream: bool) -> SdkResult<reqwest::Response> {
+        let payload = MessagesPayload::from_request(request, stream)?;
+        let api_key = key_source::resolve(&self.config.api_key).await?;
+        let timeout = request.config.timeout;
+        let refused = match self.send_payload(&payload, timeout, &api_key).await {
+            Err(err) if kept_reasoning::is_refusal(&err, &["thinking"]) => err,
+            sent => return sent,
+        };
+        let Some(request) = kept_reasoning::without(PROVIDER, request) else {
+            return Err(refused);
+        };
+        kept_reasoning::warn_refused(PROVIDER, &refused);
+        let payload = MessagesPayload::from_request(&request, stream)?;
+        self.send_payload(&payload, timeout, &api_key).await
+    }
+
+    async fn send_payload(
+        &self,
+        payload: &MessagesPayload,
+        timeout: Option<Duration>,
+        api_key: &str,
+    ) -> SdkResult<reqwest::Response> {
+        http::send_with_retry(
+            || {
+                let mut builder = self.request(api_key);
+                if payload.stream == Some(true) {
+                    builder = builder.header("accept", "text/event-stream");
+                }
+                builder.json(payload)
+            },
+            &self.config.retry_config,
+            PROVIDER,
+            timeout,
+        )
+        .await
+    }
+
     pub async fn generate(&self, request: GenerateRequest) -> SdkResult<GenerateResponse> {
         generate_via_model(self, request).await
     }
@@ -180,15 +222,7 @@ impl LanguageModel for AnthropicProvider {
         let result: SdkResult<GenerateResponse> = async {
             validate_request(&request)?;
             let request = prepare_media(&request, MediaProvider::Anthropic, "anthropic")?;
-            let payload = MessagesPayload::from_request(&request, false)?;
-            let api_key = key_source::resolve(&self.config.api_key).await?;
-            let response = http::send_with_retry(
-                || self.request(&api_key).json(&payload),
-                &self.config.retry_config,
-                "anthropic",
-                request.config.timeout,
-            )
-            .await?;
+            let response = self.send(&request, false).await?;
 
             let metadata = http::extract_metadata(&response);
             let body: JsonValue = response.json().await.map_err(|err| {
@@ -277,19 +311,7 @@ impl LanguageModel for AnthropicProvider {
         let result: SdkResult<StreamHandle> = async {
             validate_request(&request)?;
             let request = prepare_media(&request, MediaProvider::Anthropic, "anthropic")?;
-            let payload = MessagesPayload::from_request(&request, true)?;
-            let api_key = key_source::resolve(&self.config.api_key).await?;
-            let response = http::send_with_retry(
-                || {
-                    self.request(&api_key)
-                        .header("accept", "text/event-stream")
-                        .json(&payload)
-                },
-                &self.config.retry_config,
-                "anthropic",
-                request.config.timeout,
-            )
-            .await?;
+            let response = self.send(&request, true).await?;
 
             let stream = build_stream(response, request.config.response_format.clone());
             Ok(StreamHandle::new(stream))
@@ -356,7 +378,7 @@ fn build_stream(
         let mut decoder = SseDecoder::default();
         let mut aggregate = String::new();
         let mut partial = PartialResponse::default();
-        let mut tool_calls: Vec<super::interface::ToolCall> = Vec::new();
+        let mut blocks: Vec<StreamedBlock> = Vec::new();
         // Track current content block for proper typing of deltas
         let mut _current_block_index: u32 = 0;
         let mut current_block_type = ContentBlockType::Text;
@@ -370,9 +392,11 @@ fn build_stream(
                 }
 
                 if trimmed == "[DONE]" {
-                    let response = partial
-                        .clone()
-                        .into_generate_response(aggregate.clone(), tool_calls.clone(), response_format.clone())?;
+                    let response = partial.clone().into_generate_response(
+                        aggregate.clone(),
+                        streamed_tool_calls(&blocks, &aggregate),
+                        response_format.clone(),
+                    )?;
                     yield StreamChunk::Completed(response);
                     return;
                 }
@@ -396,20 +420,7 @@ fn build_stream(
                             block_type: current_block_type,
                         };
 
-                        // Extract tool_use/server_tool_use blocks and accumulate tool calls
-                        if content_block.is_tool_use() {
-                            if let (Some(id), Some(name)) =
-                                (&content_block.id, &content_block.name)
-                            {
-                                let input = content_block.input.clone().unwrap_or_else(|| json!({}));
-                                tool_calls.push(super::interface::ToolCall {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    arguments: input.to_string(),
-                                    provider_data: None,
-                                });
-                            }
-                        }
+                        blocks.push(StreamedBlock::start(index, &content_block));
 
                         // Handle initial content (if any)
                         if let Some(initial) = content_block.initial_content() {
@@ -433,6 +444,9 @@ fn build_stream(
                         }
                     }
                     StreamEvent::ContentBlockDelta { index, delta } => {
+                        if let Some(block) = blocks.iter_mut().rfind(|block| block.index == index) {
+                            block.add(&delta);
+                        }
                         if let Some(text) = delta.text {
                             if !text.is_empty() {
                                 // Only aggregate text content (not thinking)
@@ -487,9 +501,11 @@ fn build_stream(
                         }
                     }
                     StreamEvent::MessageStop => {
-                        let response = partial
-                            .clone()
-                            .into_generate_response(aggregate.clone(), tool_calls.clone(), response_format.clone())?;
+                        let response = partial.clone().into_generate_response(
+                            aggregate.clone(),
+                            streamed_tool_calls(&blocks, &aggregate),
+                            response_format.clone(),
+                        )?;
                         yield StreamChunk::Completed(response);
                         return;
                     }
@@ -529,6 +545,28 @@ struct MessagesPayload {
     tools: Vec<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig>,
+}
+
+#[derive(Serialize)]
+struct OutputConfig {
+    effort: &'static str,
+}
+
+/// The effort to ask Claude for, or `None` when the model takes no such
+/// setting. Claude has no level under `low`, so the lower ones ask for that.
+fn output_config(model: &str, effort: Option<&ReasoningEffort>) -> Option<OutputConfig> {
+    let effort = match effort? {
+        ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+    };
+    if !model_caps::claude_accepts_effort(model) {
+        warn_dropped_param(model, "reasoning_effort");
+        return None;
+    }
+    Some(OutputConfig { effort })
 }
 
 impl MessagesPayload {
@@ -545,7 +583,7 @@ impl MessagesPayload {
             max_output_tokens,
             response_format,
             prompt_cache,
-            reasoning_effort: _,
+            reasoning_effort,
             modalities: _,
             built_in_tools,
             timeout: _,
@@ -563,6 +601,8 @@ impl MessagesPayload {
         if rejects_sampling {
             warn_dropped_sampling_params(&model, &request.config);
         }
+
+        let output_config = output_config(&model, reasoning_effort.as_ref());
 
         let system = augment_system_prompt(request.system_prompt.clone(), &response_format);
 
@@ -593,6 +633,7 @@ impl MessagesPayload {
             stream: stream.then_some(true),
             tools,
             tool_choice,
+            output_config,
         })
     }
 }
@@ -684,6 +725,13 @@ impl AnthropicMessage {
 
         // Assistant message with tool calls
         if let Some(tool_calls) = &message.tool_calls {
+            if let Some(content) = content_with_thinking(&message.content, tool_calls) {
+                return Self {
+                    role: "assistant".to_string(),
+                    content,
+                };
+            }
+
             // Add text content if present
             if !message.content.is_empty() {
                 content.push(ContentBlock::Text {
@@ -693,13 +741,7 @@ impl AnthropicMessage {
 
             // Add tool_use blocks for each tool call
             for tc in tool_calls {
-                let input: JsonValue =
-                    serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                content.push(ContentBlock::ToolUse {
-                    id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    input,
-                });
+                content.push(ContentBlock::tool_use(tc));
             }
 
             return Self {
@@ -751,6 +793,67 @@ enum ContentBlock {
     Image { source: MediaSource },
     #[serde(rename = "document")]
     Document { source: MediaSource },
+    /// A `thinking` or `redacted_thinking` block, exactly as Claude sent it.
+    #[serde(untagged)]
+    Thinking(JsonValue),
+}
+
+fn is_thinking_type(block_type: &str) -> bool {
+    matches!(block_type, "thinking" | "redacted_thinking")
+}
+
+/// Keeps a reply's thinking with its tool calls, along with where the text
+/// and the calls sit around it: Claude takes thinking back only in its place.
+/// The calls are named by id, so their arguments aren't stored twice.
+///
+/// A reply that used a tool Claude hosts keeps none. The loop doesn't send
+/// that tool's blocks back, and Claude refuses thinking that is missing them.
+fn keep_thinking(content: &[JsonValue], text: &str, tool_calls: &mut [ToolCall]) {
+    let block_type = |block: &JsonValue| block["type"].as_str().unwrap_or_default().to_string();
+    if !content.iter().any(|b| is_thinking_type(&block_type(b))) {
+        return;
+    }
+    let mut layout = Vec::with_capacity(content.len());
+    for block in content {
+        layout.push(match block_type(block).as_str() {
+            kind if is_thinking_type(kind) => block.clone(),
+            "text" => json!({"type": "text", "text": block["text"]}),
+            "tool_use" => json!({"type": "tool_use", "id": block["id"]}),
+            _ => return,
+        });
+    }
+    kept_reasoning::keep(PROVIDER, layout, text, tool_calls);
+}
+
+/// A reply's content with its thinking back in place, or `None` when it kept
+/// none or was edited since: Claude signs thinking for the reply it wrote.
+fn content_with_thinking(text: &str, tool_calls: &[ToolCall]) -> Option<Vec<ContentBlock>> {
+    let mut content = Vec::new();
+    let mut kept_text = String::new();
+    let mut calls = tool_calls.iter();
+    for block in kept_reasoning::kept(PROVIDER, tool_calls)? {
+        match block["type"].as_str()? {
+            "text" => {
+                let part = block["text"].as_str()?;
+                kept_text.push_str(part);
+                // Claude can write a blank text block but refuses one.
+                if !part.trim().is_empty() {
+                    content.push(ContentBlock::Text {
+                        text: part.to_string(),
+                    });
+                }
+            }
+            "tool_use" => {
+                let call = calls.next()?;
+                if block["id"].as_str()? != call.id {
+                    return None;
+                }
+                content.push(ContentBlock::tool_use(call));
+            }
+            _ => content.push(ContentBlock::Thinking(block.clone())),
+        }
+    }
+    (kept_text == text && calls.next().is_none()).then_some(content)
 }
 
 /// Where an image or document's bytes come from.
@@ -764,6 +867,14 @@ enum MediaSource {
 }
 
 impl ContentBlock {
+    fn tool_use(call: &ToolCall) -> Self {
+        Self::ToolUse {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            input: serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({})),
+        }
+    }
+
     fn from_part(part: &ContentPart) -> Self {
         match part {
             ContentPart::Text(text) => Self::Text { text: text.clone() },
@@ -851,7 +962,7 @@ impl MessagesResponse {
                     if let (Some(id), Some(name), Some(input)) =
                         (&block.id, &block.name, &block.input)
                     {
-                        tool_calls.push(super::interface::ToolCall {
+                        tool_calls.push(ToolCall {
                             id: id.clone(),
                             name: name.clone(),
                             arguments: input.to_string(),
@@ -864,6 +975,9 @@ impl MessagesResponse {
         }
 
         let text = text_parts.join("");
+        if let Some(content) = raw["content"].as_array() {
+            keep_thinking(content, &text, &mut tool_calls);
+        }
 
         let object = match response_format {
             ResponseFormat::Text => None,
@@ -1184,6 +1298,96 @@ struct StreamContentBlock {
     name: Option<String>,
     #[serde(default)]
     input: Option<JsonValue>,
+    #[serde(default)]
+    signature: Option<String>,
+    /// Encrypted reasoning, in a `redacted_thinking` block.
+    #[serde(default)]
+    data: Option<String>,
+}
+
+/// One content block put together from its stream events.
+struct StreamedBlock {
+    index: u32,
+    block_type: String,
+    id: Option<String>,
+    name: Option<String>,
+    text: String,
+    thinking: String,
+    signature: String,
+    data: Option<String>,
+    /// The input sent with the block's start, usually an empty object.
+    input: Option<JsonValue>,
+    /// The input sent as it was written, in pieces of JSON text.
+    input_json: String,
+}
+
+impl StreamedBlock {
+    fn start(index: u32, block: &StreamContentBlock) -> Self {
+        Self {
+            index,
+            block_type: block.block_type.clone(),
+            id: block.id.clone(),
+            name: block.name.clone(),
+            text: block.text.clone().unwrap_or_default(),
+            thinking: block.thinking.clone().unwrap_or_default(),
+            signature: block.signature.clone().unwrap_or_default(),
+            data: block.data.clone(),
+            input: block.input.clone(),
+            input_json: String::new(),
+        }
+    }
+
+    fn add(&mut self, delta: &StreamContentDelta) {
+        for (whole, part) in [
+            (&mut self.text, &delta.text),
+            (&mut self.thinking, &delta.thinking),
+            (&mut self.signature, &delta.signature),
+            (&mut self.input_json, &delta.partial_json),
+        ] {
+            if let Some(part) = part {
+                whole.push_str(part);
+            }
+        }
+    }
+
+    fn tool_call(&self) -> Option<ToolCall> {
+        if !matches!(self.block_type.as_str(), "tool_use" | "server_tool_use") {
+            return None;
+        }
+        let arguments = if self.input_json.is_empty() {
+            self.input.clone().unwrap_or_else(|| json!({})).to_string()
+        } else {
+            self.input_json.clone()
+        };
+        Some(ToolCall {
+            id: self.id.clone()?,
+            name: self.name.clone()?,
+            arguments,
+            provider_data: None,
+        })
+    }
+
+    /// The block as a complete response holds it, less a call's input.
+    fn content(&self) -> JsonValue {
+        match self.block_type.as_str() {
+            "thinking" => json!({
+                "type": "thinking",
+                "thinking": self.thinking,
+                "signature": self.signature,
+            }),
+            "redacted_thinking" => json!({"type": "redacted_thinking", "data": self.data}),
+            "text" => json!({"type": "text", "text": self.text}),
+            other => json!({"type": other, "id": self.id}),
+        }
+    }
+}
+
+fn streamed_tool_calls(blocks: &[StreamedBlock], text: &str) -> Vec<ToolCall> {
+    let mut tool_calls: Vec<ToolCall> =
+        blocks.iter().filter_map(StreamedBlock::tool_call).collect();
+    let content: Vec<JsonValue> = blocks.iter().map(StreamedBlock::content).collect();
+    keep_thinking(&content, text, &mut tool_calls);
+    tool_calls
 }
 
 impl StreamContentBlock {
@@ -1257,6 +1461,12 @@ struct StreamContentDelta {
     thinking: Option<String>,
     #[serde(default)]
     input: Option<JsonValue>,
+    /// The next piece of a tool call's input, as JSON text.
+    #[serde(default)]
+    partial_json: Option<String>,
+    /// Sent at the end of a thinking block, and needed to send it back.
+    #[serde(default)]
+    signature: Option<String>,
     /// One source, sent as a `citations_delta` while a text block streams.
     #[serde(default)]
     citation: Option<AnthropicCitation>,
@@ -1280,7 +1490,7 @@ impl PartialResponse {
     fn into_generate_response(
         self,
         text: String,
-        tool_calls: Vec<super::interface::ToolCall>,
+        tool_calls: Vec<ToolCall>,
         response_format: ResponseFormat,
     ) -> SdkResult<GenerateResponse> {
         let usage = usage_from_api(self.usage.clone());

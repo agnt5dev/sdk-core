@@ -21,10 +21,12 @@ use super::interface::{
     ReasoningEffort, ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TokenUsage,
     ToolCall,
 };
+use super::kept_reasoning;
 use super::key_source::{self, Route};
 use super::media::{default_filename, prepare_media, ContentPart, MediaKind, MediaProvider};
 use super::telemetry;
 
+const PROVIDER: &str = "openai";
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_RESPONSES_PATH: &str = "responses";
 /// OpenAI's Decisions API, under the same base URL as Responses, so a proxy
@@ -223,6 +225,56 @@ impl OpenAiProvider {
         }
     }
 
+    /// Sends the request, and sends it once more without the reasoning of
+    /// earlier steps if OpenAI refuses that, as when an endpoint in front of
+    /// it doesn't take reasoning items.
+    async fn send(
+        &self,
+        request: &GenerateRequest,
+        model: String,
+        stream: bool,
+    ) -> SdkResult<reqwest::Response> {
+        let mut payload = ResponsesApiRequest::from_request(request, model.clone());
+        payload.stream = stream.then_some(true);
+        let api_key = key_source::resolve(&self.config.api_key).await?;
+        let timeout = request.config.timeout;
+        let refused = match self.send_payload(&payload, timeout, &api_key).await {
+            Err(err) if kept_reasoning::is_refusal(&err, REASONING_REFUSED) => err,
+            sent => return sent,
+        };
+        let without = kept_reasoning::without(PROVIDER, request);
+        if without.is_none() && !kept_reasoning::is_refusal(&refused, INCLUDE_REFUSED) {
+            return Err(refused);
+        }
+        kept_reasoning::warn_refused(PROVIDER, &refused);
+        let mut payload =
+            ResponsesApiRequest::from_request(without.as_ref().unwrap_or(request), model);
+        payload.stream = stream.then_some(true);
+        payload.include = None;
+        self.send_payload(&payload, timeout, &api_key).await
+    }
+
+    async fn send_payload(
+        &self,
+        payload: &ResponsesApiRequest,
+        timeout: Option<Duration>,
+        api_key: &str,
+    ) -> SdkResult<reqwest::Response> {
+        http::send_with_retry(
+            || {
+                let mut builder = self.request(api_key);
+                if payload.stream == Some(true) {
+                    builder = builder.header("Accept", "text/event-stream");
+                }
+                builder.json(payload)
+            },
+            &self.config.retry_config,
+            PROVIDER,
+            timeout,
+        )
+        .await
+    }
+
     pub async fn generate(&self, request: GenerateRequest) -> SdkResult<GenerateResponse> {
         generate_via_model(self, request).await
     }
@@ -263,6 +315,10 @@ pub enum InputItem {
     /// Function call (from assistant's tool calls)
     #[serde(rename = "function_call")]
     FunctionCall {
+        /// OpenAI's own id for the item, sent back with the reasoning that
+        /// led to the call.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         call_id: String,
         name: String,
         arguments: String,
@@ -270,6 +326,76 @@ pub enum InputItem {
     /// Function call output (tool result)
     #[serde(rename = "function_call_output")]
     FunctionCallOutput { call_id: String, output: String },
+    /// A reasoning or message item, exactly as OpenAI sent it.
+    #[serde(untagged)]
+    AsSent(Value),
+}
+
+/// Asks for reasoning in a form that can be sent back whether or not OpenAI
+/// stored the response.
+const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
+
+/// What a refusal of reasoning items mentions: the reasoning, or an item by id.
+const REASONING_REFUSED: &[&str] = &["reasoning", "encrypted", "'rs_", "'include'"];
+/// What a refusal to return encrypted reasoning mentions.
+const INCLUDE_REFUSED: &[&str] = &["encrypted", "'include'"];
+
+/// Keeps a reply's reasoning with its tool calls, along with where the text
+/// and the calls sit around it. The calls are named by id, so their arguments
+/// aren't stored twice. `output` is read as JSON because the items go back
+/// exactly as they came.
+///
+/// A reply that used a tool OpenAI hosts keeps none, because the loop doesn't
+/// send that tool's items back.
+fn keep_reasoning(output: &[Value], text: &str, tool_calls: &mut [ToolCall]) {
+    if !output.iter().any(|item| item["type"] == "reasoning") {
+        return;
+    }
+    let mut layout = Vec::with_capacity(output.len());
+    for item in output {
+        layout.push(match item["type"].as_str() {
+            Some("reasoning" | "message") => item.clone(),
+            Some("function_call") => serde_json::json!({
+                "type": "function_call",
+                "id": item["id"],
+                "call_id": item["call_id"],
+            }),
+            _ => return,
+        });
+    }
+    kept_reasoning::keep(PROVIDER, layout, text, tool_calls);
+}
+
+/// A reply's items with its reasoning back in place, or `None` when it kept
+/// none or was edited since.
+fn items_with_reasoning(text: &str, tool_calls: &[ToolCall]) -> Option<Vec<InputItem>> {
+    let mut items = Vec::new();
+    let mut texts = Vec::new();
+    let mut calls = tool_calls.iter();
+    for item in kept_reasoning::kept(PROVIDER, tool_calls)? {
+        if item["type"] == "function_call" {
+            let call = calls.next()?;
+            if item["call_id"].as_str()? != call.id {
+                return None;
+            }
+            items.push(InputItem::FunctionCall {
+                id: item["id"].as_str().map(str::to_string),
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            });
+            continue;
+        }
+        if item["type"] == "message" {
+            for part in item["content"].as_array()? {
+                texts.extend(part["text"].as_str());
+            }
+        }
+        items.push(InputItem::AsSent(item.clone()));
+    }
+    // A complete response joins its texts with a newline, a stream doesn't.
+    let unchanged = texts.join("\n") == text || texts.concat() == text;
+    (unchanged && calls.next().is_none()).then_some(items)
 }
 
 /// Message format for Responses API
@@ -320,7 +446,7 @@ fn input_parts(parts: &[ContentPart]) -> Vec<Value> {
 
 /// Convert SDK Message to InputItem(s)
 /// A single message may produce multiple items (e.g., assistant + function calls)
-fn message_to_input_items(msg: &super::interface::Message) -> Vec<InputItem> {
+fn message_to_input_items(msg: &super::interface::Message, with_reasoning: bool) -> Vec<InputItem> {
     let mut items = Vec::new();
 
     // Check if this is a tool result message
@@ -334,6 +460,12 @@ fn message_to_input_items(msg: &super::interface::Message) -> Vec<InputItem> {
 
     // Check if this is an assistant message with tool calls
     if let Some(tool_calls) = &msg.tool_calls {
+        if with_reasoning {
+            if let Some(items) = items_with_reasoning(&msg.content, tool_calls) {
+                return items;
+            }
+        }
+
         // Add assistant message with content (if any)
         if !msg.content.is_empty() {
             items.push(InputItem::Message(ApiMessage {
@@ -345,6 +477,7 @@ fn message_to_input_items(msg: &super::interface::Message) -> Vec<InputItem> {
         // Add function_call items for each tool call
         for tc in tool_calls {
             items.push(InputItem::FunctionCall {
+                id: None,
                 call_id: tc.id.clone(),
                 name: tc.name.clone(),
                 arguments: tc.arguments.clone(),
@@ -438,6 +571,8 @@ pub struct ResponsesApiRequest {
     /// Uses text.format instead of response_format for the Responses API
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include: Option<Vec<&'static str>>,
 }
 
 impl ResponsesApiRequest {
@@ -451,7 +586,9 @@ impl ResponsesApiRequest {
             let items: Vec<InputItem> = req
                 .messages
                 .iter()
-                .flat_map(message_to_input_items)
+                // With a previous response OpenAI already has its reasoning,
+                // and refuses to be sent the same item twice.
+                .flat_map(|msg| message_to_input_items(msg, req.previous_response_id.is_none()))
                 .collect();
             InputType::Items(items)
         };
@@ -567,6 +704,8 @@ impl ResponsesApiRequest {
         // or when explicitly continuing a conversation with previous_response_id.
         // This is required because previous_response_id only works if the original
         // response was stored.
+        let include =
+            (is_reasoning_model && !req.tools.is_empty()).then(|| vec![ENCRYPTED_REASONING]);
         let should_store = !req.tools.is_empty() || req.previous_response_id.is_some();
 
         Self {
@@ -602,6 +741,7 @@ impl ResponsesApiRequest {
             modalities,
             reasoning,
             text,
+            include,
         }
     }
 }
@@ -1077,6 +1217,18 @@ struct ResponseCompletedEvent {
     response: ResponsesApiResponse,
 }
 
+/// A response's output items as OpenAI sent them.
+#[derive(Deserialize)]
+struct RawOutput {
+    #[serde(default)]
+    output: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct RawCompletedEvent {
+    response: RawOutput,
+}
+
 /// Partial response state during streaming
 #[derive(Default)]
 struct StreamingState {
@@ -1141,150 +1293,157 @@ fn build_responses_stream(
     let bytes_stream = response.bytes_stream();
 
     let stream = try_stream! {
-        futures::pin_mut!(bytes_stream);
-        let mut decoder = ResponsesSseDecoder::default();
-        let mut state = StreamingState::default();
+            futures::pin_mut!(bytes_stream);
+            let mut decoder = ResponsesSseDecoder::default();
+            let mut state = StreamingState::default();
 
-        while let Some(chunk) = bytes_stream.next().await {
-            let chunk = chunk.map_err(|err| http::classify_reqwest_error(err, "openai"))?;
+            while let Some(chunk) = bytes_stream.next().await {
+                let chunk = chunk.map_err(|err| http::classify_reqwest_error(err, "openai"))?;
 
-            for (event_type, data) in decoder.ingest(chunk.as_ref())? {
-                if data.is_empty() {
-                    continue;
-                }
-
-                match event_type.as_str() {
-                    // Response lifecycle events
-                    "response.created" => {
-                        // Extract response metadata
-                        if let Ok(resp) = serde_json::from_str::<ResponsesApiResponse>(&data) {
-                            state.response_id = Some(resp.id);
-                            state.model = Some(resp.model);
-                            state.created_at = Some(resp.created_at);
-                        }
+                for (event_type, data) in decoder.ingest(chunk.as_ref())? {
+                    if data.is_empty() {
+                        continue;
                     }
 
-                    // Text output delta
-                    "response.output_text.delta" => {
-                        if let Ok(delta) = serde_json::from_str::<OutputTextDelta>(&data) {
-                            if !delta.delta.is_empty() {
-                                // Emit ContentBlockStart on first text content
-                                if !state.text_started {
-                                    yield StreamChunk::ContentBlockStart {
+                    match event_type.as_str() {
+                        // Response lifecycle events
+                        "response.created" => {
+                            // Extract response metadata
+                            if let Ok(resp) = serde_json::from_str::<ResponsesApiResponse>(&data) {
+                                state.response_id = Some(resp.id);
+                                state.model = Some(resp.model);
+                                state.created_at = Some(resp.created_at);
+                            }
+                        }
+
+                        // Text output delta
+                        "response.output_text.delta" => {
+                            if let Ok(delta) = serde_json::from_str::<OutputTextDelta>(&data) {
+                                if !delta.delta.is_empty() {
+                                    // Emit ContentBlockStart on first text content
+                                    if !state.text_started {
+                                        yield StreamChunk::ContentBlockStart {
+                                            index: 0,
+                                            block_type: ContentBlockType::Text,
+                                        };
+                                        state.text_started = true;
+                                    }
+                                    state.text_aggregate.push_str(&delta.delta);
+                                    yield StreamChunk::Delta {
+                                        content: delta.delta,
                                         index: 0,
                                         block_type: ContentBlockType::Text,
                                     };
-                                    state.text_started = true;
                                 }
-                                state.text_aggregate.push_str(&delta.delta);
-                                yield StreamChunk::Delta {
-                                    content: delta.delta,
-                                    index: 0,
-                                    block_type: ContentBlockType::Text,
-                                };
                             }
                         }
-                    }
 
-                    // Text output done - mark as closed but don't emit stop yet
-                    // (we emit all stops together in response.completed)
-                    "response.output_text.done" => {
-                        // Text block is done, but we wait for response.completed to emit stop
-                    }
+                        // Text output done - mark as closed but don't emit stop yet
+                        // (we emit all stops together in response.completed)
+                        "response.output_text.done" => {
+                            // Text block is done, but we wait for response.completed to emit stop
+                        }
 
-                    // Reasoning/thinking delta (for o1, o3, gpt-5 models)
-                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                        if let Ok(delta) = serde_json::from_str::<ReasoningTextDelta>(&data) {
-                            if !delta.delta.is_empty() {
-                                // Emit ContentBlockStart on first thinking content
-                                if !state.thinking_started {
-                                    yield StreamChunk::ContentBlockStart {
+                        // Reasoning/thinking delta (for o1, o3, gpt-5 models)
+                        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                            if let Ok(delta) = serde_json::from_str::<ReasoningTextDelta>(&data) {
+                                if !delta.delta.is_empty() {
+                                    // Emit ContentBlockStart on first thinking content
+                                    if !state.thinking_started {
+                                        yield StreamChunk::ContentBlockStart {
+                                            index: 1,
+                                            block_type: ContentBlockType::Thinking,
+                                        };
+                                        state.thinking_started = true;
+                                    }
+                                    state.thinking_aggregate.push_str(&delta.delta);
+                                    yield StreamChunk::Delta {
+                                        content: delta.delta,
                                         index: 1,
                                         block_type: ContentBlockType::Thinking,
                                     };
-                                    state.thinking_started = true;
                                 }
-                                state.thinking_aggregate.push_str(&delta.delta);
-                                yield StreamChunk::Delta {
-                                    content: delta.delta,
-                                    index: 1,
-                                    block_type: ContentBlockType::Thinking,
-                                };
                             }
                         }
-                    }
 
-                    // Reasoning done - mark as closed but don't emit stop yet
-                    "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-                        // Thinking block is done, but we wait for response.completed to emit stop
-                    }
-
-                    // Response completed - final event
-                    "response.completed" => {
-                        if let Ok(completed) = serde_json::from_str::<ResponseCompletedEvent>(&data) {
-                            let tool_calls = tool_calls_from_output(&completed.response.output);
-                            state.web_search_requests = web_search_requests(&completed.response.output);
-                            state.usage = completed.response.usage;
-                            state.response_id = Some(completed.response.id);
-                            state.model = Some(completed.response.model);
-                            state.tool_calls = tool_calls;
+                        // Reasoning done - mark as closed but don't emit stop yet
+                        "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+                            // Thinking block is done, but we wait for response.completed to emit stop
                         }
 
-                        // Close any open content blocks
-                        if state.text_started {
-                            yield StreamChunk::ContentBlockStop { index: 0 };
-                        }
-                        if state.thinking_started {
-                            yield StreamChunk::ContentBlockStop { index: 1 };
+                        // Response completed - final event
+                        "response.completed" => {
+                            if let Ok(completed) = serde_json::from_str::<ResponseCompletedEvent>(&data) {
+                                let mut tool_calls = tool_calls_from_output(&completed.response.output);
+                                if let Ok(raw) = serde_json::from_str::<RawCompletedEvent>(&data) {
+                                    keep_reasoning(
+    &raw.response.output,
+    &state.text_aggregate,
+    &mut tool_calls,
+    );
+                                }
+                                state.web_search_requests = web_search_requests(&completed.response.output);
+                                state.usage = completed.response.usage;
+                                state.response_id = Some(completed.response.id);
+                                state.model = Some(completed.response.model);
+                                state.tool_calls = tool_calls;
+                            }
+
+                            // Close any open content blocks
+                            if state.text_started {
+                                yield StreamChunk::ContentBlockStop { index: 0 };
+                            }
+                            if state.thinking_started {
+                                yield StreamChunk::ContentBlockStop { index: 1 };
+                            }
+
+                            let response = state.into_generate_response(response_format)?;
+                            yield StreamChunk::Completed(response);
+                            return;
                         }
 
-                        let response = state.into_generate_response(response_format)?;
-                        yield StreamChunk::Completed(response);
-                        return;
-                    }
+                        "response.failed" | "response.incomplete" => {
+                            let event = serde_json::from_str::<ResponseCompletedEvent>(&data)
+                                .map_err(|err| {
+                                    SdkError::Other(anyhow!(
+                                        "failed to parse OpenAI Responses failure event: {err}"
+                                    ))
+                                })?;
 
-                    "response.failed" | "response.incomplete" => {
-                        let event = serde_json::from_str::<ResponseCompletedEvent>(&data)
-                            .map_err(|err| {
-                                SdkError::Other(anyhow!(
-                                    "failed to parse OpenAI Responses failure event: {err}"
-                                ))
+                            if let Some(err) = event.response.status_error() {
+                                Err(err)?;
+                            }
+
+                            Err(SdkError::LmApiError {
+                                status: 400,
+                                provider: "openai".to_string(),
+                                message: format!(
+                                    "OpenAI Responses API returned {} event without error details",
+                                    event_type
+                                ),
+                                request_id: None,
                             })?;
-
-                        if let Some(err) = event.response.status_error() {
-                            Err(err)?;
                         }
 
-                        Err(SdkError::LmApiError {
-                            status: 400,
-                            provider: "openai".to_string(),
-                            message: format!(
-                                "OpenAI Responses API returned {} event without error details",
-                                event_type
-                            ),
-                            request_id: None,
-                        })?;
-                    }
+                        // Error event
+                        "error" => {
+                            Err(openai_streaming_error(&data))?;
+                        }
 
-                    // Error event
-                    "error" => {
-                        Err(openai_streaming_error(&data))?;
+                        // Ignore other events (response.in_progress, response.output_item.added, etc.)
+                        _ => {}
                     }
-
-                    // Ignore other events (response.in_progress, response.output_item.added, etc.)
-                    _ => {}
                 }
             }
-        }
 
-        // If we get here without a response.completed event, create response from state
-        if state.text_started || state.thinking_started {
-            let response = state.into_generate_response(response_format)?;
-            yield StreamChunk::Completed(response);
-        } else {
-            Err(SdkError::Other(anyhow!("stream ended without response data")))?;
-        }
-    };
+            // If we get here without a response.completed event, create response from state
+            if state.text_started || state.thinking_started {
+                let response = state.into_generate_response(response_format)?;
+                yield StreamChunk::Completed(response);
+            } else {
+                Err(SdkError::Other(anyhow!("stream ended without response data")))?;
+            }
+        };
 
     Ok(Box::pin(stream))
 }
@@ -1386,16 +1545,7 @@ impl LanguageModel for OpenAiProvider {
             validate_request(&request)?;
             let request = prepare_media(&request, MediaProvider::OpenAiResponses, "openai")?;
             let model = self.normalize_model(&request.model)?;
-            let payload = ResponsesApiRequest::from_request(&request, model);
-
-            let api_key = key_source::resolve(&self.config.api_key).await?;
-            let response = http::send_with_retry(
-                || self.request(&api_key).json(&payload),
-                &self.config.retry_config,
-                "openai",
-                request.config.timeout,
-            )
-            .await?;
+            let response = self.send(&request, model, false).await?;
 
             let metadata = http::extract_metadata(&response);
 
@@ -1418,6 +1568,11 @@ impl LanguageModel for OpenAiProvider {
                 })?;
 
             let mut result = parsed.into_generate_response(&request.config.response_format)?;
+            if let Some(tool_calls) = &mut result.tool_calls {
+                if let Ok(raw) = serde_json::from_str::<RawOutput>(&response_text) {
+                    keep_reasoning(&raw.output, &result.text, tool_calls);
+                }
+            }
             result.metadata = Some(metadata);
             Ok(result)
         }
@@ -1504,23 +1659,7 @@ impl LanguageModel for OpenAiProvider {
             validate_request(&request)?;
             let request = prepare_media(&request, MediaProvider::OpenAiResponses, "openai")?;
             let model = self.normalize_model(&request.model)?;
-
-            // Build Responses API request with streaming enabled
-            let mut payload = ResponsesApiRequest::from_request(&request, model);
-            payload.stream = Some(true);
-
-            let api_key = key_source::resolve(&self.config.api_key).await?;
-            let response = http::send_with_retry(
-                || {
-                    self.request(&api_key)
-                        .header("Accept", "text/event-stream")
-                        .json(&payload)
-                },
-                &self.config.retry_config,
-                "openai",
-                request.config.timeout,
-            )
-            .await?;
+            let response = self.send(&request, model, true).await?;
             responses_stream_handle(
                 response,
                 request.config.response_format.clone(),

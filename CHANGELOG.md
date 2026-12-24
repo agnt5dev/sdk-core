@@ -5,6 +5,7 @@
 ### Added
 
 - A pull worker names its run when it reads saved state, as it already did when it wrote it, and `RuntimeServiceRequest` carries `run_id`. A runtime that keeps a dev session's saved state apart from production's needs this. Workers announce it as `saved_data_environment_v1`. If the worker's session has expired, the read is sent again on a new one.
+- Claude models get `reasoning_effort`, as `output_config.effort`. It was dropped before. `none` and `minimal` are sent as `low`, Claude's lowest level. Models that don't take it (Claude before Opus 4.5, Sonnet 4.6 and Haiku 5) are called without it, with one warning.
 
 ### Upgrade
 
@@ -12,6 +13,11 @@
 
 ### Fixed
 
+- A model keeps its reasoning between the steps of a tool loop. Claude's thinking blocks and OpenAI's reasoning items come back in the first tool call's `provider_data`, and go back to the provider unchanged and in place when the caller sends that call's result. Before, they were dropped, so the model started each step without the reasoning behind its last call. The earlier reasoning counts as input tokens.
+  - OpenAI reasoning models are asked for `reasoning.encrypted_content` when the request has tools.
+  - Reasoning is left out when the reply's text or calls were changed since, when the reply used a provider-hosted tool, or when it would bring the recorded reply over 224 KiB.
+  - When the provider refuses the reasoning, as Claude does when earlier messages changed, the request is sent once more without it, with a warning.
+- A streamed Claude tool call has its arguments. They were always `{}`.
 - A pull worker keeps a finished run's result when the runtime can't take it for a while, for example while a partition changes leader. It sends the same result again, up to 2 seconds apart, for as long as it holds the run's lease and for at most 5 minutes; before, it dropped the result after three tries, about 9 seconds, and the run was executed again. The result also waits that long behind the run's queued events, where it waited 5 seconds. A result refused because the lease was lost or the run already has another outcome is sent once. A stopping worker still stops within 25 seconds.
 - A pull worker registers a new session and sends a finished run's result again when the runtime answers "worker session does not own this project/deployment lease", which happens while the runtime node it registered on stops. Before, it repeated the old session and dropped the result after three tries, about 0.3 seconds. If another worker has the lease by then, the runtime refuses the second try and the worker stops.
 - A lease renewal the runtime doesn't answer is tried again after 10 seconds, and the run stops when its lease ends. Before, one unanswered call could keep the run going up to 45 seconds past that.

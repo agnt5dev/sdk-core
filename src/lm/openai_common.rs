@@ -27,25 +27,30 @@ pub(crate) fn is_reasoning_model(model: &str) -> bool {
 
 /// Warn when configured sampling parameters are unsupported by the target
 /// model and dropped from the request payload, so misconfiguration is never
-/// silent. Deduplicated per (model, parameter) per process to avoid flooding
-/// logs on every request.
+/// silent.
 pub(crate) fn warn_dropped_sampling_params(model: &str, config: &GenerationConfig) {
+    for (param, value) in [("temperature", config.temperature), ("top_p", config.top_p)] {
+        if value.is_some() {
+            warn_dropped_param(model, param);
+        }
+    }
+}
+
+/// Warn that `param` was dropped because `model` doesn't take it.
+/// Deduplicated per (model, parameter) per process to avoid flooding logs on
+/// every request.
+pub(crate) fn warn_dropped_param(model: &str, param: &str) {
     static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-    for (param, value) in [("temperature", config.temperature), ("top_p", config.top_p)] {
-        if value.is_none() {
-            continue;
-        }
-        let mut warned = WARNED
-            .get_or_init(|| Mutex::new(HashSet::new()))
-            .lock()
-            .unwrap();
-        if warned.insert(format!("{model}/{param}")) {
-            tracing::warn!(
-                "⚠️  '{param}' is not supported by model '{model}' and will be ignored. \
-                 Remove '{param}' from your configuration to silence this warning."
-            );
-        }
+    let mut warned = WARNED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap();
+    if warned.insert(format!("{model}/{param}")) {
+        tracing::warn!(
+            "⚠️  '{param}' is not supported by model '{model}' and will be ignored. \
+             Remove '{param}' from your configuration to silence this warning."
+        );
     }
 }
 
