@@ -1495,8 +1495,14 @@ impl WorkerCoordinatorClient {
     /// channel. Used when a held lifecycle bundle cannot ride in `CompleteJob`
     /// (over the cap, the capability was lost, or the job suspended instead).
     pub async fn append_records(&mut self, records: Vec<Record>) -> Result<()> {
+        self.append_records_counted(records).await.map(|_| ())
+    }
+
+    /// How many of the records were written. The runtime answers without an
+    /// error, and doesn't write, when a record comes after its run's outcome.
+    pub(crate) async fn append_records_counted(&mut self, records: Vec<Record>) -> Result<i32> {
         if records.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let expected = records.len();
         let response = self
@@ -1505,7 +1511,7 @@ impl WorkerCoordinatorClient {
             .await
             .map_err(|status| engine_append_status_error("Engine AppendBatch", status))?
             .into_inner();
-        validate_append_batch_response(&response, expected).map(|_| ())
+        validate_append_batch_response(&response, expected)
     }
 
     /// Suspend a polled job through the Engine RPC. Pull workers do not keep a

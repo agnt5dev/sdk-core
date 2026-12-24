@@ -20,7 +20,7 @@ pub(super) struct RuntimeFixture {
     pub(super) completions: std::sync::Mutex<Vec<CompleteJobRequest>>,
     /// Revoked runs the polls after the first return in turn, early and with
     /// no job. Once they run out, polls park until the test ends.
-    revoked_on_later_polls: std::sync::Mutex<VecDeque<Vec<RevokedRun>>>,
+    pub(super) revoked_on_later_polls: std::sync::Mutex<VecDeque<Vec<RevokedRun>>>,
     /// Revoked runs the first poll returns beside its job.
     revoked_with_job: std::sync::Mutex<Vec<RevokedRun>>,
     /// The protocol capabilities the runtime offers when the worker registers.
@@ -42,6 +42,12 @@ pub(super) struct RuntimeFixture {
     pub(super) append_answers: std::sync::Mutex<VecDeque<tonic::Status>>,
     pub(super) append_entered: Semaphore,
     pub(super) append_release: Semaphore,
+    /// Accept appends without writing them, as the runtime does with a start
+    /// that comes after its run's outcome.
+    pub(super) runs_have_ended: std::sync::atomic::AtomicBool,
+    /// What the first poll returns instead of the usual job.
+    pub(super) first_job: std::sync::Mutex<Option<JobAssignment>>,
+    pub(super) renewals: AtomicUsize,
 }
 
 impl RuntimeFixture {
@@ -68,6 +74,9 @@ impl RuntimeFixture {
             append_answers: std::sync::Mutex::new(VecDeque::new()),
             append_entered: Semaphore::new(0),
             append_release: Semaphore::new(1_000),
+            runs_have_ended: std::sync::atomic::AtomicBool::new(false),
+            first_job: std::sync::Mutex::new(None),
+            renewals: AtomicUsize::new(0),
         })
     }
 
@@ -108,6 +117,12 @@ impl RuntimeFixture {
             }
         }
         if poll == 0 {
+            if let Some(job) = self.first_job.lock().unwrap().take() {
+                return Ok(PollJobResponse {
+                    job: Some(job),
+                    ..Default::default()
+                });
+            }
             let mut metadata = HashMap::from([
                 ("project_id".into(), "shutdown-project".into()),
                 ("deployment_id".into(), "shutdown-deployment".into()),
@@ -145,6 +160,7 @@ impl RuntimeFixture {
         &self,
         _: RenewJobLeaseRequest,
     ) -> std::result::Result<RenewJobLeaseResponse, tonic::Status> {
+        self.renewals.fetch_add(1, Ordering::SeqCst);
         Ok(RenewJobLeaseResponse {
             renewed: true,
             lease_expires_at_ms: current_time_ms() + 300_000,
@@ -187,7 +203,11 @@ impl RuntimeFixture {
         }
         Ok(AppendBatchResponse {
             offsets: (1..=count as u64).collect(),
-            written_count: count as i32,
+            written_count: if self.runs_have_ended.load(Ordering::SeqCst) {
+                0
+            } else {
+                count as i32
+            },
         })
     }
 

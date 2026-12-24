@@ -45,7 +45,7 @@ impl RunStartMode {
         Self::parse(std::env::var(RUN_STARTED_ON_RECEIPT_ENV).ok().as_deref())
     }
 
-    fn parse(value: Option<&str>) -> Self {
+    pub(super) fn parse(value: Option<&str>) -> Self {
         match value
             .map(|value| value.trim().to_ascii_lowercase())
             .as_deref()
@@ -77,27 +77,111 @@ impl RunStartMode {
     }
 }
 
-/// What the runtime made of a start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What became of a start.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RunStart {
     Committed,
-    /// The runtime doesn't take this record. The run goes on as it does
-    /// without this feature: the language SDK's own start travels with it.
+    /// The runtime doesn't take this record, and never said it would. The run
+    /// goes on as it does without this feature: the language SDK's own start
+    /// travels with it.
     Unsupported,
-    /// The lease isn't this worker's any more, or ran out while the runtime
-    /// couldn't answer. The run is someone else's to execute.
-    NotOurs,
+    /// The run is not for this worker to execute, or not any more.
+    Dropped {
+        reason: &'static str,
+        last_error: Option<String>,
+    },
+}
+
+/// How long a worker keeps extending the lease of a run it can't start. After
+/// that it lets the lease run down, still trying, so the run is free for
+/// another worker as soon as this one gives up. The protocol has no call that
+/// hands a lease back.
+pub(super) const RUN_START_EXTENDS_LEASE_FOR: Duration = Duration::from_secs(60);
+
+/// The lease a start is waiting under, as the renewals of it see it.
+pub(super) struct StartLease {
+    ends: std::sync::Mutex<tokio::time::Instant>,
+    /// Renewals stop at this time. None once the wait is over.
+    renews_until: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl StartLease {
+    /// `expires_at_ms` is the runtime's expiry for the assignment, or 0.
+    pub(super) fn new(expires_at_ms: i64, timeout_ms: i64) -> Arc<Self> {
+        let left_ms = if expires_at_ms > 0 {
+            expires_at_ms.saturating_sub(current_time_ms())
+        } else {
+            timeout_ms
+        };
+        let now = tokio::time::Instant::now();
+        Arc::new(Self {
+            ends: std::sync::Mutex::new(now + Duration::from_millis(left_ms.max(0) as u64)),
+            renews_until: std::sync::Mutex::new(Some(now + RUN_START_EXTENDS_LEASE_FOR)),
+        })
+    }
+
+    fn ended(&self) -> bool {
+        tokio::time::Instant::now() >= *self.ends.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn renewed(&self, expires_at_ms: i64) {
+        let left_ms = expires_at_ms.saturating_sub(current_time_ms()).max(0) as u64;
+        *self.ends.lock().unwrap_or_else(|e| e.into_inner()) =
+            tokio::time::Instant::now() + Duration::from_millis(left_ms);
+    }
+
+    fn may_renew(&self) -> bool {
+        self.renews_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|until| tokio::time::Instant::now() < until)
+    }
+
+    /// The run is executing: renew its lease for as long as it does.
+    pub(super) fn started(&self) {
+        *self.renews_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Sends a job's lease renewals and keeps its [`StartLease`] up to date.
+pub(super) struct StartLeaseRenewal<C> {
+    pub(super) client: C,
+    pub(super) lease: Arc<StartLease>,
+}
+
+#[async_trait::async_trait]
+impl<C: LeaseRenewalSender> LeaseRenewalSender for StartLeaseRenewal<C> {
+    async fn send_lease_renewal(
+        &mut self,
+        request: RenewJobLeaseRequest,
+    ) -> Result<RenewJobLeaseResponse> {
+        if !self.lease.may_renew() {
+            // The renewal loop asks again, and gives up when the lease ends.
+            return Err(SdkError::Timeout {
+                message: "run.started is still not committed; letting the lease end".to_string(),
+                operation: "RenewJobLease".to_string(),
+                duration_ms: None,
+            });
+        }
+        let response = self.client.send_lease_renewal(request).await?;
+        if response.renewed {
+            self.lease.renewed(response.lease_expires_at_ms);
+        }
+        Ok(response)
+    }
 }
 
 #[async_trait::async_trait]
 pub(super) trait RunStartSender: Send {
-    async fn send_run_start(&mut self, record: Record) -> Result<()>;
+    /// False if the runtime answered without writing the record, which is how
+    /// it answers a start for a run that already has its outcome.
+    async fn send_run_start(&mut self, record: Record) -> Result<bool>;
 }
 
 #[async_trait::async_trait]
 impl RunStartSender for WorkerCoordinatorClient {
-    async fn send_run_start(&mut self, record: Record) -> Result<()> {
-        self.append_records(vec![record]).await
+    async fn send_run_start(&mut self, record: Record) -> Result<bool> {
+        Ok(self.append_records_counted(vec![record]).await? > 0)
     }
 }
 
@@ -113,6 +197,14 @@ pub(super) const RUN_START_RETRY: RunStartRetry = RunStartRetry {
     delay: Duration::from_millis(50),
     max_delay: Duration::from_secs(1),
 };
+
+/// How often a waiting start looks for a cancel, a stop or the lease's end.
+const RUN_START_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long a start may take before its slot counts as busy and the worker
+/// opens another. Usually the commit takes milliseconds and the slot counts
+/// once the language runs the job, so a blocked event loop can't claim more.
+pub(super) const RUN_START_SLOW_AFTER: Duration = Duration::from_millis(250);
 
 /// The `run.started` a language SDK would have written for this dispatch.
 /// The run's correlation id is the first 8 characters of its id in every SDK,
@@ -170,91 +262,181 @@ fn refusal_code(error: &SdkError) -> Option<tonic::Code> {
     }
 }
 
+/// Move the run's time in a dispatch on by the time its start took to commit.
+/// The language SDK counts from when it receives the dispatch.
+pub(super) fn advance_run_time(message: &mut RuntimeMessage, waited: Duration) {
+    let Some(crate::pb::runtime_message::MessageData::DispatchComponent(request)) =
+        message.message_data.as_mut()
+    else {
+        return;
+    };
+    if let Some(run_time) = request.metadata.get_mut("run_time_ns") {
+        if let Ok(time_ns) = run_time.parse::<i64>() {
+            *run_time = time_ns
+                .saturating_add(waited.as_nanos().min(i64::MAX as u128) as i64)
+                .to_string();
+        }
+    }
+}
+
+/// What a start waits under.
+pub(super) struct RunStartWait<'a> {
+    /// The session the lease was granted to. The runtime always takes it, and
+    /// takes a newer session only once it knows of it.
+    pub(super) granted_session: &'a str,
+    pub(super) session: &'a dyn WorkerSessionSource,
+    pub(super) lease: &'a StartLease,
+    /// Whether the runtime said it takes these starts.
+    pub(super) negotiated: bool,
+    pub(super) is_revoked: &'a (dyn Fn() -> bool + Sync),
+    pub(super) is_stopping: &'a (dyn Fn() -> bool + Sync),
+    pub(super) retry: &'a RunStartRetry,
+}
+
+impl RunStartWait<'_> {
+    /// Why the run may no longer start, if it may not.
+    fn over(&self) -> Option<&'static str> {
+        if (self.is_stopping)() {
+            Some("worker_stopping")
+        } else if self.lease.ended() {
+            Some("lease_ended")
+        } else if (self.is_revoked)() {
+            Some("cancelled_or_lease_lost")
+        } else {
+            None
+        }
+    }
+
+    async fn until_over(&self) -> &'static str {
+        loop {
+            if let Some(reason) = self.over() {
+                return reason;
+            }
+            tokio::time::sleep(RUN_START_CHECK_INTERVAL).await;
+        }
+    }
+}
+
 /// Send a run's start until the runtime answers for it, and say whether the
-/// run may execute. The same record goes out on every try: the runtime takes
-/// one start per lease, so sending it again after an answer that never came
-/// changes nothing. `lease_ends` is the end of the lease the job came with; a
-/// worker that can't commit by then leaves the run to its next lease, even if
-/// it could keep renewing this one.
+/// run may execute. Every try sends the same record apart from the session it
+/// is sent under: a runtime that takes a lease's first start and ignores later
+/// ones makes it safe to send again after an answer that never came.
 pub(super) async fn commit_run_start<S: RunStartSender>(
     sender: &mut S,
-    mut record: Record,
-    session: &dyn WorkerSessionSource,
-    lease_ends: tokio::time::Instant,
-    is_revoked: impl Fn() -> bool,
-    retry: &RunStartRetry,
+    record: Record,
+    wait: &RunStartWait<'_>,
 ) -> RunStart {
-    let run_id = record.run_id.clone();
-    let mut delay = retry.delay;
-    let mut retried_new_session = false;
-    loop {
-        let remaining = lease_ends.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() || is_revoked() {
-            return RunStart::NotOurs;
+    let last_error = std::sync::Mutex::new(None);
+    let start = tokio::select! {
+        // Also ends a try nobody answers.
+        reason = wait.until_over() => RunStart::Dropped { reason, last_error: None },
+        start = send_until_answered(sender, record, wait, &last_error) => start,
+    };
+    // The answer can arrive together with a cancel or a stop.
+    let reason = match (&start, wait.over()) {
+        (RunStart::Dropped { reason, .. }, _) => *reason,
+        (_, Some(reason)) => reason,
+        (_, None) => {
+            wait.lease.started();
+            return start;
         }
-        // The session can be replaced between two tries.
-        let sent_session = session.current().await;
+    };
+    RunStart::Dropped {
+        reason,
+        last_error: last_error.into_inner().unwrap_or_else(|e| e.into_inner()),
+    }
+}
+
+async fn send_until_answered<S: RunStartSender>(
+    sender: &mut S,
+    mut record: Record,
+    wait: &RunStartWait<'_>,
+    last_error: &std::sync::Mutex<Option<String>>,
+) -> RunStart {
+    let dropped = |reason| RunStart::Dropped {
+        reason,
+        last_error: None,
+    };
+    let mut delay = wait.retry.delay;
+    let mut sending_session = wait.granted_session.to_string();
+    let mut retried_new_session = false;
+    let mut warned = false;
+    loop {
         record
             .metadata
-            .insert("worker_session_id".to_string(), sent_session.clone());
-        let timeout = retry.attempt_timeout.min(remaining);
-        let error = match tokio::time::timeout(timeout, sender.send_run_start(record.clone())).await
-        {
-            // A cancel can land while the start is on its way.
-            Ok(Ok(())) if is_revoked() => return RunStart::NotOurs,
-            Ok(Ok(())) => return RunStart::Committed,
+            .insert("worker_session_id".to_string(), sending_session.clone());
+        let sent = tokio::time::timeout(
+            wait.retry.attempt_timeout,
+            sender.send_run_start(record.clone()),
+        );
+        let error = match sent.await {
+            Ok(Ok(true)) => return RunStart::Committed,
+            Ok(Ok(false)) => return dropped("run_already_ended"),
             Ok(Err(error)) => error,
             Err(_) => SdkError::Timeout {
-                message: format!("run.started timed out for run {run_id}"),
+                message: format!("run.started timed out for run {}", record.run_id),
                 operation: "Engine AppendBatch".to_string(),
-                duration_ms: Some(timeout.as_millis() as u64),
+                duration_ms: Some(wait.retry.attempt_timeout.as_millis() as u64),
             },
         };
+        *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
 
         let session_refused = is_worker_session_refresh_required_error(&error);
-        if !session_refused {
-            match refusal_code(&error) {
-                // The runtime reports a replaced session as a lost lease. The
-                // worker's newer session still holds this lease, so ask once
-                // more under it before letting the run go.
-                Some(tonic::Code::FailedPrecondition) => {
-                    if retried_new_session || session.current().await == sent_session {
-                        debug!("run.started refused for run_id={run_id}: {error}");
-                        return RunStart::NotOurs;
-                    }
-                    retried_new_session = true;
+        match refusal_code(&error) {
+            // The runtime reports a session it can't use as a lost lease, so
+            // only a refusal of the newest session settles it.
+            code if session_refused || code == Some(tonic::Code::FailedPrecondition) => {
+                let newest = wait.session.current().await;
+                if newest != sending_session {
+                    sending_session = newest;
                     continue;
                 }
-                Some(
-                    tonic::Code::Unimplemented
-                    | tonic::Code::InvalidArgument
-                    | tonic::Code::OutOfRange,
-                ) => {
-                    warn!(
-                        "The runtime does not take run.started on receipt; starting run_id={run_id} without it: {error}"
-                    );
-                    return RunStart::Unsupported;
+                if !session_refused {
+                    return dropped("lease_refused");
                 }
-                _ => {}
+                if wait.session.refresh(&sending_session).await {
+                    sending_session = wait.session.current().await;
+                    // Go again at once, but only once: a runtime that refuses
+                    // the new session too must not be asked for sessions
+                    // without a pause.
+                    if !retried_new_session {
+                        retried_new_session = true;
+                        continue;
+                    }
+                }
             }
+            // Such as a token for another project. It won't pass later either.
+            Some(tonic::Code::PermissionDenied) => return dropped("not_permitted"),
+            Some(
+                tonic::Code::Unimplemented | tonic::Code::InvalidArgument | tonic::Code::OutOfRange,
+            ) => {
+                if wait.negotiated {
+                    return dropped("start_not_accepted");
+                }
+                warn!(
+                    "The runtime does not take run.started on receipt; starting run_id={} without it: {error}",
+                    record.run_id
+                );
+                return RunStart::Unsupported;
+            }
+            _ => {}
         }
-        warn!("run.started was not committed for run_id={run_id}; retrying: {error}");
-        let remaining = lease_ends.saturating_duration_since(tokio::time::Instant::now());
-        // Go again at once under a new session, but only once: a runtime that
-        // refuses that one too must not be asked for sessions without a pause.
-        if session_refused
-            && tokio::time::timeout(remaining, session.refresh(&sent_session))
-                .await
-                .unwrap_or(false)
-            && !retried_new_session
-        {
-            retried_new_session = true;
-            continue;
+        // Once per job. The last error is in the line that says it was dropped.
+        if warned {
+            debug!(
+                "run.started still not committed for run_id={}: {error}",
+                record.run_id
+            );
+        } else {
+            warned = true;
+            warn!(
+                "run.started was not committed for run_id={}; retrying: {error}",
+                record.run_id
+            );
         }
         // Spread out, because every run on the partition is waiting for the
         // same leader.
-        let pause = delay.mul_f64(1.0 - rand::random::<f64>() * 0.2);
-        tokio::time::sleep(pause.min(remaining)).await;
-        delay = (delay * 2).min(retry.max_delay);
+        tokio::time::sleep(delay.mul_f64(1.0 - rand::random::<f64>() * 0.2)).await;
+        delay = (delay * 2).min(wait.retry.max_delay);
     }
 }

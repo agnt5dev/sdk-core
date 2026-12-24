@@ -29,6 +29,8 @@ registration mode tests. Deployed async-submission parity is a separate gate.
 - One 25-second budget bounds the entire pull drain, including completion work;
   it is not multiplied by the number of slots. This leaves cleanup time inside
   the operator's default 30-second interval after preStop. Push drain is unchanged.
+- The exception is a job still waiting for its start to commit (see
+  [run-start.md](run-start.md)). Shutdown ends that wait, and its code never runs.
 - At the deadline, invoke cooperative language cancellation and stop owned tasks,
   including lease renewal RPCs. Do not guess a release or accelerate lease expiry.
 - A grant committed remotely while its poll reply is being cancelled remains an

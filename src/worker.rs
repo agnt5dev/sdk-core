@@ -91,6 +91,9 @@ struct WorkerSlotEntry {
     phase: WorkerSlotPhase,
     claimed_at: Instant,
     slot_scaling: Option<ServerSlotScalingHint>,
+    /// The supervisor already counted this job, because its start was slow to
+    /// commit.
+    counted_while_waiting: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +112,17 @@ struct WorkerSlotPhaseSnapshot {
 }
 
 impl WorkerSlotPhaseState {
+    /// The slots a claimed job keeps from polling, as the supervisor counts
+    /// them.
+    fn occupied(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry.phase != WorkerSlotPhase::ClaimedNotStarted || entry.counted_while_waiting
+            })
+            .count()
+    }
+
     fn snapshot(&self) -> WorkerSlotPhaseSnapshot {
         let mut snapshot = WorkerSlotPhaseSnapshot::default();
         for entry in self.entries.values() {
@@ -175,6 +189,7 @@ impl WorkerSlotPhases {
                         phase: WorkerSlotPhase::ClaimedNotStarted,
                         claimed_at: Instant::now(),
                         slot_scaling,
+                        counted_while_waiting: false,
                     },
                 )
                 .is_some();
@@ -214,7 +229,12 @@ impl WorkerSlotPhases {
             let slot_scaling = entry.slot_scaling;
             let slot_id = entry.slot_id;
             let generation = entry.generation;
-            let notifier = state.started_notifier.clone();
+            let notifier = if entry.counted_while_waiting {
+                None
+            } else {
+                state.started_notifier.clone()
+            };
+            let occupied = state.occupied();
             (
                 claim_to_start,
                 slot_scaling,
@@ -224,6 +244,7 @@ impl WorkerSlotPhases {
                 slot_id,
                 crate::core_metrics::now_ms(),
                 generation,
+                occupied,
             )
         };
         crate::telemetry::record_worker_claim_to_start("pull", transition.0.as_secs_f64());
@@ -237,10 +258,31 @@ impl WorkerSlotPhases {
             transition.6,
         );
         if let Some(notifier) = transition.2 {
-            let active_started = transition.3.executing + transition.3.terminalizing;
+            let _ = notifier.send(ParkedSlotEvent::Started {
+                active_started: transition.8,
+                slot_scaling: transition.1,
+            });
+        }
+    }
+
+    /// Count a claimed job whose start is slow to commit as occupying its
+    /// slot, so the supervisor opens another. Otherwise one stuck start would
+    /// stop a worker with one slot from polling.
+    fn count_while_waiting(&self, run_id: &str) {
+        let mut state = self.lock_state();
+        let Some(entry) = state.entries.get_mut(run_id) else {
+            return;
+        };
+        if entry.phase != WorkerSlotPhase::ClaimedNotStarted || entry.counted_while_waiting {
+            return;
+        }
+        entry.counted_while_waiting = true;
+        let slot_scaling = entry.slot_scaling;
+        let active_started = state.occupied();
+        if let Some(notifier) = &state.started_notifier {
             let _ = notifier.send(ParkedSlotEvent::Started {
                 active_started,
-                slot_scaling: transition.1,
+                slot_scaling,
             });
         }
     }
@@ -326,7 +368,10 @@ mod checkpoint_writer;
 use checkpoint_writer::{CheckpointWrite, RunFlushLocks};
 #[path = "run_start.rs"]
 mod run_start;
-use run_start::{commit_run_start, run_started_record, RunStart, RunStartMode, RUN_START_RETRY};
+use run_start::{
+    advance_run_time, commit_run_start, run_started_record, RunStart, RunStartMode, RunStartWait,
+    StartLease, StartLeaseRenewal, RUN_START_RETRY, RUN_START_SLOW_AFTER,
+};
 
 async fn await_checkpoint_ack<F, T>(
     future: F,
@@ -3713,8 +3758,19 @@ where
                     slot_idx: slot_id,
                 });
                 let (renew_stop_tx, renew_handle) = tokio::sync::oneshot::channel::<()>();
+                let start_capability = crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY;
+                let commits_start = ctx.run_start_mode.commits(start_capability, |capability| {
+                    client.negotiated_protocol_capability(capability)
+                });
+                let start_lease = StartLease::new(lease_expires_at_ms, lease_timeout_ms);
+                if !commits_start {
+                    start_lease.started();
+                }
                 let renewal = spawn_active_lease_renewal(
-                    client.clone(),
+                    StartLeaseRenewal {
+                        client: client.clone(),
+                        lease: start_lease.clone(),
+                    },
                     ActiveLeaseAuthority {
                         worker_id: ctx.worker_id.clone(),
                         project_id: ctx.project_id.clone(),
@@ -3737,64 +3793,72 @@ where
                     .map(|handle| AbortTaskOnDrop(handle.abort_handle()));
 
                 let mut committed_start = None;
-                if ctx.run_start_mode.commits(
-                    crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY,
-                    |capability| client.negotiated_protocol_capability(capability),
-                ) {
-                    if let Some(record) = run_started_record(&runtime_message, &ctx.project_id) {
-                        let lease_left_ms = if lease_expires_at_ms > 0 {
-                            lease_expires_at_ms.saturating_sub(current_time_ms())
-                        } else {
-                            lease_timeout_ms
-                        };
-                        let lease_ends = tokio::time::Instant::now()
-                            + Duration::from_millis(lease_left_ms.max(0) as u64);
-                        let start = commit_run_start(
-                            &mut client,
-                            record,
-                            session.as_ref(),
-                            lease_ends,
-                            || execution_is_revoked(&ctx.revoked_executions, &run_id),
-                            &RUN_START_RETRY,
-                        )
-                        .await;
-                        match start {
-                            RunStart::Committed => {
-                                committed_start = Some(
-                                    ctx.journal_queue.hold_committed_start(&run_id, &lease_id),
-                                );
-                            }
-                            RunStart::Unsupported => {}
-                            RunStart::NotOurs => {
-                                info!(
-                                    agnt5.run.id = %run_id,
-                                    lease_id = %lease_id,
-                                    "Dropping an assignment whose start was not committed"
-                                );
-                                // The run may have come back to another slot of
-                                // this worker, whose tracking this isn't.
-                                let still_tracked = ctx
-                                    .pending_lease_ids
-                                    .lock()
-                                    .map(|mut map| {
-                                        map.get(&run_id) == Some(&lease_id)
-                                            && map.remove(&run_id).is_some()
-                                    })
-                                    .unwrap_or(false);
-                                if still_tracked {
-                                    ctx.journal_queue.release_run(&run_id);
-                                    if let Ok(mut map) = ctx.streaming_runs.lock() {
-                                        map.remove(&run_id);
-                                    }
-                                }
-                                let _ = renew_stop_tx.send(());
-                                if let Some(handle) = renewal {
-                                    let _ = handle.await;
-                                }
-                                continue;
+                let start_record = commits_start
+                    .then(|| run_started_record(&runtime_message, &ctx.project_id))
+                    .flatten();
+                if let Some(record) = start_record {
+                    let received = Instant::now();
+                    let is_revoked = || execution_is_revoked(&ctx.revoked_executions, &run_id);
+                    let is_stopping = || *ctx.stop_polling.borrow();
+                    let wait = RunStartWait {
+                        granted_session: &current_session_id,
+                        session: session.as_ref(),
+                        lease: &start_lease,
+                        negotiated: start_capability.is_some(),
+                        is_revoked: &is_revoked,
+                        is_stopping: &is_stopping,
+                        retry: &RUN_START_RETRY,
+                    };
+                    let start = {
+                        let commit = commit_run_start(&mut client, record, &wait);
+                        tokio::pin!(commit);
+                        match tokio::time::timeout(RUN_START_SLOW_AFTER, &mut commit).await {
+                            Ok(start) => start,
+                            Err(_) => {
+                                ctx.slot_phases.count_while_waiting(&run_id);
+                                commit.await
                             }
                         }
+                    };
+                    match start {
+                        RunStart::Committed => {
+                            committed_start =
+                                Some(ctx.journal_queue.hold_committed_start(&run_id, &lease_id));
+                        }
+                        RunStart::Unsupported => {}
+                        RunStart::Dropped { reason, last_error } => {
+                            warn!(
+                                agnt5.run.id = %run_id,
+                                lease_id = %lease_id,
+                                attempt = completion_attempt,
+                                reason,
+                                last_error = last_error.as_deref().unwrap_or(""),
+                                "Dropping an assignment without running it: its run.started was not committed"
+                            );
+                            let _ = renew_stop_tx.send(());
+                            if let Some(handle) = renewal {
+                                let _ = handle.await;
+                            }
+                            // The run may have come back to another slot of
+                            // this worker, whose tracking this isn't.
+                            let still_tracked = ctx
+                                .pending_lease_ids
+                                .lock()
+                                .map(|mut map| {
+                                    map.get(&run_id) == Some(&lease_id)
+                                        && map.remove(&run_id).is_some()
+                                })
+                                .unwrap_or(false);
+                            if still_tracked {
+                                ctx.journal_queue.release_run(&run_id);
+                                if let Ok(mut map) = ctx.streaming_runs.lock() {
+                                    map.remove(&run_id);
+                                }
+                            }
+                            continue;
+                        }
                     }
+                    advance_run_time(&mut runtime_message, received.elapsed());
                 }
                 let _committed_start = committed_start;
 

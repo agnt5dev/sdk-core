@@ -240,7 +240,8 @@ pub struct JournalEventQueue {
     held_runs: Arc<Mutex<HashSet<String>>>,
     /// Runs whose `run.started` sdk-core committed itself, with the lease it
     /// was for. The language SDK writes one too, on whichever path its
-    /// binding uses; for these runs it is dropped, so a lease has one start.
+    /// binding uses; for these runs it is dropped, so this worker adds no
+    /// second start of its own.
     committed_starts: Arc<Mutex<HashMap<String, String>>>,
     /// Raised when an event is queued. Lives in the queue, not in one caller,
     /// so every path that queues an event wakes the flusher, whichever
