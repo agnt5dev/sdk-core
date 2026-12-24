@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- A pull worker names its run when it reads saved state, as it already did when it wrote it, and `RuntimeServiceRequest` carries `run_id`. A runtime that keeps a dev session's saved state apart from production's needs this. Workers announce it as `saved_data_environment_v1`. If the worker's session has expired, the read is sent again on a new one.
+
+### Upgrade
+
+- Code that builds `GetEntityStateRequest` or `RuntimeServiceRequest` with every field listed has to set the new fields or end with `..Default::default()`.
+
 ### Fixed
 
 - A pull worker keeps a finished run's result when the runtime can't take it for a while, for example while a partition changes leader. It sends the same result again, up to 2 seconds apart, for as long as it holds the run's lease and for at most 5 minutes; before, it dropped the result after three tries, about 9 seconds, and the run was executed again. The result also waits that long behind the run's queued events, where it waited 5 seconds. A result refused because the lease was lost or the run already has another outcome is sent once. A stopping worker still stops within 25 seconds.

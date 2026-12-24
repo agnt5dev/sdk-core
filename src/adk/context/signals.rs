@@ -58,6 +58,7 @@ impl SignalControls {
         let request = RuntimeServiceRequest {
             request_id: String::new(),
             session_id,
+            run_id: run_id.clone(),
             operation: Some(RuntimeOperation::SignalWait(SignalWaitRequest {
                 run_id,
                 step_id,

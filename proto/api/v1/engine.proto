@@ -772,6 +772,17 @@ message GetEntityStateRequest {
   string entity_key = 3;
   string scope = 4;       // "global", "run", "session", "user"
   string scope_id = 5;    // run_id, session_id, user_id (empty for global)
+
+  // The run this read is for, so the runtime can take the environment from the
+  // run instead of trusting the worker. Older SDKs leave it empty.
+  string run_id = 6;
+
+  // Pull-worker authority, as on PutEntityStateRequest. When run_id is set,
+  // every field below is required and must match the active assignment.
+  string worker_id = 7;
+  string worker_session_id = 8;
+  string lease_id = 9;
+  optional uint32 attempt = 10;
 }
 
 message GetEntityStateResponse {

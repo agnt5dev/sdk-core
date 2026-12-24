@@ -650,6 +650,9 @@ pub const SERVER_SLOT_SCALING_V1_CAPABILITY: &str = "server_slot_scaling_v1";
 /// whose leases it revoked, in `PollJobResponse.revoked_runs`. Optional: a
 /// worker without it learns of a revoked lease at its next renewal.
 pub const LEASE_REVOCATIONS_V1_CAPABILITY: &str = "lease_revocations_v1";
+/// The worker names its run on every read and write of saved state, so the
+/// runtime can keep a development environment's apart from production's.
+pub const SAVED_DATA_ENVIRONMENT_V1_CAPABILITY: &str = "saved_data_environment_v1";
 /// Lets a worker record an ordinary step with one `WriteActivations` write
 /// instead of `BeginActivation` and then `CompleteActivation`. Optional:
 /// `AGNT5_ACTIVATION_WRITES=classic` stops advertising it, and a runtime
@@ -708,6 +711,7 @@ fn protocol_capabilities_for(
     }
     supported.push(SERVER_SLOT_SCALING_V1_CAPABILITY.to_string());
     supported.push(LEASE_REVOCATIONS_V1_CAPABILITY.to_string());
+    supported.push(SAVED_DATA_ENVIRONMENT_V1_CAPABILITY.to_string());
     if durable && !activation_writes_disabled {
         supported.push(ACTIVATION_WRITES_V1_CAPABILITY.to_string());
     }
@@ -3267,6 +3271,8 @@ mod tests {
         assert!(supported.contains(&SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(!required.contains(&SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(supported.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
+        assert!(supported.contains(&SAVED_DATA_ENVIRONMENT_V1_CAPABILITY.to_string()));
+        assert!(!required.contains(&SAVED_DATA_ENVIRONMENT_V1_CAPABILITY.to_string()));
         assert!(!required.contains(&LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
         assert!(!required.contains(&ACTIVATION_WRITES_V1_CAPABILITY.to_string()));
 

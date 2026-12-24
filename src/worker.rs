@@ -1878,7 +1878,7 @@ async fn parked_runtime_service_response<S: EntityStateSender>(
     project_id: &str,
     run_id: &str,
     worker_id: &str,
-    worker_session_id: &str,
+    session: &dyn WorkerSessionSource,
     lease_id: &str,
     attempt: u32,
 ) -> Option<RuntimeMessage> {
@@ -1891,16 +1891,28 @@ async fn parked_runtime_service_response<S: EntityStateSender>(
     let request_id = request.request_id.clone();
     let response = match request.operation.as_ref() {
         Some(runtime_service_request::Operation::EntityStateLoad(load)) => {
-            match sender
-                .send_get_entity_state(GetEntityStateRequest {
-                    project_id: project_id.to_string(),
-                    entity_type: load.entity_type.clone(),
-                    entity_key: load.entity_key.clone(),
-                    scope: load.scope.clone(),
-                    scope_id: load.scope_id.clone(),
-                })
-                .await
+            let mut read = GetEntityStateRequest {
+                project_id: project_id.to_string(),
+                entity_type: load.entity_type.clone(),
+                entity_key: load.entity_key.clone(),
+                scope: load.scope.clone(),
+                scope_id: load.scope_id.clone(),
+                run_id: run_id.to_string(),
+                worker_id: worker_id.to_string(),
+                worker_session_id: session.current().await,
+                lease_id: lease_id.to_string(),
+                attempt: Some(attempt),
+            };
+            let mut result = sender.send_get_entity_state(read.clone()).await;
+            // The session can end while the run goes on. Naming it on a read
+            // must not make the read fail where it used to work.
+            if matches!(&result, Err(error) if is_worker_session_refresh_required_error(error))
+                && session.refresh(&read.worker_session_id).await
             {
+                read.worker_session_id = session.current().await;
+                result = sender.send_get_entity_state(read).await;
+            }
+            match result {
                 Ok(result) => RuntimeServiceResponse {
                     request_id,
                     success: true,
@@ -1933,7 +1945,7 @@ async fn parked_runtime_service_response<S: EntityStateSender>(
                     expected_version: save.expected_version,
                     run_id: run_id.to_string(),
                     worker_id: worker_id.to_string(),
-                    worker_session_id: worker_session_id.to_string(),
+                    worker_session_id: session.current().await,
                     lease_id: lease_id.to_string(),
                     attempt: Some(attempt),
                     operation_id: request.request_id.clone(),
@@ -3741,15 +3753,13 @@ where
                             let Ok(outgoing) = outgoing else {
                                 break handler_future.await;
                             };
-                            let current_session_id =
-                                ctx.worker_session_id.lock().await.clone();
                             if let Some(runtime_response) = parked_runtime_service_response(
                                 &mut client,
                                 &outgoing,
                                 &ctx.project_id,
                                 &completion_run_id,
                                 &ctx.worker_id,
-                                &current_session_id,
+                                session.as_ref(),
                                 &completion_lease_id,
                                 completion_attempt,
                             )
@@ -8045,9 +8055,10 @@ mod tests {
     use crate::pb::{
         dispatch_component_response, runtime_message, runtime_service_request,
         runtime_service_response, service_message, CompleteJobRequest, CompleteJobResponse,
-        DispatchComponentResponse, EntityStateSaveRequest, GetEntityStateRequest,
-        GetEntityStateResponse, JobAssignment, PutEntityStateRequest, PutEntityStateResponse,
-        RuntimeServiceRequest, ServiceMessage, SlotScalingDecision, SlotScalingHint, WorkerMode,
+        DispatchComponentResponse, EntityStateLoadRequest, EntityStateSaveRequest,
+        GetEntityStateRequest, GetEntityStateResponse, JobAssignment, PutEntityStateRequest,
+        PutEntityStateResponse, RuntimeServiceRequest, ServiceMessage, SlotScalingDecision,
+        SlotScalingHint, WorkerMode,
     };
     use sha2::{Digest as _, Sha256};
     use std::collections::{HashMap, VecDeque};
@@ -8578,6 +8589,8 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingEntityStateSender {
+        /// Reads under any other session are refused, when this is set.
+        live_session: Option<String>,
         get_requests: Vec<GetEntityStateRequest>,
         put_requests: Vec<PutEntityStateRequest>,
     }
@@ -8588,7 +8601,17 @@ mod tests {
             &mut self,
             request: GetEntityStateRequest,
         ) -> crate::error::Result<GetEntityStateResponse> {
+            let session = request.worker_session_id.clone();
             self.get_requests.push(request);
+            if self
+                .live_session
+                .as_ref()
+                .is_some_and(|live| *live != session)
+            {
+                return Err(SdkError::Internal(
+                    "worker session is not active".to_string(),
+                ));
+            }
             Ok(GetEntityStateResponse {
                 found: false,
                 state_json: Vec::new(),
@@ -10238,12 +10261,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parked_entity_state_load_names_its_run_and_outlives_its_session() {
+        let service_message = ServiceMessage {
+            message_type: Some(service_message::MessageType::RuntimeService(
+                RuntimeServiceRequest {
+                    request_id: "state-request-1".to_string(),
+                    session_id: String::new(),
+                    run_id: "run-1".to_string(),
+                    operation: Some(runtime_service_request::Operation::EntityStateLoad(
+                        EntityStateLoadRequest {
+                            entity_type: "memory".to_string(),
+                            entity_key: "kv".to_string(),
+                            scope: "user".to_string(),
+                            scope_id: "alice".to_string(),
+                        },
+                    )),
+                },
+            )),
+            ..Default::default()
+        };
+        for (live, sessions) in [
+            ("session-1", vec!["session-1"]),
+            ("session-2", vec!["session-1", "session-2"]),
+        ] {
+            let mut sender = RecordingEntityStateSender {
+                live_session: Some(live.to_string()),
+                ..Default::default()
+            };
+            let answer = parked_runtime_service_response(
+                &mut sender,
+                &service_message,
+                "project-1",
+                "run-1",
+                "worker-1",
+                &ScriptedSession::new(&["session-1", "session-2"]),
+                "lease-1",
+                7,
+            )
+            .await
+            .expect("entity request should be handled inside the parked slot");
+
+            let named: Vec<_> = sender
+                .get_requests
+                .iter()
+                .map(|read| read.worker_session_id.as_str())
+                .collect();
+            assert_eq!(named, sessions);
+            for read in &sender.get_requests {
+                assert_eq!(read.run_id, "run-1");
+                assert_eq!(read.worker_id, "worker-1");
+                assert_eq!(read.lease_id, "lease-1");
+                assert_eq!(read.attempt, Some(7));
+                assert_eq!(
+                    (read.scope.as_str(), read.scope_id.as_str()),
+                    ("user", "alice")
+                );
+            }
+            let Some(runtime_message::MessageData::RuntimeServiceResponse(response)) =
+                answer.message_data
+            else {
+                panic!("expected RuntimeServiceResponse");
+            };
+            assert!(response.success, "{}", response.error_message);
+        }
+    }
+
+    #[tokio::test]
     async fn parked_entity_state_save_becomes_unary_fenced_engine_request() {
         let service_message = ServiceMessage {
             message_type: Some(service_message::MessageType::RuntimeService(
                 RuntimeServiceRequest {
                     request_id: "state-request-1".to_string(),
                     session_id: String::new(),
+                    run_id: "run-1".to_string(),
                     operation: Some(runtime_service_request::Operation::EntityStateSave(
                         EntityStateSaveRequest {
                             entity_type: "WorkflowEntity".to_string(),
@@ -10266,7 +10356,7 @@ mod tests {
             "project-1",
             "run-1",
             "worker-1",
-            "session-1",
+            &ScriptedSession::new(&["session-1"]),
             "lease-1",
             7,
         )

@@ -165,6 +165,10 @@ message RuntimeServiceRequest {
     MessageSendRequest message_send = 22;
     MessageListRequest message_list = 23;
   }
+
+  // The run this request is for, so the runtime can take the environment from
+  // the run. Older SDKs leave it empty.
+  string run_id = 24;
 }
 
 // Response to a runtime service request sent from coordinator to worker
