@@ -961,6 +961,8 @@ impl EntityStateManager {
         let request = RuntimeServiceRequest {
             request_id: request_id.clone(),
             session_id: self.session_id.clone(),
+            // This manager serves a whole connection, not one run.
+            run_id: String::new(),
             operation: Some(runtime_service_request::Operation::EntityStateLoad(
                 EntityStateLoadRequest {
                     entity_type,
@@ -1049,6 +1051,8 @@ impl EntityStateManager {
         let request = RuntimeServiceRequest {
             request_id: request_id.clone(),
             session_id: self.session_id.clone(),
+            // This manager serves a whole connection, not one run.
+            run_id: String::new(),
             operation: Some(runtime_service_request::Operation::EntityStateSave(
                 EntityStateSaveRequest {
                     entity_type,
@@ -1135,6 +1139,8 @@ impl EntityStateManager {
         let request = RuntimeServiceRequest {
             request_id: request_id.clone(),
             session_id: self.session_id.clone(),
+            // This manager serves a whole connection, not one run.
+            run_id: String::new(),
             operation: Some(runtime_service_request::Operation::MessageSend(
                 MessageSendRequest {
                     correlation_id,
@@ -1201,6 +1207,8 @@ impl EntityStateManager {
         let request = RuntimeServiceRequest {
             request_id: request_id.clone(),
             session_id: self.session_id.clone(),
+            // This manager serves a whole connection, not one run.
+            run_id: String::new(),
             operation: Some(runtime_service_request::Operation::MessageList(
                 MessageListRequest {
                     correlation_id,
@@ -1271,6 +1279,8 @@ impl EntityStateManager {
         let request = RuntimeServiceRequest {
             request_id: request_id.clone(),
             session_id: self.session_id.clone(),
+            // This manager serves a whole connection, not one run.
+            run_id: String::new(),
             operation: Some(runtime_service_request::Operation::SessionCreate(
                 SessionCreateRequest {
                     session_id,

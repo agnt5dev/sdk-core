@@ -52,6 +52,7 @@ impl RuntimeControls {
         let request = RuntimeServiceRequest {
             request_id: String::new(),
             session_id,
+            run_id: run_id.clone(),
             operation: Some(RuntimeOperation::RunCheckpoint(RunCheckpointRequest {
                 run_id,
                 step_id: step_id.clone(),
@@ -92,6 +93,7 @@ impl RuntimeControls {
         let request = RuntimeServiceRequest {
             request_id: String::new(),
             session_id,
+            run_id: run_id.clone(),
             operation: Some(RuntimeOperation::RunFail(RunFailRequest {
                 run_id,
                 step_id,
