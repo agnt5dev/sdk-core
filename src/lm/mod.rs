@@ -11,6 +11,9 @@ mod groq;
 pub(crate) mod http;
 mod huggingface;
 mod interface;
+mod kept_reasoning;
+#[cfg(test)]
+mod kept_reasoning_tests;
 pub(crate) mod key_source;
 mod lepton;
 mod media;

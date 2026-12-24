@@ -54,6 +54,24 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
 /// degradation, sending one to a model that rejects it fails the call. The
 /// cutoff is per family: Opus and Sonnet accept up to 4.6, Haiku up to 4.5.
 pub(crate) fn claude_rejects_sampling_params(model: &str) -> bool {
+    claude_is_newer_than(model, |family| match family {
+        Some("haiku") => (4, 5),
+        _ => (4, 6),
+    })
+}
+
+/// Claude models that take `output_config.effort`: Opus from 4.5, Sonnet from
+/// 4.6, Haiku from 5, and every later family. Older ones fail the call.
+pub(crate) fn claude_accepts_effort(model: &str) -> bool {
+    claude_is_newer_than(model, |family| match family {
+        Some("opus") => (4, 4),
+        _ => (4, 5),
+    })
+}
+
+/// Whether a Claude model is newer than its family's `cutoff` version. A new
+/// or unrecognised Claude model counts as newer; any other model doesn't.
+fn claude_is_newer_than(model: &str, cutoff: impl Fn(Option<&str>) -> (u32, u32)) -> bool {
     let name = bare_model(model);
     let Some(rest) = name.strip_prefix("claude-") else {
         return false;
@@ -80,16 +98,13 @@ pub(crate) fn claude_rejects_sampling_params(model: &str) -> bool {
         family = Some(token);
     }
 
-    // Newest version in each family that still accepts sampling parameters.
-    // Version-first ids (claude-3-5-haiku) are all 3.x or older.
-    let last_accepting = match family {
-        Some("haiku") => (4, 5),
-        _ => (4, 6),
-    };
+    // Version-first ids (claude-3-5-haiku) are all 3.x or older, so they
+    // fall under any family's cutoff.
+    let cutoff = cutoff(family);
     match version.as_slice() {
         [] => true,
-        [major] => (*major, 0) > last_accepting,
-        [major, minor, ..] => (*major, *minor) > last_accepting,
+        [major] => (*major, 0) > cutoff,
+        [major, minor, ..] => (*major, *minor) > cutoff,
     }
 }
 
