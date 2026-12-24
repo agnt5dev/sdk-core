@@ -3013,6 +3013,11 @@ fn is_worker_session_refresh_required_error(error: &SdkError) -> bool {
         "worker session token identity does not match",
         "worker session token scope is invalid",
         "worker session token is expired",
+        // The worker's route left this session, as when the node it registered
+        // on stops. The runtime says so before it checks who holds the lease,
+        // so a new session either delivers the result or learns the lease is
+        // lost.
+        "worker session does not own this project/deployment lease",
     ]
     .iter()
     .any(|needle| error.contains(needle))
@@ -8259,6 +8264,100 @@ mod tests {
         assert_eq!(sent.len(), 3);
     }
 
+    /// Sends one result to a runtime that gives `refusals` in turn, then takes
+    /// it, but only under the worker's second session. Returns the outcome and
+    /// the session each try went out under.
+    async fn deliver_past(refusals: &[&'static str]) -> (crate::error::Result<()>, Vec<String>) {
+        struct Runtime(VecDeque<&'static str>, Vec<String>);
+        #[async_trait::async_trait]
+        impl CompleteJobSender for Runtime {
+            async fn send_complete_job(
+                &mut self,
+                request: CompleteJobRequest,
+            ) -> crate::error::Result<CompleteJobResponse> {
+                self.1.push(request.worker_session_id.clone());
+                let message = match self.0.pop_front() {
+                    Some(message) => message,
+                    None if request.worker_session_id != "session-2" => SESSION_INACTIVE,
+                    None => {
+                        return Ok(CompleteJobResponse {
+                            acknowledged: true,
+                            ..Default::default()
+                        })
+                    }
+                };
+                Err(refusal(tonic::Code::PermissionDenied, message))
+            }
+        }
+        let mut runtime = Runtime(refusals.iter().copied().collect(), Vec::new());
+        let outcome = complete_job_with_retry(
+            &mut runtime,
+            &CompleteJobRequest {
+                job_id: "run-1".to_string(),
+                ..Default::default()
+            },
+            &ScriptedSession::new(&["session-1", "session-2"]),
+            &held(&Default::default()),
+            &PARKED_COMPLETION_RETRY,
+        )
+        .await;
+        (outcome, runtime.1)
+    }
+
+    const SESSION_INACTIVE: &str = "worker session is not active";
+    const ROUTE_MOVED: &str = "worker session does not own this project/deployment lease";
+
+    /// The first three are what a runtime node answered for four finished runs
+    /// while it stopped. Every result was dropped, and the runs failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_refused_by_a_stopping_node_goes_out_under_a_new_session() {
+        for refusals in [
+            &[SESSION_INACTIVE, SESSION_INACTIVE, SESSION_INACTIVE][..],
+            &[ROUTE_MOVED, ROUTE_MOVED, SESSION_INACTIVE],
+            &[ROUTE_MOVED, SESSION_INACTIVE, SESSION_INACTIVE],
+            &[ROUTE_MOVED; 5],
+        ] {
+            let (outcome, sessions) = deliver_past(refusals).await;
+            outcome.unwrap_or_else(|error| panic!("lost after {refusals:?}: {error}"));
+            assert_eq!(sessions.len(), refusals.len() + 1, "{refusals:?}");
+            assert_eq!(sessions[0], "session-1");
+            assert!(
+                sessions[1..].iter().all(|session| session == "session-2"),
+                "{refusals:?} was retried under {sessions:?}"
+            );
+        }
+    }
+
+    /// The runtime checks the worker's route before it checks who holds the
+    /// lease, so a worker that lost the lease can be told its route moved
+    /// first. The new session gets it to the lease check, which is final.
+    #[tokio::test(start_paused = true)]
+    async fn a_moved_route_does_not_hide_that_another_worker_has_the_lease() {
+        let (outcome, sent) = deliver(
+            vec![
+                Err(refusal(tonic::Code::PermissionDenied, ROUTE_MOVED)),
+                Err(refusal(
+                    tonic::Code::FailedPrecondition,
+                    "lease fence mismatch for run run-1: lease was released (timeout)",
+                )),
+            ],
+            &Default::default(),
+        )
+        .await;
+        assert!(matches!(outcome, Err(SdkError::Rejected { .. })));
+        assert_eq!(sent.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_moved_route_is_not_retried_once_the_lease_is_lost() {
+        let revoked: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
+        revoked.lock().unwrap().insert("run-1".to_string());
+        let refused = || Err(refusal(tonic::Code::PermissionDenied, ROUTE_MOVED));
+        let (outcome, sent) = deliver(vec![refused(), refused()], &revoked).await;
+        assert!(outcome.is_err());
+        assert_eq!(sent.len(), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_result_the_runtime_never_takes_gives_its_slot_back() {
         let started = tokio::time::Instant::now();
@@ -10646,6 +10745,7 @@ mod tests {
             "worker session token identity does not match",
             "worker session token scope is invalid",
             "worker session token is expired",
+            "worker session does not own this project/deployment lease",
         ] {
             let error = SdkError::Connection {
                 message: format!(
