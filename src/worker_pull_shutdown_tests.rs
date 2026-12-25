@@ -27,6 +27,9 @@ struct RuntimeFixture {
     runtime_capabilities: std::sync::Mutex<Vec<String>>,
     /// Metadata the first job carries beside the project and deployment.
     job_metadata: std::sync::Mutex<HashMap<String, String>>,
+    /// The first job's run and the signed lease it comes with. Leases are kept
+    /// for the whole process, so a test that sends one has a run of its own.
+    signed_run: std::sync::Mutex<(String, String)>,
     /// The session the runtime holds as current, once another slot has
     /// re-registered. CompleteJob under any other is refused, as the runtime
     /// refuses it with "worker session is not active".
@@ -52,6 +55,7 @@ impl RuntimeFixture {
             revoked_with_job: std::sync::Mutex::new(Vec::new()),
             runtime_capabilities: std::sync::Mutex::new(Vec::new()),
             job_metadata: std::sync::Mutex::new(HashMap::new()),
+            signed_run: std::sync::Mutex::new(("shutdown-test-run".into(), String::new())),
             dispatched: std::sync::Mutex::new(Vec::new()),
             current_session: std::sync::Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
@@ -87,10 +91,12 @@ impl RuntimeFixture {
                 ("deployment_id".into(), "shutdown-deployment".into()),
             ]);
             metadata.extend(self.job_metadata.lock().unwrap().clone());
+            let (run_id, run_lease) = self.signed_run.lock().unwrap().clone();
             PollJobResponse {
                 job: Some(JobAssignment {
-                    job_id: "shutdown-test-run".into(),
-                    run_id: "shutdown-test-run".into(),
+                    job_id: run_id.clone(),
+                    run_id,
+                    run_lease,
                     component_name: "drain".into(),
                     component_type: ComponentType::Function as i32,
                     lease_id: "shutdown-test-lease".into(),
@@ -147,7 +153,7 @@ impl RuntimeFixture {
         else {
             panic!("expected dispatched pull job");
         };
-        assert_eq!(request.invocation_id, "shutdown-test-run");
+        assert_eq!(request.invocation_id, self.signed_run.lock().unwrap().0);
         assert_eq!(request.metadata["dispatch_mode"], "pull");
         self.dispatched
             .lock()
@@ -862,6 +868,57 @@ async fn pulled_dispatch_metadata(
         .unwrap();
     server.abort();
     metadata
+}
+
+#[tokio::test]
+async fn a_run_has_its_signed_lease_while_it_runs_and_its_dispatch_never_does() {
+    let (fixture, worker, server) = fixture_worker().await;
+    *fixture.signed_run.lock().unwrap() = ("signed-lease-run".into(), "signed-proof".into());
+    let handler_fixture = fixture.clone();
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let handler_seen = seen.clone();
+    let handler = move |message: RuntimeMessage, _| {
+        let fixture = handler_fixture.clone();
+        *handler_seen.lock().unwrap() = Some((
+            crate::credential_broker::run_lease("signed-lease-run"),
+            format!("{message:?}"),
+        ));
+        async move { fixture.handle(message).await }
+    };
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let task = worker.spawn_parked_poll_task(
+        flume::unbounded().0,
+        handler,
+        rx,
+        1,
+        Arc::new(AtomicUsize::new(0)),
+        vec![],
+        vec![],
+    );
+    fixture.handler_release.add_permits(1);
+    fixture.completion_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), fixture.completion_entered.acquire())
+        .await
+        .expect("the run completed")
+        .unwrap()
+        .forget();
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    let (lease, dispatch) = seen.lock().unwrap().take().expect("the handler ran");
+    assert_eq!(lease.as_deref(), Some("signed-proof"));
+    assert!(!dispatch.contains("signed-proof"), "{dispatch}");
+    let completions = format!("{:?}", fixture.completions.lock().unwrap());
+    assert!(!completions.contains("signed-proof"), "{completions}");
+    assert_eq!(
+        crate::credential_broker::run_lease("signed-lease-run"),
+        None,
+        "the lease outlived its run"
+    );
 }
 
 fn step_write_keys(metadata: &HashMap<String, String>) -> (Option<&str>, Option<&str>) {

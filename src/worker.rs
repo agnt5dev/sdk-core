@@ -3550,7 +3550,7 @@ where
                     ),
                     resp.slot_scaling.as_ref(),
                 );
-                let Some(job) = resp.job else {
+                let Some(mut job) = resp.job else {
                     if let Some(hint) = slot_scaling {
                         // A negotiated server decision is authoritative for
                         // this response. HOLD prevents a ready-but-unfilled
@@ -3621,6 +3621,9 @@ where
                 // assignment before the job becomes a dispatch.
                 let assignment_has_nothing_recorded =
                     crate::activation_writes::assignment_has_nothing_recorded(&job.metadata);
+                // Taken off the assignment, so it can't follow it into the
+                // dispatch that a language SDK reads.
+                let run_lease = std::mem::take(&mut job.run_lease);
                 let (
                     mut runtime_message,
                     is_streaming,
@@ -3641,6 +3644,8 @@ where
                     }
                 };
                 let _slot_phase = ctx.slot_phases.claim(run_id.clone(), slot_scaling, slot_id);
+                let _run_lease =
+                    crate::credential_broker::hold_run_lease(&run_id, &lease_id, run_lease);
                 stamp_execution_authority_metadata(
                     &mut runtime_message,
                     &ctx.worker_id,
@@ -4042,6 +4047,11 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
                     debug!(
                         "Renewed execution lease run_id={} lease_id={} expires_at_ms={}",
                         authority.run_id, authority.lease_id, resp.lease_expires_at_ms
+                    );
+                    crate::credential_broker::renew_run_lease(
+                        &authority.run_id,
+                        &authority.lease_id,
+                        resp.run_lease,
                     );
                     lease_expires_at_ms = resp.lease_expires_at_ms;
                     delay_ms =
@@ -8152,6 +8162,7 @@ mod tests {
                 } else {
                     LeaseRenewalOutcome::SessionInactive
                 } as i32,
+                run_lease: String::new(),
             })
         }
     }
@@ -8532,6 +8543,56 @@ mod tests {
         let (sent, stopped) = renew_for(&sessions, 500, Duration::from_millis(900)).await;
         assert!(stopped, "a run must not outlive its lease");
         assert!(sent.len() <= 12, "{} renewals in one lease", sent.len());
+    }
+
+    #[tokio::test]
+    async fn a_renewal_replaces_the_runs_signed_lease() {
+        struct Signs;
+        #[async_trait::async_trait]
+        impl LeaseRenewalSender for Signs {
+            async fn send_lease_renewal(
+                &mut self,
+                _: RenewJobLeaseRequest,
+            ) -> crate::error::Result<RenewJobLeaseResponse> {
+                Ok(RenewJobLeaseResponse {
+                    renewed: true,
+                    lease_expires_at_ms: current_time_ms() + 300,
+                    run_lease: "renewed-proof".into(),
+                    ..Default::default()
+                })
+            }
+        }
+        let run = "renewal-replaces-run";
+        let _held = crate::credential_broker::hold_run_lease(run, "lease-7", "first-proof".into());
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        let task = spawn_active_lease_renewal(
+            Signs,
+            ActiveLeaseAuthority {
+                worker_id: "worker-1".into(),
+                project_id: "project-1".into(),
+                deployment_id: "deployment-1".into(),
+                run_id: run.into(),
+                lease_id: "lease-7".into(),
+                attempt: 0,
+                lease_timeout_ms: 300,
+                lease_expires_at_ms: current_time_ms() + 300,
+                session: ActiveLeaseSession::Pull(Arc::new(ScriptedSession::new(&["session-1"]))),
+            },
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            stop_rx,
+        )
+        .expect("a leased run is renewed");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while crate::credential_broker::run_lease(run).as_deref() != Some("renewed-proof") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the renewal's signed lease was not kept");
+        let _ = stop.send(());
+        task.await.unwrap();
     }
 
     /// Registering a new session can stall for longer than the lease has left.
@@ -9813,6 +9874,7 @@ mod tests {
             trace_id: "trace-1".to_string(),
             lease_id: "lease-1".to_string(),
             lease_expires_at_ms: 123_456,
+            run_lease: String::new(),
         };
 
         let (

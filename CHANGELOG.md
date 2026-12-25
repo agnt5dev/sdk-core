@@ -6,8 +6,11 @@
 
 - A pull worker names its run when it reads saved state, as it already did when it wrote it, and `RuntimeServiceRequest` carries `run_id`. A runtime that keeps a dev session's saved state apart from production's needs this. Workers announce it as `saved_data_environment_v1`. If the worker's session has expired, the read is sent again on a new one.
 
+- `credential_broker::run_lease` returns the signed proof that the worker holds a run, which the credential broker needs before it uses the account of the person the run acts for. The worker keeps the newest one for each run and drops it when the run ends. It is empty for a run that acts for nobody, and from a runtime that signs none.
+
 ### Upgrade
 
+- Code that builds `JobAssignment` or `RenewJobLeaseResponse` with every field listed has to set `run_lease` or end with `..Default::default()`.
 - Code that builds `GetEntityStateRequest` or `RuntimeServiceRequest` with every field listed has to set the new fields or end with `..Default::default()`.
 
 ### Fixed
