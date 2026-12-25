@@ -2416,6 +2416,11 @@ message JobAssignment {
   string trace_id = 10;
   string lease_id = 11;
   int64 lease_expires_at_ms = 12;
+
+  // Signed proof that this worker holds the run, and whose run it is, for the
+  // credential broker. A credential: never copy it into metadata or a log.
+  // Empty when the run acts for no person, or the worker proved no pod.
+  string run_lease = 13;
 }
 
 // LeaseRenewalOutcome distinguishes a committed renewal from a definite loss
@@ -2448,6 +2453,9 @@ message RenewJobLeaseResponse {
   bool renewed = 1;
   int64 lease_expires_at_ms = 2;
   LeaseRenewalOutcome outcome = 3;
+
+  // Replaces JobAssignment.run_lease. Set only when renewed is true.
+  string run_lease = 4;
 }
 
 message ReportWorkerCapacityRequest {
