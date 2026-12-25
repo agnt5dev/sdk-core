@@ -96,6 +96,7 @@ fn with_run_leases<T>(change: impl FnOnce(&mut HashMap<String, HeldRunLease>) ->
 /// language SDK keeps it out of the developer's code.
 pub fn run_lease(run_id: &str) -> Option<String> {
     with_run_leases(|leases| leases.get(run_id).map(|held| held.proof.clone()))
+        .filter(|proof| !proof.is_empty())
 }
 
 /// Keeps a run's proof until dropped, when the run has ended.
@@ -104,16 +105,12 @@ pub(crate) struct RunLeaseGuard {
     lease_id: String,
 }
 
-/// Keep the proof an assignment came with. An empty one is not kept.
+/// Keep the proof an assignment came with. One that came with none is held too:
+/// a runtime upgraded during the run brings the first proof with a renewal.
 pub(crate) fn hold_run_lease(run_id: &str, lease_id: &str, proof: String) -> RunLeaseGuard {
     with_run_leases(|leases| {
-        if proof.is_empty() {
-            // Whatever an earlier attempt left isn't this one's.
-            leases.remove(run_id);
-        } else {
-            let lease_id = lease_id.to_string();
-            leases.insert(run_id.to_string(), HeldRunLease { lease_id, proof });
-        }
+        let lease_id = lease_id.to_string();
+        leases.insert(run_id.to_string(), HeldRunLease { lease_id, proof });
     });
     RunLeaseGuard {
         run_id: run_id.to_string(),
@@ -197,6 +194,16 @@ mod tests {
         ] {
             assert_eq!(access_from_lookup(env(pairs)).await.unwrap(), None);
         }
+    }
+
+    #[test]
+    fn a_renewal_brings_the_first_proof_of_a_run_that_started_without_one() {
+        let held = hold_run_lease("upgraded", "lease-1", String::new());
+        assert_eq!(run_lease("upgraded"), None);
+        renew_run_lease("upgraded", "lease-1", "proof-1".into());
+        assert_eq!(run_lease("upgraded").as_deref(), Some("proof-1"));
+        drop(held);
+        assert_eq!(run_lease("upgraded"), None);
     }
 
     // The map is the process's, so each test uses run ids of its own.
