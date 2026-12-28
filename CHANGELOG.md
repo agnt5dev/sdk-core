@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `OpenAiEmbedder::from_env` and `EmbedderRegistry::load_from_environment` use the credential broker when a project's model keys are kept there, as chat models do. Before, they read only `OPENAI_API_KEY`, so a worker with brokered keys had no embedder and its semantic memory was off. A key in the environment is still used first.
+
 ## 0.7.4 - 2026-12-25
 
 ### Added

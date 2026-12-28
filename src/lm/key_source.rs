@@ -324,8 +324,9 @@ mod tests {
 mod broker_requests {
     use super::{test_token, BROKER_KEY};
     use crate::lm::{
-        AnthropicConfig, AnthropicProvider, GenerateRequest, GoogleConfig, GoogleProvider,
-        GroqConfig, GroqProvider, OpenAiConfig, OpenAiProvider,
+        AnthropicConfig, AnthropicProvider, Embedder, GenerateRequest, GoogleConfig,
+        GoogleProvider, GroqConfig, GroqProvider, OpenAiConfig, OpenAiEmbedder,
+        OpenAiEmbedderConfig, OpenAiProvider,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -395,6 +396,22 @@ mod broker_requests {
         assert_sent(
             &server.await.unwrap(),
             "/c/openai/v1/responses",
+            &format!("authorization: Bearer {WORKER_TOKEN}"),
+        );
+    }
+
+    #[tokio::test]
+    async fn the_embedder_sends_the_worker_token_to_the_broker() {
+        test_token::set(WORKER_TOKEN);
+        let (base, server) = stub().await;
+        let embedder = OpenAiEmbedder::new(
+            OpenAiEmbedderConfig::new(BROKER_KEY).with_base_url(format!("{base}/c/openai/v1")),
+        )
+        .unwrap();
+        let _ = embedder.embed("hi").await;
+        assert_sent(
+            &server.await.unwrap(),
+            "/c/openai/v1/embeddings",
             &format!("authorization: Bearer {WORKER_TOKEN}"),
         );
     }
