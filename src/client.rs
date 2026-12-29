@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio::time::Instant;
 use tonic::metadata::MetadataValue;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
@@ -828,6 +829,8 @@ async fn wait_for_identity_rotation(
 const WORKER_COORDINATOR_RPC_TIMEOUT: Duration = Duration::from_secs(45);
 const PARKED_POLL_CLIENT_GRACE: Duration = Duration::from_secs(5);
 const MAX_PARKED_POLL_WAIT_MS: i64 = 30_000;
+const INITIAL_POLL_RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const MAX_POLL_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 
 fn poll_job_deadline(req: &PollJobRequest) -> Duration {
     let wait_ms = req.wait_ms.clamp(0, MAX_PARKED_POLL_WAIT_MS) as u64;
@@ -854,6 +857,8 @@ struct PollTransport {
 struct PollState {
     channel: Arc<Channel>,
     ready: bool,
+    reconnect_at: Option<Instant>,
+    reconnect_delay: Duration,
 }
 
 impl PollTransport {
@@ -864,6 +869,8 @@ impl PollTransport {
             state: RwLock::new(PollState {
                 channel: Arc::new(channel),
                 ready: true,
+                reconnect_at: None,
+                reconnect_delay: INITIAL_POLL_RECONNECT_DELAY,
             }),
         }
     }
@@ -887,15 +894,29 @@ impl PollTransport {
         if !Arc::ptr_eq(channel, &state.channel) {
             return;
         }
-        state.ready = error.is_none();
-        if let Some(status) = error {
-            // Pings can succeed through a proxy that never returns a poll.
-            // Leave leases and completions on their original channel. The next
-            // poll connects with the same TLS settings and rotating bearer.
-            if matches!(status.code(), Code::DeadlineExceeded | Code::Cancelled) {
-                state.channel = Arc::new(self.endpoint.connect_lazy());
+        let code = error.map(Status::code);
+        state.ready = code.is_none();
+        if code == Some(Code::Unavailable) {
+            // A proxy can keep answering on a connection pinned to a failed
+            // upstream. Share one timer across slots so a fleet-wide outage
+            // doesn't cause a new connection on every retry.
+            let now = Instant::now();
+            let delay = state.reconnect_delay;
+            if now < *state.reconnect_at.get_or_insert(now + delay) {
+                return;
+            }
+            state.reconnect_delay = (delay * 2).min(MAX_POLL_RECONNECT_DELAY);
+            state.reconnect_at = Some(now + state.reconnect_delay);
+        } else {
+            state.reconnect_at = None;
+            state.reconnect_delay = INITIAL_POLL_RECONNECT_DELAY;
+            if !matches!(code, Some(Code::DeadlineExceeded | Code::Cancelled)) {
+                return;
             }
         }
+        // Leave leases and completions on their original channel. The next
+        // poll connects with the same TLS settings and rotating bearer.
+        state.channel = Arc::new(self.endpoint.connect_lazy());
     }
 }
 
@@ -2689,6 +2710,52 @@ mod tests {
             .unwrap()
             .unwrap();
         retry.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_unavailability_reconnects_once_per_backoff_across_slots() {
+        let client = coordinator_client(None);
+        let other = client.clone();
+        let unavailable = Status::unavailable("no healthy upstream");
+        for seconds in [3, 6, 12, 24, 30, 30] {
+            let channel = client.polls.channel();
+            client.polls.observe(&channel, Some(&unavailable));
+            assert!(!other.polls.ready());
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            other.polls.observe(&channel, Some(&unavailable));
+            assert!(Arc::ptr_eq(&channel, &client.polls.channel()));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            client.polls.observe(&channel, Some(&unavailable));
+            let replacement = other.polls.channel();
+            assert!(!Arc::ptr_eq(&channel, &replacement));
+            other.polls.observe(&channel, None);
+            assert!(!client.polls.ready());
+            assert!(Arc::ptr_eq(&replacement, &client.polls.channel()));
+        }
+
+        let channel = client.polls.channel();
+        client.polls.observe(&channel, None);
+        assert!(other.polls.ready());
+        other.polls.observe(&channel, Some(&unavailable));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        client.polls.observe(&channel, Some(&unavailable));
+        assert!(!Arc::ptr_eq(&channel, &other.polls.channel()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_unavailability_does_not_replace_a_recovered_channel() {
+        let client = coordinator_client(None);
+        let channel = client.polls.channel();
+        let unavailable = Status::unavailable("coordinator is shutting down");
+        client.polls.observe(&channel, Some(&unavailable));
+        client.polls.observe(&channel, None);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        client.polls.observe(&channel, Some(&unavailable));
+        assert!(Arc::ptr_eq(&channel, &client.polls.channel()));
+        client
+            .polls
+            .observe(&channel, Some(&Status::deadline_exceeded("timeout")));
+        assert!(!Arc::ptr_eq(&channel, &client.polls.channel()));
     }
 
     #[tokio::test]

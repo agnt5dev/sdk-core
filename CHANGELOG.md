@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Pull workers now replace a stalled polling connection after a missed deadline and report failed polls separately from empty queues. HTTP/2 keepalive detects lost connections on both the coordinator and engine clients.
+- Pull workers now replace a polling connection after a missed deadline or repeated `UNAVAILABLE` responses. They back off between reconnects during an outage and report failed polls separately from empty queues. HTTP/2 keepalive detects lost connections on both the coordinator and engine clients.
 
 ## 0.7.5 - 2026-12-28
 
