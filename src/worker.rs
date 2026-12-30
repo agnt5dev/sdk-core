@@ -1140,14 +1140,31 @@ fn stamp_session_capabilities(
     runtime_message: &mut RuntimeMessage,
     negotiated: impl Fn(&str) -> bool,
     assignment_has_nothing_recorded: bool,
+    durable_steps_refusal: Option<String>,
 ) {
     stamp_negotiated_protocol_capabilities(runtime_message, &negotiated);
+    stamp_durable_steps_refusal(runtime_message, durable_steps_refusal);
     stamp_activation_writes_gate(
         runtime_message,
         negotiated(crate::client::ACTIVATION_WRITES_V1_CAPABILITY)
             && negotiated(crate::client::DURABLE_ACTIVATION_V1_CAPABILITY),
         assignment_has_nothing_recorded,
     );
+}
+
+/// Set why steps and pauses are refused on this dispatch, from this session
+/// only: a key a caller put in the run's metadata must not turn steps off.
+fn stamp_durable_steps_refusal(runtime_message: &mut RuntimeMessage, refusal: Option<String>) {
+    let Some(crate::pb::runtime_message::MessageData::DispatchComponent(request)) =
+        runtime_message.message_data.as_mut()
+    else {
+        return;
+    };
+    let key = crate::client::DURABLE_ACTIVATION_UNAVAILABLE_METADATA;
+    match refusal {
+        Some(refusal) => request.metadata.insert(key.to_string(), refusal),
+        None => request.metadata.remove(key),
+    };
 }
 
 /// Set the step-write keys of a dispatch from this session and this
@@ -1225,8 +1242,8 @@ fn configured_activation_artifact_sha256(metadata: &HashMap<String, String>) -> 
 /// platform set it, otherwise one derived from the deployment ID.
 ///
 /// The hosted platform always configures it. A self-hosted runtime has no
-/// control plane to do so, and without an identity the worker would silently
-/// fall back to legacy checkpoints, losing durable steps and sleeps. Deriving
+/// control plane to do so, and without an identity the worker would have to
+/// refuse steps and pauses. Deriving
 /// it from the deployment ID gives every worker of one deployment the same
 /// identity, which is all the run pinning compares.
 fn effective_activation_artifact_sha256(metadata: &HashMap<String, String>) -> Option<String> {
@@ -1340,6 +1357,44 @@ fn with_binding_protocol_capabilities(
     (supported, required)
 }
 
+/// Why this worker can't use the durable steps its runtime offers, or None.
+fn session_durable_steps_refusal(
+    client: &WorkerCoordinatorClient,
+    metadata: &HashMap<String, String>,
+) -> Option<String> {
+    client.durable_activation_withheld().then(|| {
+        let (accepted, _) = crate::client::worker_protocol_capabilities();
+        let mode_allows = accepted
+            .iter()
+            .any(|capability| capability == crate::client::DURABLE_ACTIVATION_V1_CAPABILITY);
+        durable_steps_refusal(metadata, mode_allows)
+    })
+}
+
+/// What keeps this worker from using durable steps, and what to change.
+fn durable_steps_refusal(metadata: &HashMap<String, String>, mode_allows: bool) -> String {
+    if !mode_allows {
+        return "durable steps are turned off for this worker; remove AGNT5_DURABLE_ACTIVATION_MODE=disabled"
+            .to_string();
+    }
+    artifact_identity_problem(metadata)
+        .unwrap_or("this worker didn't accept the runtime's durable steps")
+        .to_string()
+}
+
+/// Why this worker has no artifact identity it can use, or None when it has.
+fn artifact_identity_problem(metadata: &HashMap<String, String>) -> Option<&'static str> {
+    let Some(artifact) = effective_activation_artifact_sha256(metadata) else {
+        return Some("the worker has no deployment to identify its code by; set AGNT5_DEPLOYMENT_ID or AGNT5_ACTIVATION_ARTIFACT_SHA256");
+    };
+    let Some(digest) = decode_activation_artifact_sha256(&artifact) else {
+        return Some("the configured activation artifact is not a SHA-256; unset AGNT5_ACTIVATION_ARTIFACT_SHA256 to use the deployment's own");
+    };
+    configured_deployment_artifact_sha256(metadata)
+        .is_some_and(|expected| expected != digest)
+        .then_some("the configured activation artifact does not match the worker's deployment; unset AGNT5_ACTIVATION_ARTIFACT_SHA256 to use the deployment's own")
+}
+
 fn durable_protocol_capabilities_for_metadata(
     metadata: &HashMap<String, String>,
 ) -> Result<(Vec<String>, Vec<String>)> {
@@ -1350,19 +1405,9 @@ fn durable_protocol_capabilities_for_metadata(
     {
         return Ok((supported, required));
     }
-    if let Some(configured) = effective_activation_artifact_sha256(metadata) {
-        if valid_activation_artifact_sha256(&configured) {
-            let configured = decode_activation_artifact_sha256(&configured)
-                .expect("validated activation artifact digest");
-            if configured_deployment_artifact_sha256(metadata)
-                .is_none_or(|expected| expected == configured)
-            {
-                return Ok((supported, required));
-            }
-        }
-    }
-
-    let message = "durable_activation_v1 requires a deployment artifact identity; set AGNT5_ACTIVATION_ARTIFACT_SHA256 or AGNT5_DEPLOYMENT_ID";
+    let Some(message) = artifact_identity_problem(metadata) else {
+        return Ok((supported, required));
+    };
     if required
         .iter()
         .any(|capability| capability == crate::client::DURABLE_ACTIVATION_V1_CAPABILITY)
@@ -1375,7 +1420,7 @@ fn durable_protocol_capabilities_for_metadata(
         });
     }
     eprintln!(
-        "[WARN] agnt5 durable activation degraded: {message}; legacy checkpoints remain enabled"
+        "[WARN] agnt5 durable activation degraded: {message}; until then, steps and pauses fail on this worker if its runtime offers durable ones"
     );
     Ok((Vec::new(), Vec::new()))
 }
@@ -3675,6 +3720,7 @@ where
                     &mut runtime_message,
                     |capability| client.negotiated_protocol_capability(capability),
                     assignment_has_nothing_recorded,
+                    session_durable_steps_refusal(&client, &ctx.worker_metadata),
                 );
                 // Hold this run's queued lifecycle events so CompleteJob can
                 // carry them. Streaming runs keep per-event delivery so SSE
@@ -6489,6 +6535,7 @@ impl Worker {
                                 &mut runtime_message,
                                 |capability| client.negotiated_protocol_capability(capability),
                                 false,
+                                session_durable_steps_refusal(&client, &dispatch_worker_metadata),
                             );
 
                             stamp_execution_authority_metadata(
@@ -9246,6 +9293,106 @@ mod tests {
     }
 
     #[test]
+    fn artifact_identity_is_derived_as_every_sdk_derives_it() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../test-fixtures/activation/deployment-artifact-v1.json"
+        ))
+        .expect("vector");
+        assert_eq!(
+            vector["domain"].as_str().map(str::as_bytes),
+            Some(super::DEPLOYMENT_ARTIFACT_DOMAIN.as_ref())
+        );
+        let cases = vector["cases"].as_array().expect("cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let deployment_id = case["deployment_id"].as_str().expect("deployment_id");
+            assert_eq!(
+                super::any_deployment_artifact_sha256(deployment_id).map(hex::encode),
+                case["artifact_sha256"].as_str().map(str::to_string),
+                "{}",
+                case["name"]
+            );
+            assert_eq!(
+                super::deployment_artifact_sha256(deployment_id.trim()).is_some(),
+                case["is_uuid"].as_bool().expect("is_uuid"),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_worker_that_cannot_use_durable_steps_says_why_and_how_to_fix_it() {
+        const DEPLOYMENT: &str = "01234567-89ab-cdef-0123-456789abcdef";
+        let configured = |artifact: &str| {
+            HashMap::from([
+                ("deployment_id".to_string(), DEPLOYMENT.to_string()),
+                (
+                    "activation_artifact_sha256".to_string(),
+                    artifact.to_string(),
+                ),
+            ])
+        };
+        for (metadata, mode_allows, wanted) in [
+            (
+                HashMap::from([("deployment_id".to_string(), DEPLOYMENT.to_string())]),
+                false,
+                ["turned off", "AGNT5_DURABLE_ACTIVATION_MODE"],
+            ),
+            (
+                configured(&"00".repeat(32)),
+                true,
+                ["does not match", "unset AGNT5_ACTIVATION_ARTIFACT_SHA256"],
+            ),
+            (
+                configured("not-a-hash"),
+                true,
+                ["not a SHA-256", "unset AGNT5_ACTIVATION_ARTIFACT_SHA256"],
+            ),
+            (
+                HashMap::new(),
+                true,
+                ["no deployment", "set AGNT5_DEPLOYMENT_ID"],
+            ),
+        ] {
+            let refusal = super::durable_steps_refusal(&metadata, mode_allows);
+            for text in wanted {
+                assert!(refusal.contains(text), "{refusal:?} does not say {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dispatch_carries_only_this_sessions_refusal() {
+        let stamped = |refusal: Option<&str>| {
+            let mut message = crate::pb::RuntimeMessage {
+                message_data: Some(runtime_message::MessageData::DispatchComponent(
+                    crate::pb::DispatchComponentRequest {
+                        metadata: HashMap::from([(
+                            "durable_activation_unavailable".to_string(),
+                            "from the caller".to_string(),
+                        )]),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            stamp_session_capabilities(&mut message, |_| false, false, refusal.map(str::to_string));
+            let Some(runtime_message::MessageData::DispatchComponent(request)) =
+                message.message_data
+            else {
+                panic!("dispatch request");
+            };
+            request
+                .metadata
+                .get("durable_activation_unavailable")
+                .cloned()
+        };
+        assert_eq!(stamped(Some("the cause")).as_deref(), Some("the cause"));
+        assert_eq!(stamped(None), None);
+    }
+
+    #[test]
     fn configured_artifact_identity_wins_over_the_derived_one() {
         let metadata = HashMap::from([
             ("deployment_id".to_string(), "local".to_string()),
@@ -9529,6 +9676,7 @@ mod tests {
             &mut message,
             |capability| granted.contains(&capability),
             assignment_has_nothing_recorded,
+            None,
         );
         let Some(runtime_message::MessageData::DispatchComponent(request)) = message.message_data
         else {
