@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A model call's trace span no longer carries the system prompt, messages, answer or tool definitions unless you opt in.** It used to, unless `AGNT5_LLM_CAPTURE_CONTENT` was `false` or `0`. The model, token counts, cost, duration and number of tools are still recorded. Run events are unchanged, so the prompts and answers a run's page shows are too.
+
+### Added
+
+- `lm::SpanContentRedactor` rewrites or drops what a model call's span records. A language SDK sets it for a run with `context.with_value(redactor)` on the request's `otel_context`.
+
+### Upgrade
+
+- To keep prompts and answers in your own traces, set `AGNT5_LLM_CAPTURE_CONTENT=true` (or `on`, `1`, `yes`), or `AGNT5_CAPTURE_CONTENT_MODE=full`. `AGNT5_CAPTURE_CONTENT_MODE=redacted` records only what a `SpanContentRedactor` returned, so without one it records nothing. `AGNT5_CAPTURE=off` turns content off whatever else is set. Other values of these variables leave it off; `AGNT5_LLM_CAPTURE_CONTENT` used to turn it on for any value but `false` and `0`.
+
 ## 0.7.5 - 2026-12-28
 
 ### Fixed

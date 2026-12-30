@@ -1354,29 +1354,11 @@ impl LanguageModel for OpenAiProvider {
         // Set request configuration attributes
         telemetry::set_request_attributes(&mut span, &request);
 
-        // Optional content capture (enabled by default)
-        let capture_content = telemetry::should_capture_content();
+        let capture = telemetry::ContentCapture::for_request(&request);
 
         // Capture tool definitions and tool choice
-        telemetry::set_tool_request_attributes(&mut span, &request, capture_content);
-
-        if capture_content {
-            // Capture system instructions separately per OpenTelemetry spec
-            if let Some(system_prompt) = &request.system_prompt {
-                let system_instructions = telemetry::serialize_system_instructions(system_prompt);
-                span.set_attribute(opentelemetry::KeyValue::new(
-                    telemetry::attributes::SYSTEM_INSTRUCTIONS,
-                    system_instructions.to_string(),
-                ));
-            }
-
-            // Capture conversation messages (without system instructions)
-            let input_messages = telemetry::serialize_input_messages(&request);
-            span.set_attribute(opentelemetry::KeyValue::new(
-                telemetry::attributes::INPUT_MESSAGES,
-                input_messages.to_string(),
-            ));
-        }
+        telemetry::set_tool_request_attributes(&mut span, &request, &capture);
+        telemetry::set_request_content(&mut span, &request, &capture);
 
         // Track request start time for latency measurement
         let start = std::time::Instant::now();
@@ -1430,7 +1412,7 @@ impl LanguageModel for OpenAiProvider {
         // Handle result and set span attributes
         match result {
             Ok(response) => {
-                telemetry::set_response_attributes(&mut span, &response, capture_content);
+                telemetry::set_response_attributes(&mut span, &response, &capture);
 
                 // Calculate and set cost if token usage is available
                 if let Some(usage) = &response.usage {
@@ -1472,29 +1454,11 @@ impl LanguageModel for OpenAiProvider {
         // Mark as streaming
         span.set_attribute(opentelemetry::KeyValue::new("llm.streaming", true));
 
-        // Optional content capture (enabled by default)
-        let capture_content = telemetry::should_capture_content();
+        let capture = telemetry::ContentCapture::for_request(&request);
 
         // Capture tool definitions and tool choice
-        telemetry::set_tool_request_attributes(&mut span, &request, capture_content);
-
-        if capture_content {
-            // Capture system instructions separately per OpenTelemetry spec
-            if let Some(system_prompt) = &request.system_prompt {
-                let system_instructions = telemetry::serialize_system_instructions(system_prompt);
-                span.set_attribute(opentelemetry::KeyValue::new(
-                    telemetry::attributes::SYSTEM_INSTRUCTIONS,
-                    system_instructions.to_string(),
-                ));
-            }
-
-            // Capture conversation messages (without system instructions)
-            let input_messages = telemetry::serialize_input_messages(&request);
-            span.set_attribute(opentelemetry::KeyValue::new(
-                telemetry::attributes::INPUT_MESSAGES,
-                input_messages.to_string(),
-            ));
-        }
+        telemetry::set_tool_request_attributes(&mut span, &request, &capture);
+        telemetry::set_request_content(&mut span, &request, &capture);
 
         // Track request start time
         let start = std::time::Instant::now();
