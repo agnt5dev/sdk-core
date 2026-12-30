@@ -18,6 +18,7 @@
 ### Fixed
 
 - A model call no longer fails when a long message, system prompt or tool definition containing accents, emoji or non-Latin text is cut to fit its trace span.
+- A pull worker saves a run's state again on a new session when the runtime refuses the save because the worker's session has ended, as it already did for a read. Sessions end after an hour, so a save made while the worker replaced its session failed, and could fail the run. The save keeps its version and operation ID, so it is never applied twice.
 
 ## 0.7.5 - 2026-12-28
 
