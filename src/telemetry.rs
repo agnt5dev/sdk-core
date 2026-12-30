@@ -1,10 +1,12 @@
 // OpenTelemetry telemetry module with OTLP exporter for traces, logs, and metrics
 use crate::error::SdkError;
+use crate::telemetry_auth::TelemetryAuth;
 use opentelemetry::global::BoxedSpan;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
 use opentelemetry::propagation::{Extractor, TextMapCompositePropagator, TextMapPropagator};
 use opentelemetry::trace::{Span, SpanKind, Status, Tracer, TracerProvider};
 use opentelemetry::{baggage::BaggageExt, global, Context, KeyValue};
+use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
 use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter, WithExportConfig};
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider,
@@ -200,24 +202,33 @@ struct OtlpExporters {
 }
 
 fn build_otlp_exporters(otel_endpoint: &str) -> Result<OtlpExporters, SdkError> {
-    use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
-    use opentelemetry_otlp::WithTonicConfig;
-
     // The exporter's channel does not turn TLS on by itself for an https URL;
     // without a TLS config it would send plaintext gRPC to it.
     let tls = otel_endpoint
         .get(..8)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
         .then(|| ClientTlsConfig::new().with_webpki_roots());
+    otlp_exporters(otel_endpoint, tls, TelemetryAuth::new(otel_endpoint))
+}
+
+fn otlp_exporters(
+    otel_endpoint: &str,
+    tls: Option<ClientTlsConfig>,
+    auth: TelemetryAuth,
+) -> Result<OtlpExporters, SdkError> {
+    use opentelemetry_otlp::WithTonicConfig;
 
     let mut span = SpanExporter::builder()
         .with_tonic()
+        .with_interceptor(auth.clone())
         .with_endpoint(otel_endpoint);
     let mut log = LogExporter::builder()
         .with_tonic()
+        .with_interceptor(auth.clone())
         .with_endpoint(otel_endpoint);
     let mut metric = MetricExporter::builder()
         .with_tonic()
+        .with_interceptor(auth)
         .with_endpoint(otel_endpoint);
     if let Some(tls) = tls {
         span = span.with_tls_config(tls.clone());
@@ -1635,6 +1646,91 @@ mod tests {
             Ok(Ok(byte)) => assert_eq!(byte, 0x16, "exporter did not start a TLS handshake"),
             other => panic!("exporter never connected to the https endpoint: {other:?}"),
         }
+    }
+
+    /// Traces, logs and metrics each reach the collector with the token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_signal_carries_the_runtime_token() {
+        use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _};
+        use opentelemetry_sdk::metrics::PeriodicReader;
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let identity = tonic::transport::Identity::from_pem(
+            certified.cert.pem(),
+            certified.signing_key.serialize_pem(),
+        );
+        let received = Arc::new(Mutex::new(BTreeMap::new()));
+        let record = received.clone();
+        let collector = tonic::transport::Server::builder()
+            .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+            .unwrap()
+            .add_routes(tonic::service::Routes::from(axum::Router::new().fallback(
+                move |request: axum::extract::Request| {
+                    let authorization = request.headers().get("authorization").cloned();
+                    record.lock().unwrap().insert(
+                        request.uri().path().to_string(),
+                        authorization.map(|value| value.to_str().unwrap().to_string()),
+                    );
+                    async { http::StatusCode::OK }
+                },
+            )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::spawn(
+            collector.serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+        );
+
+        let token = Arc::new(RwLock::new(Some("Bearer runtime".parse().unwrap())));
+        let tls = ClientTlsConfig::new().ca_certificate(
+            opentelemetry_otlp::tonic_types::transport::Certificate::from_pem(certified.cert.pem()),
+        );
+        let exporters = otlp_exporters(
+            &endpoint,
+            Some(tls),
+            TelemetryAuth::for_runtime(&endpoint, &endpoint, &token),
+        )
+        .unwrap();
+        let traces = SdkTracerProvider::builder()
+            .with_batch_exporter(exporters.span)
+            .build();
+        let logs = SdkLoggerProvider::builder()
+            .with_batch_exporter(exporters.log)
+            .build();
+        let metrics = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporters.metric).build())
+            .build();
+        traces.tracer("test").start("span").end();
+        let logger = logs.logger("test");
+        let mut log = logger.create_log_record();
+        log.set_body("log".into());
+        logger.emit(log);
+        opentelemetry::metrics::MeterProvider::meter(&metrics, "test")
+            .u64_counter("count")
+            .build()
+            .add(1, &[]);
+        tokio::task::spawn_blocking(move || {
+            let _ = traces.force_flush();
+            let _ = logs.force_flush();
+            let _ = metrics.force_flush();
+        })
+        .await
+        .unwrap();
+
+        let service = |signal: &str| {
+            format!(
+                "/opentelemetry.proto.collector.{}.v1.{signal}Service/Export",
+                signal.to_ascii_lowercase()
+            )
+        };
+        let want: BTreeMap<_, _> = ["Trace", "Logs", "Metrics"]
+            .map(|signal| (service(signal), Some("Bearer runtime".to_string())))
+            .into();
+        assert_eq!(*received.lock().unwrap(), want);
     }
 
     #[tokio::test]

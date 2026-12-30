@@ -63,6 +63,9 @@ opentelemetry_sdk = { version = "0.30", features = ["rt-tokio", "logs", "metrics
 # `tls-webpki-roots` lets the exporter talk to https collectors. Without it the
 # exporter's own tonic has no TLS and sends plaintext even to an https URL.
 opentelemetry-otlp = { version = "0.30", features = ["trace", "logs", "metrics", "grpc-tonic", "tls-webpki-roots"] }
+# The tonic that opentelemetry-otlp is built with, already in its dependency
+# tree. The exporter takes interceptors of this version only.
+otlp-tonic = { package = "tonic", version = "0.13", default-features = false }
 opentelemetry-appender-tracing = "0.30"
 tracing-opentelemetry = "0.31"
 
@@ -154,6 +157,8 @@ tonic-prost-build = "0.14"
 protobuf-src = { version = "2.0", optional = true }
 
 [dev-dependencies]
+# Already in tonic's dependency tree; tests use it as stand-in servers.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 opentelemetry_sdk = { version = "0.30", features = ["testing"] }
 tempfile = "3"
 tokio = { version = "1.0", features = ["test-util"] }
