@@ -17,6 +17,7 @@ use crate::pb::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tonic::metadata::MetadataValue;
@@ -671,6 +672,13 @@ pub const SAVED_DATA_ENVIRONMENT_V1_CAPABILITY: &str = "saved_data_environment_v
 /// `AGNT5_ACTIVATION_WRITES=classic` stops advertising it, and a runtime
 /// without it leaves the worker on the classic calls.
 pub const ACTIVATION_WRITES_V1_CAPABILITY: &str = "activation_writes_v1";
+/// Dispatch metadata key saying why this worker can't use the durable steps
+/// its runtime offers, and how to fix it. A language SDK refuses steps and
+/// pauses with this text: run without a record, they would run again after a
+/// restart. Absent when durable steps are in use, and when the runtime offers
+/// none, where an SDK keeps its older checkpoints. The worker sets it; a value
+/// from the run's own metadata is removed.
+pub const DURABLE_ACTIVATION_UNAVAILABLE_METADATA: &str = "durable_activation_unavailable";
 
 fn pull_completion_lifecycle_enabled() -> bool {
     !std::env::var("AGNT5_PULL_COMPLETION_LIFECYCLE")
@@ -811,6 +819,8 @@ pub struct WorkerCoordinatorClient {
     client: WorkerCoordinatorServiceClient<AuthenticatedChannel>,
     engine_client: EngineServiceClient<AuthenticatedChannel>,
     negotiated_protocol_capabilities: Arc<RwLock<Vec<String>>>,
+    /// The runtime offers durable steps and this worker didn't accept them.
+    durable_activation_withheld: Arc<AtomicBool>,
     authoritative_worker_id: Option<String>,
     external_worker_authority: Option<ExternalWorkerAuthority>,
     identity_authorization: Option<Arc<RwLock<Option<MetadataValue<tonic::metadata::Ascii>>>>>,
@@ -931,6 +941,7 @@ impl WorkerCoordinatorClient {
             client,
             engine_client,
             negotiated_protocol_capabilities: Arc::new(RwLock::new(Vec::new())),
+            durable_activation_withheld: Arc::new(AtomicBool::new(false)),
             authoritative_worker_id,
             external_worker_authority,
             identity_authorization,
@@ -988,6 +999,21 @@ impl WorkerCoordinatorClient {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *capabilities = negotiated;
+        let durable = |capabilities: &[String]| {
+            capabilities
+                .iter()
+                .any(|capability| capability == DURABLE_ACTIVATION_V1_CAPABILITY)
+        };
+        self.durable_activation_withheld.store(
+            durable(runtime_supported) && !durable(worker_supported),
+            Ordering::Release,
+        );
+    }
+
+    /// Whether the runtime offers durable steps that this worker's own
+    /// settings keep it from using. Clones share the same session state.
+    pub(crate) fn durable_activation_withheld(&self) -> bool {
+        self.durable_activation_withheld.load(Ordering::Acquire)
     }
 
     /// Return whether this worker session actually negotiated a protocol
@@ -2587,10 +2613,32 @@ mod tests {
             ),
             engine_client: EngineServiceClient::with_interceptor(channel, interceptor),
             negotiated_protocol_capabilities: Arc::new(RwLock::new(Vec::new())),
+            durable_activation_withheld: Arc::new(AtomicBool::new(false)),
             authoritative_worker_id: None,
             external_worker_authority: None,
             identity_authorization: None,
             workload_authorization,
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_steps_are_withheld_only_when_the_runtime_offers_them() {
+        let durable = vec![DURABLE_ACTIVATION_V1_CAPABILITY.to_string()];
+        let client = coordinator_client(None);
+        assert!(!client.durable_activation_withheld(), "not registered yet");
+        for (worker, runtime, withheld) in [
+            (vec![], durable.clone(), true),
+            (vec![], vec![], false),
+            (durable.clone(), vec![], false),
+            (vec![], durable.clone(), true),
+            (durable.clone(), durable.clone(), false),
+        ] {
+            client.retain_negotiated_protocol_capabilities(&worker, &runtime);
+            assert_eq!(
+                client.clone().durable_activation_withheld(),
+                withheld,
+                "worker {worker:?}, runtime {runtime:?}"
+            );
         }
     }
 

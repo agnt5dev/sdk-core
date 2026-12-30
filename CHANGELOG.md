@@ -5,11 +5,13 @@
 ### Changed
 
 - **A model call's trace span no longer carries the system prompt, messages, answer or tool definitions unless you opt in.** It used to, unless `AGNT5_LLM_CAPTURE_CONTENT` was `false` or `0`. The model, token counts, cost, duration and number of tools are still recorded. Run events are unchanged, so the prompts and answers a run's page shows are too.
+- The error and the warning for a worker with no usable artifact identity name which of those it is.
 
 ### Added
 
 - Telemetry that a worker sends to AGNT5 carries the worker's runtime token, so AGNT5 can tell who sent it. The token goes only to the host of the worker's runtime endpoint, and only over TLS; a collector of your own never gets it. An `authorization` value in `OTEL_EXPORTER_OTLP_HEADERS` is kept. A worker with a credential holds its first exports for up to 3 seconds while it connects.
 - `lm::SpanContentRedactor` rewrites or drops what a model call's span records. A language SDK sets it for a run with `context.with_value(redactor)` on the request's `otel_context`.
+- A worker that its own settings keep from using the runtime's durable steps says so on every dispatch: the `durable_activation_unavailable` metadata key has the cause and the fix. A language SDK can then refuse steps and pauses, instead of running them with nothing recorded. It is set when `AGNT5_DURABLE_ACTIVATION_MODE` is `disabled`, when the configured activation artifact isn't a SHA-256 or doesn't match the deployment, and when the worker has no deployment ID. It is absent on a runtime that offers no durable steps, and a value in a run's own metadata is removed.
 
 ### Upgrade
 
