@@ -1934,24 +1934,32 @@ async fn parked_runtime_service_response<S: EntityStateSender>(
             }
         }
         Some(runtime_service_request::Operation::EntityStateSave(save)) => {
-            match sender
-                .send_put_entity_state(PutEntityStateRequest {
-                    project_id: project_id.to_string(),
-                    entity_type: save.entity_type.clone(),
-                    entity_key: save.entity_key.clone(),
-                    scope: save.scope.clone(),
-                    scope_id: save.scope_id.clone(),
-                    state_json: save.state_json.clone(),
-                    expected_version: save.expected_version,
-                    run_id: run_id.to_string(),
-                    worker_id: worker_id.to_string(),
-                    worker_session_id: session.current().await,
-                    lease_id: lease_id.to_string(),
-                    attempt: Some(attempt),
-                    operation_id: request.request_id.clone(),
-                })
-                .await
+            let mut write = PutEntityStateRequest {
+                project_id: project_id.to_string(),
+                entity_type: save.entity_type.clone(),
+                entity_key: save.entity_key.clone(),
+                scope: save.scope.clone(),
+                scope_id: save.scope_id.clone(),
+                state_json: save.state_json.clone(),
+                expected_version: save.expected_version,
+                run_id: run_id.to_string(),
+                worker_id: worker_id.to_string(),
+                worker_session_id: session.current().await,
+                lease_id: lease_id.to_string(),
+                attempt: Some(attempt),
+                operation_id: request.request_id.clone(),
+            };
+            let mut result = sender.send_put_entity_state(write.clone()).await;
+            // The runtime refuses an ended session before it writes, so the
+            // same save goes again. Its version and operation are unchanged,
+            // so it can't be applied twice.
+            if matches!(&result, Err(error) if is_worker_session_refresh_required_error(error))
+                && session.refresh(&write.worker_session_id).await
             {
+                write.worker_session_id = session.current().await;
+                result = sender.send_put_entity_state(write).await;
+            }
+            match result {
                 Ok(result) => RuntimeServiceResponse {
                     request_id,
                     success: true,
@@ -8067,8 +8075,8 @@ mod tests {
         runtime_service_response, service_message, CompleteJobRequest, CompleteJobResponse,
         DispatchComponentResponse, EntityStateLoadRequest, EntityStateSaveRequest,
         GetEntityStateRequest, GetEntityStateResponse, JobAssignment, PutEntityStateRequest,
-        PutEntityStateResponse, RuntimeServiceRequest, ServiceMessage, SlotScalingDecision,
-        SlotScalingHint, WorkerMode,
+        PutEntityStateResponse, RuntimeServiceRequest, RuntimeServiceResponse, ServiceMessage,
+        SlotScalingDecision, SlotScalingHint, WorkerMode,
     };
     use sha2::{Digest as _, Sha256};
     use std::collections::{HashMap, VecDeque};
@@ -8650,8 +8658,10 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingEntityStateSender {
-        /// Reads under any other session are refused, when this is set.
+        /// Calls under any other session are refused, when this is set.
         live_session: Option<String>,
+        /// Every save fails with this, when it is set.
+        save_error: Option<String>,
         get_requests: Vec<GetEntityStateRequest>,
         put_requests: Vec<PutEntityStateRequest>,
     }
@@ -8684,7 +8694,20 @@ mod tests {
             &mut self,
             request: PutEntityStateRequest,
         ) -> crate::error::Result<PutEntityStateResponse> {
+            let session = request.worker_session_id.clone();
             self.put_requests.push(request);
+            if let Some(error) = &self.save_error {
+                return Err(SdkError::Internal(error.clone()));
+            }
+            if self
+                .live_session
+                .as_ref()
+                .is_some_and(|live| *live != session)
+            {
+                return Err(SdkError::Internal(
+                    "worker session is not active".to_string(),
+                ));
+            }
             Ok(PutEntityStateResponse { new_version: 4 })
         }
     }
@@ -10388,9 +10411,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn parked_entity_state_save_becomes_unary_fenced_engine_request() {
-        let service_message = ServiceMessage {
+    fn entity_state_save_message() -> ServiceMessage {
+        ServiceMessage {
             message_type: Some(service_message::MessageType::RuntimeService(
                 RuntimeServiceRequest {
                     request_id: "state-request-1".to_string(),
@@ -10409,7 +10431,75 @@ mod tests {
                 },
             )),
             ..Default::default()
+        }
+    }
+
+    /// Save once through a slot whose worker holds `session-1` and gets
+    /// `session-2` when it registers again.
+    async fn save_with(sender: &mut RecordingEntityStateSender) -> RuntimeServiceResponse {
+        let answer = parked_runtime_service_response(
+            sender,
+            &entity_state_save_message(),
+            "project-1",
+            "run-1",
+            "worker-1",
+            &ScriptedSession::new(&["session-1", "session-2"]),
+            "lease-1",
+            7,
+        )
+        .await
+        .expect("entity request should be handled inside the parked slot");
+        let Some(runtime_message::MessageData::RuntimeServiceResponse(response)) =
+            answer.message_data
+        else {
+            panic!("expected RuntimeServiceResponse");
         };
+        response
+    }
+
+    #[tokio::test]
+    async fn parked_entity_state_save_outlives_its_session() {
+        let mut sender = RecordingEntityStateSender {
+            live_session: Some("session-2".to_string()),
+            ..Default::default()
+        };
+        let response = save_with(&mut sender).await;
+
+        assert!(response.success, "{}", response.error_message);
+        assert_eq!(sender.put_requests.len(), 2);
+        assert_eq!(sender.put_requests[1].worker_session_id, "session-2");
+        // Everything else is the same, so the runtime sees one save, not two.
+        let mut first = sender.put_requests[0].clone();
+        assert_eq!(first.worker_session_id, "session-1");
+        first.worker_session_id = "session-2".to_string();
+        assert_eq!(first, sender.put_requests[1]);
+    }
+
+    #[tokio::test]
+    async fn parked_entity_state_save_is_sent_once_when_its_session_is_live() {
+        let mut sender = RecordingEntityStateSender {
+            live_session: Some("session-1".to_string()),
+            ..Default::default()
+        };
+        assert!(save_with(&mut sender).await.success);
+        assert_eq!(sender.put_requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn parked_entity_state_save_refused_for_another_reason_is_not_repeated() {
+        let mut sender = RecordingEntityStateSender {
+            save_error: Some("version conflict: expected 3, current 5".to_string()),
+            ..Default::default()
+        };
+        let response = save_with(&mut sender).await;
+        assert!(!response.success);
+        assert!(response.error_message.contains("version conflict"));
+        assert_eq!(sender.put_requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn parked_entity_state_save_becomes_unary_fenced_engine_request() {
+        let service_message = entity_state_save_message();
         let mut sender = RecordingEntityStateSender::default();
 
         let runtime_response = parked_runtime_service_response(
