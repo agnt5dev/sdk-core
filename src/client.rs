@@ -653,6 +653,13 @@ pub const TOOL_POLICY_V1_CAPABILITY: &str = "tool_policy_v1";
 /// with durable activation, since recorded steps replay only through
 /// BeginActivation.
 pub const RESUME_STATE_BY_REFERENCE_V1_CAPABILITY: &str = "resume_state_by_reference_v1";
+/// A step that asks a person a question, or waits for a signal, can run again
+/// after the pause and still get the answer to its own question. The runtime
+/// then lets the step go on after the pause, where it otherwise refuses it. A
+/// language binding opts in with `WorkerConfig::step_scoped_questions_v1`; it
+/// is advertised only with durable activation, since the runtime knows about a
+/// step only through its recorded start.
+pub const STEP_SCOPED_QUESTIONS_V1_CAPABILITY: &str = "step_scoped_questions_v1";
 /// Lets a non-streaming pull job carry its lifecycle records inside
 /// `CompleteJob` instead of appending them one RPC at a time. Always optional;
 /// `AGNT5_PULL_COMPLETION_LIFECYCLE=disabled` stops advertising it.
