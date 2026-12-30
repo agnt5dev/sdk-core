@@ -7,9 +7,11 @@
 /// Key features:
 /// - Span creation with proper naming: "chat {model}"
 /// - Required and recommended Gen AI attributes
-/// - Optional content capture (opt-in via environment variable)
+/// - Content capture, off unless the user opts in
 /// - Structured message serialization per OpenTelemetry format
 /// - Support for streaming responses with span events
+use std::sync::Arc;
+
 use opentelemetry::trace::{Span, SpanKind, Status, Tracer};
 use opentelemetry::{global, KeyValue};
 use serde_json::{json, Value};
@@ -40,14 +42,116 @@ pub mod attributes {
     pub const REQUEST_DURATION_MS: &str = "gen_ai.request.duration_ms";
 }
 
-/// Check if content capture is enabled via environment variable
+/// Rewrites what a model call's span records, such as to remove personal data.
 ///
-/// Content capture is ENABLED by default to provide full visibility into LLM interactions.
-/// Set AGNT5_LLM_CAPTURE_CONTENT=false to disable full input/output recording.
-pub fn should_capture_content() -> bool {
-    std::env::var("AGNT5_LLM_CAPTURE_CONTENT")
-        .map(|v| v.to_lowercase() != "false" && v != "0")
-        .unwrap_or(true)
+/// A language SDK puts one in the request's `otel_context`
+/// (`context.with_value(redactor)`), so each run can have its own. It gets one
+/// attribute's JSON text at a time and returns the text to record, or `None`
+/// to record nothing. It runs only when content capture is on.
+#[derive(Clone)]
+pub struct SpanContentRedactor(Arc<dyn Fn(&str) -> Option<String> + Send + Sync>);
+
+impl SpanContentRedactor {
+    pub fn new(redact: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(redact))
+    }
+}
+
+impl std::fmt::Debug for SpanContentRedactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpanContentRedactor")
+    }
+}
+
+/// Whether one model call's span records prompts, answers and tool
+/// definitions, and what rewrites them first.
+///
+/// Off unless the user opts in, because prompts and answers hold personal data
+/// and credentials. The settings are the ones the language SDKs read for their
+/// own spans:
+///
+/// - `AGNT5_CAPTURE=off` (or `0`, `false`, `no`) turns capture off whatever
+///   else is set.
+/// - `AGNT5_CAPTURE_CONTENT_MODE=full` or `redacted` turns it on. Any other
+///   value keeps it off.
+/// - `AGNT5_LLM_CAPTURE_CONTENT=true` (or `on`, `1`, `yes`) turns it on when no
+///   mode is set.
+///
+/// `redacted` records only what a [`SpanContentRedactor`] returned, so without
+/// one it records nothing.
+pub(crate) enum ContentCapture {
+    Off,
+    On(Option<SpanContentRedactor>),
+}
+
+impl ContentCapture {
+    pub(crate) fn for_request(request: &GenerateRequest) -> Self {
+        let redactor = request
+            .otel_context
+            .as_ref()
+            .and_then(|context| context.get::<SpanContentRedactor>())
+            .cloned();
+        Self::from_settings(|name| std::env::var(name).ok(), redactor)
+    }
+
+    fn from_settings(
+        env: impl Fn(&str) -> Option<String>,
+        redactor: Option<SpanContentRedactor>,
+    ) -> Self {
+        let setting = |name| {
+            env(name)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        if matches!(
+            setting("AGNT5_CAPTURE").as_str(),
+            "off" | "0" | "false" | "no"
+        ) {
+            return Self::Off;
+        }
+        match setting("AGNT5_CAPTURE_CONTENT_MODE").as_str() {
+            "full" => Self::On(redactor),
+            "redacted" if redactor.is_some() => Self::On(redactor),
+            "" if matches!(
+                setting("AGNT5_LLM_CAPTURE_CONTENT").as_str(),
+                "on" | "1" | "true" | "yes"
+            ) =>
+            {
+                Self::On(redactor)
+            }
+            _ => Self::Off,
+        }
+    }
+
+    /// Set an attribute that holds content. `content` is built only when
+    /// capture is on.
+    fn record(&self, span: &mut impl Span, key: &'static str, content: impl FnOnce() -> Value) {
+        let Self::On(redactor) = self else { return };
+        let text = content().to_string();
+        let text = match redactor {
+            Some(redactor) => (redactor.0)(&text),
+            None => Some(text),
+        };
+        if let Some(text) = text {
+            span.set_attribute(KeyValue::new(key, text));
+        }
+    }
+}
+
+/// Record a request's system prompt and messages, if content capture is on.
+pub(crate) fn set_request_content(
+    span: &mut impl Span,
+    request: &GenerateRequest,
+    capture: &ContentCapture,
+) {
+    if let Some(system_prompt) = &request.system_prompt {
+        capture.record(span, attributes::SYSTEM_INSTRUCTIONS, || {
+            serialize_system_instructions(system_prompt)
+        });
+    }
+    capture.record(span, attributes::INPUT_MESSAGES, || {
+        serialize_input_messages(request)
+    });
 }
 
 /// Model pricing information
@@ -681,7 +785,7 @@ pub fn serialize_output_messages(response: &GenerateResponse) -> Value {
 pub fn set_response_attributes(
     span: &mut impl Span,
     response: &GenerateResponse,
-    capture_content: bool,
+    capture: &ContentCapture,
 ) {
     // Actual model that generated the response (may differ from request model)
     span.set_attribute(KeyValue::new(
@@ -703,13 +807,9 @@ pub fn set_response_attributes(
     }
 
     // Optional content capture
-    if capture_content {
-        let output_messages = serialize_output_messages(response);
-        span.set_attribute(KeyValue::new(
-            attributes::OUTPUT_MESSAGES,
-            output_messages.to_string(),
-        ));
-    }
+    capture.record(span, attributes::OUTPUT_MESSAGES, || {
+        serialize_output_messages(response)
+    });
 
     // Mark span as successful
     span.set_status(Status::Ok);
@@ -834,7 +934,7 @@ pub fn serialize_tool_definitions(tools: &[ToolDefinition]) -> Value {
 pub fn set_tool_request_attributes(
     span: &mut impl Span,
     request: &GenerateRequest,
-    capture_content: bool,
+    capture: &ContentCapture,
 ) {
     if !request.tools.is_empty() {
         // Always capture tool count
@@ -843,14 +943,10 @@ pub fn set_tool_request_attributes(
             request.tools.len() as i64,
         ));
 
-        // Capture full tool definitions if content capture is enabled
-        if capture_content {
-            let tools_json = serialize_tool_definitions(&request.tools);
-            span.set_attribute(KeyValue::new(
-                "gen_ai.request.tools",
-                tools_json.to_string(),
-            ));
-        }
+        // Full tool definitions only if content capture is on
+        capture.record(span, "gen_ai.request.tools", || {
+            serialize_tool_definitions(&request.tools)
+        });
     }
 
     // Capture tool choice if specified
@@ -863,19 +959,6 @@ pub fn set_tool_request_attributes(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_should_capture_content_default_true() {
-        // Content capture is enabled by default (see docstring on
-        // `should_capture_content`). Setting `AGNT5_LLM_CAPTURE_CONTENT=false`
-        // or `=0` is the opt-out path.
-        //
-        // This test assumes the env var is unset; if another test sets it
-        // and doesn't clean up, this test becomes order-dependent. Run the
-        // tests with `--test-threads=1` if that happens.
-        std::env::remove_var("AGNT5_LLM_CAPTURE_CONTENT");
-        assert!(should_capture_content());
-    }
 
     #[test]
     fn test_calculate_cost_discounts_cached_tokens() {
