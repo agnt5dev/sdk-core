@@ -270,7 +270,20 @@ struct ConnectionAuth {
     workload_identity: bool,
 }
 
+/// Whether this worker has a way to get a runtime token.
+pub(crate) fn worker_has_credential() -> bool {
+    WorkerAuth::from_env() != WorkerAuth::Unauthenticated
+}
+
 async fn connection_auth(endpoint: String) -> Result<ConnectionAuth> {
+    let auth = resolve_connection_auth(endpoint).await?;
+    if worker_has_credential() {
+        crate::telemetry_auth::use_runtime_token(&auth.endpoint, &auth.interceptor.token);
+    }
+    Ok(auth)
+}
+
+async fn resolve_connection_auth(endpoint: String) -> Result<ConnectionAuth> {
     match WorkerAuth::from_env() {
         WorkerAuth::ServiceKey(source) => {
             let (endpoint, interceptor, tls, worker_id, authority) =
@@ -2642,6 +2655,65 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), rotated)
             .await
             .unwrap();
+    }
+
+    /// Runs only as the child of the test below, which sets the environment of
+    /// a hosted worker.
+    #[tokio::test]
+    async fn telemetry_token_child_connects_and_exports() {
+        use otlp_tonic::service::Interceptor as _;
+
+        if std::env::var_os("AGNT5_TEST_TELEMETRY_TOKEN_CHILD").is_none() {
+            return;
+        }
+        let mut telemetry =
+            crate::telemetry_auth::TelemetryAuth::new("https://grpc.example.com:443");
+        connection_auth("https://grpc.example.com".to_string())
+            .await
+            .unwrap();
+        let request = telemetry.call(otlp_tonic::Request::new(())).unwrap();
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer from-the-broker"
+        );
+    }
+
+    #[tokio::test]
+    async fn connecting_gives_telemetry_the_runtime_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker = format!("http://{}", listener.local_addr().unwrap());
+        let answer = serde_json::json!({
+            "token": "from-the-broker",
+            "expires_at": chrono::Utc::now() + chrono::Duration::minutes(10),
+        })
+        .to_string();
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let answer = answer.clone();
+                async move { ([("content-type", "application/json")], answer) }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let token_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token_file.path(), "pod-token").unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "client::tests::telemetry_token_child_connects_and_exports",
+            ])
+            .env_remove("AGNT5_API_KEY_FILE")
+            .env("AGNT5_TEST_TELEMETRY_TOKEN_CHILD", "1")
+            .env("AGNT5_WORKLOAD_BROKER_URL", broker)
+            .env("AGNT5_WORKLOAD_TOKEN_FILE", token_file.path())
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed or ran no test:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]

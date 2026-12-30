@@ -8,6 +8,7 @@
 
 ### Added
 
+- Telemetry that a worker sends to AGNT5 carries the worker's runtime token, so AGNT5 can tell who sent it. The token goes only to the host of the worker's runtime endpoint, and only over TLS; a collector of your own never gets it. An `authorization` value in `OTEL_EXPORTER_OTLP_HEADERS` is kept. A worker with a credential holds its first exports for up to 3 seconds while it connects.
 - `lm::SpanContentRedactor` rewrites or drops what a model call's span records. A language SDK sets it for a run with `context.with_value(redactor)` on the request's `otel_context`.
 
 ### Upgrade
