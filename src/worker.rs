@@ -750,6 +750,15 @@ pub struct WorkerConfig {
     /// `resume_state_by_reference_v1`, so it is off unless the binding sets
     /// it.
     pub resume_state_by_reference_v1: bool,
+
+    /// Whether this worker's language binding gives each question and signal
+    /// wait inside a step its own answer when the step runs again, keeps
+    /// `pause_index` unique in the run, and records the start of every step
+    /// around the question before the run pauses. A binding that doesn't do
+    /// all three could give a run the wrong answer, so only one that does may
+    /// advertise `step_scoped_questions_v1`. It is off unless the binding sets
+    /// it.
+    pub step_scoped_questions_v1: bool,
 }
 
 impl WorkerConfig {
@@ -799,6 +808,7 @@ impl WorkerConfig {
             max_concurrency: None,
             tool_policy_v1: false,
             resume_state_by_reference_v1: false,
+            step_scoped_questions_v1: false,
         }
     }
 
@@ -1335,9 +1345,9 @@ fn worker_protocol_capabilities_for_metadata(
     ))
 }
 
-/// Adds the capabilities a language binding opted into. Both depend on
-/// BeginActivation, so a worker that dropped durable activation claims
-/// neither.
+/// Adds the capabilities a language binding opted into. They depend on
+/// BeginActivation, so a worker that dropped durable activation claims none
+/// of them.
 fn with_binding_protocol_capabilities(
     (mut supported, required): (Vec<String>, Vec<String>),
     config: &WorkerConfig,
@@ -1353,6 +1363,11 @@ fn with_binding_protocol_capabilities(
     // replay from the runtime through BeginActivation.
     if durable && config.resume_state_by_reference_v1 {
         supported.push(crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY.to_string());
+    }
+    // The runtime sees a step around a question only if its start is recorded.
+    // Never required: a runtime that doesn't know it would refuse the worker.
+    if durable && config.step_scoped_questions_v1 {
+        supported.push(crate::client::STEP_SCOPED_QUESTIONS_V1_CAPABILITY.to_string());
     }
     (supported, required)
 }
@@ -9554,6 +9569,43 @@ mod tests {
         capabilities
             .iter()
             .any(|advertised| advertised == capability)
+    }
+
+    #[test]
+    fn step_scoped_questions_are_off_unless_the_binding_opts_in() {
+        let config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+        assert!(!config.step_scoped_questions_v1);
+        let metadata = HashMap::from([("deployment_id".to_string(), "local".to_string())]);
+        let (supported, required) =
+            worker_protocol_capabilities_for_metadata(&metadata, &config).expect("capabilities");
+        let name = crate::client::STEP_SCOPED_QUESTIONS_V1_CAPABILITY;
+        assert!(advertises(
+            &supported,
+            crate::client::DURABLE_ACTIVATION_V1_CAPABILITY
+        ));
+        assert!(!advertises(&supported, name) && !advertises(&required, name));
+    }
+
+    #[test]
+    fn step_scoped_questions_are_advertised_only_with_durable_activation() {
+        let mut config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+        config.step_scoped_questions_v1 = true;
+        let name = crate::client::STEP_SCOPED_QUESTIONS_V1_CAPABILITY;
+
+        let durable = (
+            vec![crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string()],
+            Vec::new(),
+        );
+        let (supported, required) = with_binding_protocol_capabilities(durable, &config);
+        assert!(advertises(&supported, name));
+        assert!(
+            !advertises(&required, name),
+            "a runtime without it would refuse the worker"
+        );
+
+        let (supported, required) =
+            with_binding_protocol_capabilities((Vec::new(), Vec::new()), &config);
+        assert!(!advertises(&supported, name) && !advertises(&required, name));
     }
 
     #[test]
