@@ -15,6 +15,10 @@
 
 - To keep prompts and answers in your own traces, set `AGNT5_LLM_CAPTURE_CONTENT=true` (or `on`, `1`, `yes`), or `AGNT5_CAPTURE_CONTENT_MODE=full`. `AGNT5_CAPTURE_CONTENT_MODE=redacted` records only what a `SpanContentRedactor` returned, so without one it records nothing. `AGNT5_CAPTURE=off` turns content off whatever else is set. Other values of these variables leave it off; `AGNT5_LLM_CAPTURE_CONTENT` used to turn it on for any value but `false` and `0`.
 
+### Fixed
+
+- A model call no longer fails when a long message, system prompt or tool definition containing accents, emoji or non-Latin text is cut to fit its trace span.
+
 ## 0.7.5 - 2026-12-28
 
 ### Fixed

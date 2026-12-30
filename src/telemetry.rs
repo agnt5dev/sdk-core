@@ -694,17 +694,7 @@ pub fn create_tool_execution_span(
 
     // Capture tool arguments if provided (typically JSON string)
     if let Some(args) = arguments {
-        // Truncate to prevent huge span attributes
-        let truncated = if args.len() > 2000 {
-            format!(
-                "{}... [truncated {} bytes]",
-                &args[..2000],
-                args.len() - 2000
-            )
-        } else {
-            args.to_string()
-        };
-        attributes.push(KeyValue::new("gen_ai.tool.arguments", truncated));
+        attributes.push(tool_arguments_attribute(args));
     }
 
     // Tool execution is INTERNAL span kind (not CLIENT)
@@ -717,18 +707,42 @@ pub fn create_tool_execution_span(
     span
 }
 
+/// The start of `text`, at most `max_bytes` long. The limit can fall inside a
+/// character that takes several bytes, and slicing there panics, so the cut
+/// moves back to the start of that character.
+pub(crate) fn truncate_to_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// `text` cut to `max_bytes` for a span attribute, saying how much was removed.
+pub(crate) fn truncate_for_span(text: &str, max_bytes: usize) -> String {
+    let kept = truncate_to_bytes(text, max_bytes);
+    match text.len() - kept.len() {
+        0 => text.to_string(),
+        removed => format!("{kept}... [truncated {removed} bytes]"),
+    }
+}
+
+fn tool_arguments_attribute(args: &str) -> KeyValue {
+    KeyValue::new("gen_ai.tool.arguments", truncate_for_span(args, 2000))
+}
+
 /// Record tool execution success with result
 pub fn record_tool_success(span: &mut BoxedSpan, result: Option<&str>) {
     span.set_attribute(KeyValue::new("gen_ai.tool.status", "success"));
 
     if let Some(res) = result {
-        // Truncate result to prevent huge span attributes
-        let truncated = if res.len() > 5000 {
-            format!("{}... [truncated {} bytes]", &res[..5000], res.len() - 5000)
-        } else {
-            res.to_string()
-        };
-        span.set_attribute(KeyValue::new("gen_ai.tool.result", truncated));
+        span.set_attribute(KeyValue::new(
+            "gen_ai.tool.result",
+            truncate_for_span(res, 5000),
+        ));
     }
 
     span.set_status(Status::Ok);
@@ -1731,6 +1745,46 @@ mod tests {
             .map(|signal| (service(signal), Some("Bearer runtime".to_string())))
             .into();
         assert_eq!(*received.lock().unwrap(), want);
+    }
+
+    #[test]
+    fn long_tool_arguments_and_results_are_cut_on_a_whole_character() {
+        use opentelemetry_sdk::trace::InMemorySpanExporter;
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = global::BoxedTracer::new(Box::new(provider.tracer("test")));
+        for character in ["é", "日", "🙂"] {
+            for shift in 0..character.len() {
+                let text = format!("{}{}", "x".repeat(shift), character.repeat(3_000));
+                let mut span = tracer.start("tool");
+                span.set_attribute(tool_arguments_attribute(&text));
+                record_tool_success(&mut span, Some(&text));
+                drop(span);
+
+                let spans = exporter.get_finished_spans().unwrap();
+                for (key, limit) in [
+                    ("gen_ai.tool.arguments", 2000),
+                    ("gen_ai.tool.result", 5000),
+                ] {
+                    let recorded = spans[0]
+                        .attributes
+                        .iter()
+                        .find(|attribute| attribute.key.as_str() == key)
+                        .unwrap()
+                        .value
+                        .as_str()
+                        .into_owned();
+                    let (kept, removed) = recorded.split_once("... [truncated ").unwrap();
+                    assert!(text.starts_with(kept));
+                    assert!(kept.len() <= limit && kept.len() + character.len() > limit);
+                    assert_eq!(removed, format!("{} bytes]", text.len() - kept.len()));
+                }
+                exporter.reset();
+            }
+        }
     }
 
     #[tokio::test]
