@@ -1014,15 +1014,9 @@ impl ResponsesSseDecoder {
         let mut events = Vec::new();
 
         // Process complete events (separated by double newlines)
-        while let Some(idx) = self.find_event_delimiter() {
-            let (event_block, remaining) = self.buffer.split_at(idx);
-            let delimiter_len = if remaining.starts_with("\r\n\r\n") {
-                4
-            } else {
-                2
-            };
+        while let Some((event_block, remaining)) = super::sse::split_event(&self.buffer) {
             let event_block = event_block.to_string();
-            self.buffer = remaining[delimiter_len..].to_string();
+            self.buffer = remaining.to_string();
 
             // Parse event_type and data from the block
             let mut event_type = String::new();
@@ -1043,11 +1037,6 @@ impl ResponsesSseDecoder {
         }
 
         Ok(events)
-    }
-    fn find_event_delimiter(&self) -> Option<usize> {
-        self.buffer
-            .find("\n\n")
-            .or_else(|| self.buffer.find("\r\n\r\n"))
     }
 }
 

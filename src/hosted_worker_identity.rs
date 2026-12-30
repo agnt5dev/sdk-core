@@ -255,6 +255,10 @@ async fn shared_token(
     }
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "`char_indices` only gives character starts"
+)]
 fn truncate(text: &str, max_chars: usize) -> String {
     let text = text.trim();
     match text.char_indices().nth(max_chars) {

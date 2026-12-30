@@ -710,6 +710,10 @@ pub fn create_tool_execution_span(
 /// The start of `text`, at most `max_bytes` long. The limit can fall inside a
 /// character that takes several bytes, and slicing there panics, so the cut
 /// moves back to the start of that character.
+#[expect(
+    clippy::string_slice,
+    reason = "the loop stops on a character boundary"
+)]
 pub(crate) fn truncate_to_bytes(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;

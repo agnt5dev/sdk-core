@@ -163,5 +163,14 @@ opentelemetry_sdk = { version = "0.30", features = ["testing"] }
 tempfile = "3"
 tokio = { version = "1.0", features = ["test-util"] }
 
+[lints]
+workspace = true
+
 [workspace]
 members = ["crates/eval-scorers"]
+
+# Slicing text at a byte index panics when the index falls inside a character
+# of several bytes, which long non-English or emoji text reaches. Find a safe
+# cut instead, or say why the index is safe with `#[expect(..., reason)]`.
+[workspace.lints.clippy]
+string_slice = "deny"

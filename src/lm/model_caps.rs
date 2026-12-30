@@ -15,16 +15,15 @@ fn bare_model(model: &str) -> &str {
     if let Some((_, rest)) = name.rsplit_once('/') {
         name = rest;
     }
-    if let Some(idx) = name.find("anthropic.") {
-        name = &name[idx + "anthropic.".len()..];
+    if let Some((_, rest)) = name.split_once("anthropic.") {
+        name = rest;
     }
     if let Some((head, _)) = name.split_once('@') {
         name = head;
     }
-    if let Some(idx) = name.rfind("-v") {
-        let suffix = &name[idx + 2..];
+    if let Some((head, suffix)) = name.rsplit_once("-v") {
         if suffix.starts_with(|c: char| c.is_ascii_digit()) && suffix.contains(':') {
-            name = &name[..idx];
+            name = head;
         }
     }
     name
@@ -41,8 +40,8 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
         return major.parse::<u32>().is_ok_and(|major| major >= 5);
     }
     if let Some(rest) = name.strip_prefix('o') {
-        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-        return digits > 0 && matches!(rest[digits..].chars().next(), None | Some('-'));
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        return after.len() < rest.len() && matches!(after.chars().next(), None | Some('-'));
     }
     false
 }

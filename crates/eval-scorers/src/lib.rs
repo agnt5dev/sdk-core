@@ -16,6 +16,10 @@ struct Parser<'a> {
     depth: usize,
     operations: usize,
 }
+#[expect(
+    clippy::string_slice,
+    reason = "`pos` only moves past ASCII tokens and whole JSON literals"
+)]
 impl<'a> Parser<'a> {
     fn space(&mut self) {
         while self

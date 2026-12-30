@@ -734,8 +734,9 @@ impl BedrockProvider {
             })?
             .to_string();
 
-        let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = timestamp[..8].to_string();
+        let now = chrono::Utc::now();
+        let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.format("%Y%m%d").to_string();
         let payload_hash = hex::encode(Sha256::digest(body));
 
         let accept = if streaming {

@@ -668,11 +668,9 @@ impl SseDecoder {
 
         let mut events = Vec::new();
         loop {
-            if let Some(idx) = find_event_delimiter(&self.buffer) {
-                let (event, remaining) = self.buffer.split_at(idx);
-                let delimiter_len = delimiter_length(remaining);
+            if let Some((event, remaining)) = super::sse::split_event(&self.buffer) {
                 let event = event.to_string();
-                self.buffer = remaining[delimiter_len..].to_string();
+                self.buffer = remaining.to_string();
 
                 let mut data = String::new();
                 for line in event.lines() {
@@ -693,18 +691,6 @@ impl SseDecoder {
         }
 
         Ok(events)
-    }
-}
-
-fn find_event_delimiter(buffer: &str) -> Option<usize> {
-    buffer.find("\n\n").or_else(|| buffer.find("\r\n\r\n"))
-}
-
-fn delimiter_length(remaining: &str) -> usize {
-    if remaining.starts_with("\r\n\r\n") {
-        4
-    } else {
-        2
     }
 }
 
