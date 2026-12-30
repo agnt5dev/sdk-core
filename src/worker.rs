@@ -6565,11 +6565,11 @@ impl Worker {
                                 if let crate::pb::runtime_message::MessageData::DispatchComponent(ref req) = msg_data {
                                     self.start_push_lease_renewal(client.clone(), req);
                                     if req.is_streaming {
-                                        let run_id = if let Some(idx) = req.invocation_id.find(':') {
-                                            req.invocation_id[..idx].to_string()
-                                        } else {
-                                            req.invocation_id.clone()
-                                        };
+                                        let run_id = req
+                                            .invocation_id
+                                            .split_once(':')
+                                            .map_or(req.invocation_id.as_str(), |(run_id, _)| run_id)
+                                            .to_string();
                                         if let Ok(mut map) = self.streaming_runs.lock() {
                                             map.insert(run_id, true);
                                         }
@@ -6628,11 +6628,11 @@ impl Worker {
                                             // Emit boundary events to EE via WriteCheckpoint so
                                             // journal entries are created and NATS terminal events
                                             // are published (the gateway waits on these).
-                                            let run_id = if let Some(idx) = req.invocation_id.find(':') {
-                                                req.invocation_id[..idx].to_string()
-                                            } else {
-                                                req.invocation_id.clone()
-                                            };
+                                            let run_id = req
+                                                .invocation_id
+                                                .split_once(':')
+                                                .map_or(req.invocation_id.as_str(), |(run_id, _)| run_id)
+                                                .to_string();
 
                                             let timestamp_ns = std::time::SystemTime::now()
                                                 .duration_since(std::time::UNIX_EPOCH)
