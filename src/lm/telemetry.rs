@@ -16,6 +16,8 @@ use opentelemetry::trace::{Span, SpanKind, Status, Tracer};
 use opentelemetry::{global, KeyValue};
 use serde_json::{json, Value};
 
+use crate::telemetry::{truncate_for_span, truncate_to_bytes};
+
 use super::interface::{
     GenerateRequest, GenerateResponse, MessageRole, TokenUsage, ToolDefinition,
 };
@@ -675,7 +677,7 @@ pub fn serialize_input_messages(request: &GenerateRequest) -> Value {
         let parts = if msg.parts.is_empty() {
             vec![json!({
                 "type": "text",
-                "content": truncate_content(&msg.content, 10_000)
+                "content": truncate_for_span(&msg.content, 10_000)
             })]
         } else {
             msg.parts.iter().map(serialize_content_part).collect()
@@ -697,7 +699,7 @@ fn serialize_content_part(part: &crate::lm::ContentPart) -> Value {
     match part {
         ContentPart::Text(text) => json!({
             "type": "text",
-            "content": truncate_content(text, 10_000)
+            "content": truncate_for_span(text, 10_000)
         }),
         ContentPart::File(file) => {
             let media_type = file.wire_media_type();
@@ -736,7 +738,7 @@ pub fn serialize_system_instructions(system_prompt: &str) -> Value {
     json!([
         {
             "type": "text",
-            "content": truncate_content(system_prompt, 10_000)
+            "content": truncate_for_span(system_prompt, 10_000)
         }
     ])
 }
@@ -865,21 +867,6 @@ pub fn set_duration(span: &mut impl Span, duration_ms: u128) {
     ));
 }
 
-/// Truncate content to prevent excessively large span attributes
-///
-/// Default limit: 10KB per field to avoid overwhelming observability backends
-fn truncate_content(content: &str, max_bytes: usize) -> String {
-    if content.len() <= max_bytes {
-        content.to_string()
-    } else {
-        format!(
-            "{}... [truncated {} bytes]",
-            &content[..max_bytes],
-            content.len() - max_bytes
-        )
-    }
-}
-
 /// Convert MessageRole to string for serialization
 fn role_to_string(role: &MessageRole) -> &'static str {
     match role {
@@ -910,14 +897,17 @@ pub fn serialize_tool_definitions(tools: &[ToolDefinition]) -> Value {
             });
 
             if let Some(description) = &tool.description {
-                tool_obj["description"] = json!(truncate_content(description, 500));
+                tool_obj["description"] = json!(truncate_for_span(description, 500));
             }
 
             if let Some(parameters) = &tool.parameters {
                 // Truncate parameter schema to prevent huge attributes
                 let params_str = parameters.to_string();
                 tool_obj["parameters"] = if params_str.len() > 2000 {
-                    json!(format!("{}... [truncated]", &params_str[..2000]))
+                    json!(format!(
+                        "{}... [truncated]",
+                        truncate_to_bytes(&params_str, 2000)
+                    ))
                 } else {
                     parameters.clone()
                 };
@@ -989,15 +979,66 @@ mod tests {
     #[test]
     fn test_truncate_content_short() {
         let content = "Hello, world!";
-        assert_eq!(truncate_content(content, 100), "Hello, world!");
+        assert_eq!(truncate_for_span(content, 100), "Hello, world!");
     }
 
     #[test]
     fn test_truncate_content_long() {
         let content = "x".repeat(20000);
-        let truncated = truncate_content(&content, 10000);
+        let truncated = truncate_for_span(&content, 10000);
         assert!(truncated.contains("[truncated"));
         assert!(truncated.len() < content.len());
+    }
+
+    #[test]
+    fn truncated_text_ends_on_a_whole_character() {
+        for limit in [500, 10_000] {
+            for character in ["é", "日", "🙂"] {
+                // `before` bytes of the character fall inside the limit: from
+                // none of it to all of it.
+                for before in 0..=character.len() {
+                    let start = "x".repeat(limit - before);
+                    let content = format!("{start}{character}end");
+                    let kept = if before == character.len() {
+                        format!("{start}{character}")
+                    } else {
+                        start
+                    };
+                    assert_eq!(
+                        truncate_for_span(&content, limit),
+                        format!("{kept}... [truncated {} bytes]", content.len() - kept.len()),
+                        "limit {limit}, {before} bytes of {character} inside it"
+                    );
+                }
+            }
+        }
+        // Text of exactly the limit is kept whole.
+        let whole = format!("{}日", "x".repeat(497));
+        assert_eq!(truncate_for_span(&whole, 500), whole);
+        // A limit smaller than the first character keeps none of it.
+        assert_eq!(truncate_for_span("🙂", 3), "... [truncated 4 bytes]");
+    }
+
+    #[test]
+    fn a_long_tool_schema_is_cut_on_a_whole_character() {
+        for character in ["é", "日", "🙂"] {
+            for shift in 0..character.len() {
+                let parameters = json!({
+                    "description": format!("{}{}", "x".repeat(shift), character.repeat(1_100)),
+                });
+                let schema = parameters.to_string();
+                let tools = serialize_tool_definitions(&[ToolDefinition {
+                    name: "search".to_string(),
+                    description: None,
+                    parameters: Some(parameters),
+                    strict: None,
+                }]);
+                let recorded = tools[0]["parameters"].as_str().unwrap();
+                let kept = recorded.strip_suffix("... [truncated]").unwrap();
+                assert!(schema.starts_with(kept));
+                assert!(kept.len() <= 2000 && kept.len() + character.len() > 2000);
+            }
+        }
     }
 
     #[test]
