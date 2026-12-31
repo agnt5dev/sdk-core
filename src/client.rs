@@ -1631,6 +1631,12 @@ const ENGINE_POOL_SIZE: usize = 8;
 const ENGINE_RPC_RETRY_ATTEMPTS: usize = 20;
 const ENGINE_ACTIVATION_RPC_ATTEMPTS: usize = 6;
 const ENGINE_RPC_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long publishing one batch of live events is retried, tries and pauses
+/// together. A step waits on this before it is recorded, so it has to end well
+/// inside the step's lease: 60 seconds by default, of which half can be used up
+/// when the lease is next renewed. The first try keeps the connection's own
+/// limit, so a slow runtime is given as long as before.
+const ENGINE_EVENT_STREAM_RETRY_FOR: Duration = Duration::from_secs(10);
 
 pub(crate) fn is_retryable_engine_status(status: &tonic::Status) -> bool {
     let message = status.message().to_ascii_lowercase();
@@ -1717,9 +1723,12 @@ fn validate_append_batch_response(response: &AppendBatchResponse, expected: usiz
     Ok(response.written_count)
 }
 
+fn engine_retry_delay(attempt: usize) -> Duration {
+    ENGINE_RPC_RETRY_DELAY * (attempt + 1) as u32
+}
+
 async fn sleep_engine_retry(attempt: usize) {
-    let multiplier = (attempt + 1) as u32;
-    tokio::time::sleep(ENGINE_RPC_RETRY_DELAY * multiplier).await;
+    tokio::time::sleep(engine_retry_delay(attempt)).await;
 }
 
 /// The begin outcome as a metric label. Outcomes 7 and 8 come from the
@@ -2399,6 +2408,10 @@ impl EngineClient {
     /// Publish a bounded batch of ephemeral events and wait until the runtime
     /// acknowledges every frame. Closing each batch supplies the ordering
     /// barrier needed before a durable terminal event is appended.
+    ///
+    /// A temporary failure is retried for up to ten seconds with the whole
+    /// batch, because the runtime doesn't say how much of it arrived. A viewer
+    /// can then see a line twice. A refusal is returned at once.
     pub async fn stream_events(&mut self, mut events: Vec<EventStreamMessage>) -> Result<i64> {
         if events.is_empty() {
             return Ok(0);
@@ -2409,17 +2422,45 @@ impl EngineClient {
             }
         }
         let expected = events.len() as i64;
-        let response = self
-            .next_client()
-            .await?
-            .event_stream(tokio_stream::iter(events))
-            .await
-            .map_err(|status| SdkError::Connection {
-                message: format!("Engine EventStream failed: {status}"),
-                code: crate::error::ErrorCode::ConnectionFailed,
-                source: None,
-            })?
-            .into_inner();
+        let retry_until = tokio::time::Instant::now() + ENGINE_EVENT_STREAM_RETRY_FOR;
+        let mut attempt = 0;
+        let response = loop {
+            let client = self.next_client().await?;
+            let publish = client.event_stream(tokio_stream::iter(events.clone()));
+            let outcome = if attempt == 0 {
+                publish.await
+            } else {
+                tokio::time::timeout_at(retry_until, publish)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(tonic::Status::deadline_exceeded(
+                            "the runtime did not acknowledge the events in time",
+                        ))
+                    })
+            };
+            match outcome {
+                Ok(response) => break response.into_inner(),
+                Err(status)
+                    if is_retryable_engine_status(&status)
+                        && tokio::time::Instant::now() + engine_retry_delay(attempt)
+                            < retry_until =>
+                {
+                    debug!(
+                        attempt = attempt + 1,
+                        "Engine EventStream hit retryable gRPC status: {}", status
+                    );
+                    sleep_engine_retry(attempt).await;
+                    attempt += 1;
+                }
+                Err(status) => {
+                    return Err(SdkError::Connection {
+                        message: format!("Engine EventStream failed: {status}"),
+                        code: crate::error::ErrorCode::ConnectionFailed,
+                        source: None,
+                    })
+                }
+            }
+        };
         if !response.success || response.events_received != expected {
             return Err(SdkError::Connection {
                 message: format!(
@@ -3451,3 +3492,7 @@ pub struct CheckpointResult {
     /// Cached output if memoized
     pub cached_output: Option<Vec<u8>>,
 }
+
+#[cfg(test)]
+#[path = "client_event_stream_tests.rs"]
+mod event_stream_tests;
