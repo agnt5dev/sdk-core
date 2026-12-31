@@ -35,3 +35,25 @@ fn append_bytes(buffer: &mut String, incomplete_utf8: &mut Vec<u8>, bytes: &[u8]
 
     Ok(())
 }
+
+/// The first complete event in `buffer` and what follows the blank line that
+/// ends it, or `None` until that line arrives.
+pub(crate) fn split_event(buffer: &str) -> Option<(&str, &str)> {
+    buffer
+        .split_once("\n\n")
+        .or_else(|| buffer.split_once("\r\n\r\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_ends_at_a_blank_line() {
+        for blank in ["\n\n", "\r\n\r\n"] {
+            let buffer = format!("data: 日🙂{blank}data: é");
+            assert_eq!(split_event(&buffer), Some(("data: 日🙂", "data: é")));
+        }
+        assert_eq!(split_event("data: 日\n"), None);
+    }
+}

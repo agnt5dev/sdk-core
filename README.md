@@ -87,6 +87,24 @@ certificates bundled with the SDK; the operating system's certificate store is
 not used. Set `OTEL_SDK_DISABLED=true` to turn export off even when an endpoint
 is set.
 
+### Model call content
+
+A model call's span records the model, token counts, cost and duration. It
+leaves out the system prompt, messages, answer and tool definitions, which can
+hold personal data and credentials. These settings add them:
+
+| Variable | Effect |
+| --- | --- |
+| `AGNT5_CAPTURE_CONTENT_MODE=full` | Record them. |
+| `AGNT5_CAPTURE_CONTENT_MODE=redacted` | Record what the language SDK's redactor returns, and nothing if it has none. |
+| `AGNT5_LLM_CAPTURE_CONTENT=true` (`on`, `1`, `yes`) | As `full`, when no mode is set. |
+| `AGNT5_CAPTURE=off` (`0`, `false`, `no`) | Never record them, whatever the others say. |
+
+A language SDK that lets its users redact spans puts an
+`lm::SpanContentRedactor` in the request's `otel_context`. It runs in every mode
+that records content. A streamed call's span ends when the stream opens, so it
+never has the answer.
+
 ## MCP stdio servers
 
 An MCP stdio server is often a third-party program, so it does not inherit the
