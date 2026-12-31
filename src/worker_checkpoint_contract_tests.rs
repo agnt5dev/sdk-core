@@ -1030,8 +1030,7 @@ async fn uncertain_push_checkpoint_stops_lease_renewal_without_masking_timeout()
             lease_expires_at_ms: current_time_ms() + 60_000,
             session: ActiveLeaseSession::Push,
         },
-        worker.revoked_executions.clone(),
-        worker.cancel_tokens.clone(),
+        worker.attempts.clone(),
         worker.cancel_hook.clone(),
         stopped,
     )
