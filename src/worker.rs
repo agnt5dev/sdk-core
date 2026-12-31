@@ -2623,6 +2623,8 @@ fn refused_result_failure(mut request: CompleteJobRequest, refusal: &str) -> Com
         "completed_steps",
         "step_events",
         "workflow_state",
+        // Which step changes that state has, so it goes with it.
+        "workflow_state_through",
         "checkpoint_state",
     ] {
         request.metadata.remove(key);
@@ -11145,6 +11147,7 @@ mod tests {
             "completed_steps",
             "step_events",
             "workflow_state",
+            "workflow_state_through",
             "checkpoint_state",
         ] {
             let mut request = paused_completion_request();

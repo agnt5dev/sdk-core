@@ -667,6 +667,8 @@ pub const STEP_SCOPED_QUESTIONS_V1_CAPABILITY: &str = "step_scoped_questions_v1"
 /// durable activation, and not when `AGNT5_STEP_STATE_RECOVERY=off`. A binding
 /// may record evidence it wants back only when the dispatch carries this name
 /// as `"true"`: other runtimes store the evidence but show it in run events.
+/// It must also ignore evidence it gets back without that: a decision carries
+/// whatever the runtime sent, also when this wasn't negotiated or is off.
 pub const ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY: &str = "activation_replay_evidence_v1";
 /// Lets a non-streaming pull job carry its lifecycle records inside
 /// `CompleteJob` instead of appending them one RPC at a time. Always optional;

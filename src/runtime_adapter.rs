@@ -35,8 +35,14 @@ pub struct ActivationReplayReceipt {
     pub attempt: u32,
     pub result: ActivationPayload,
     pub accepted_journal_offset: u64,
-    /// The evidence recorded with the result. Empty when there was none, and
-    /// from a runtime that doesn't offer `activation_replay_evidence_v1`.
+    /// The evidence recorded with the result, as the runtime sent it. Empty
+    /// when there was none, and from a runtime that never sends it.
+    ///
+    /// Ignore it unless the dispatch's metadata has
+    /// `activation_replay_evidence_v1` set to `"true"`. This is a plain
+    /// reading of the response, which doesn't know what the session agreed on
+    /// or that `AGNT5_STEP_STATE_RECOVERY=off` turned recovery off, so it can
+    /// hold evidence in those cases too.
     pub evidence: Vec<ActivationEvidence>,
 }
 
@@ -62,7 +68,8 @@ pub enum ActivationDecision {
         activation_id: String,
         receipt: ActivationUnknownOutcomeReceipt,
         /// The evidence recorded with a final failure, which gets this answer
-        /// too. Empty as for [`ActivationReplayReceipt::evidence`].
+        /// too. Ignore it in the same cases as
+        /// [`ActivationReplayReceipt::evidence`].
         evidence: Vec<ActivationEvidence>,
     },
     /// The runtime's tool policy holds the call for a person's approval. The
