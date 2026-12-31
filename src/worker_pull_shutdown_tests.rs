@@ -839,7 +839,7 @@ async fn pulled_dispatch_metadata(
         async move { fixture.handle(message).await }
     };
     let (shutdown, rx) = tokio::sync::watch::channel(false);
-    // The worker offers both; what the session negotiates is up to the
+    // The worker offers them all; what the session negotiates is up to the
     // runtime.
     let task = worker.spawn_parked_poll_task(
         flume::unbounded().0,
@@ -850,6 +850,7 @@ async fn pulled_dispatch_metadata(
         vec![
             crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string(),
             crate::client::ACTIVATION_WRITES_V1_CAPABILITY.to_string(),
+            crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY.to_string(),
         ],
         vec![],
     );
@@ -943,6 +944,16 @@ async fn a_pulled_fresh_run_gets_step_writes_when_the_session_negotiated_them() 
         Some("true")
     );
     assert_eq!(step_write_keys(&metadata), (Some("true"), Some("none")));
+}
+
+#[tokio::test]
+async fn a_pulled_run_records_evidence_to_get_back_only_if_the_runtime_offers_it() {
+    let durable = crate::client::DURABLE_ACTIVATION_V1_CAPABILITY;
+    let evidence = crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY;
+    let offered = pulled_dispatch_metadata(&[durable, evidence], &[]).await;
+    assert_eq!(offered.get(evidence).map(String::as_str), Some("true"));
+    let not_offered = pulled_dispatch_metadata(&[durable], &[(evidence, "true")]).await;
+    assert_eq!(not_offered.get(evidence), None);
 }
 
 #[tokio::test]

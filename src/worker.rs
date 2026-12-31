@@ -47,6 +47,9 @@ const REFUSED_RESULT_ERROR_CODE: &str = "RESULT_REFUSED";
 // One budget for all received pull assignments and their terminal acknowledgements.
 // Leave cleanup time inside the operator's default 30 seconds after preStop.
 const PULL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(25);
+/// Set to `off` to stop recording what steps change in a workflow's state, and
+/// to stop making those changes again on another worker.
+const STEP_STATE_RECOVERY_ENV: &str = "AGNT5_STEP_STATE_RECOVERY";
 const DEPLOYMENT_ARTIFACT_DOMAIN: &[u8] = b"agnt5.deployment-artifact.v1\0";
 const ASSIGNMENT_AUTHORED_RETRY_METADATA_KEYS: &[&str] = &[
     "attempt",
@@ -759,6 +762,13 @@ pub struct WorkerConfig {
     /// advertise `step_scoped_questions_v1`. It is off unless the binding sets
     /// it.
     pub step_scoped_questions_v1: bool,
+
+    /// Whether this worker's language binding records what a step changed in
+    /// the workflow's state with the step's outcome, and makes those changes
+    /// again when the runtime returns them for a step it skips. Only then may
+    /// it advertise `activation_replay_evidence_v1`, so it is off unless the
+    /// binding sets it.
+    pub activation_replay_evidence_v1: bool,
 }
 
 impl WorkerConfig {
@@ -809,6 +819,7 @@ impl WorkerConfig {
             tool_policy_v1: false,
             resume_state_by_reference_v1: false,
             step_scoped_questions_v1: false,
+            activation_replay_evidence_v1: false,
         }
     }
 
@@ -1040,6 +1051,8 @@ pub struct Worker {
     /// triggered only after `run.started`, preventing a blocked language event
     /// loop from claiming the worker's full concurrency budget.
     slot_phases: WorkerSlotPhases,
+    /// Set once the operator was told that step state can't come back.
+    step_state_recovery_told: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // Implement Debug manually to avoid requiring Debug on JournalEventQueue's internals
@@ -1153,6 +1166,11 @@ fn stamp_session_capabilities(
     durable_steps_refusal: Option<String>,
 ) {
     stamp_negotiated_protocol_capabilities(runtime_message, &negotiated);
+    stamp_replay_evidence(
+        runtime_message,
+        negotiated(crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY)
+            && negotiated(crate::client::DURABLE_ACTIVATION_V1_CAPABILITY),
+    );
     stamp_durable_steps_refusal(runtime_message, durable_steps_refusal);
     stamp_activation_writes_gate(
         runtime_message,
@@ -1160,6 +1178,24 @@ fn stamp_session_capabilities(
             && negotiated(crate::client::DURABLE_ACTIVATION_V1_CAPABILITY),
         assignment_has_nothing_recorded,
     );
+}
+
+/// Say whether a step's outcome may carry evidence to get back later, from
+/// this session only. A runtime that didn't offer the capability would show
+/// that evidence in run events, so a key a caller put in the run's metadata
+/// must not turn it on.
+fn stamp_replay_evidence(runtime_message: &mut RuntimeMessage, negotiated: bool) {
+    let Some(crate::pb::runtime_message::MessageData::DispatchComponent(request)) =
+        runtime_message.message_data.as_mut()
+    else {
+        return;
+    };
+    let key = crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY;
+    if negotiated {
+        request.metadata.insert(key.to_string(), "true".to_string());
+    } else {
+        request.metadata.remove(key);
+    }
 }
 
 /// Set why steps and pauses are refused on this dispatch, from this session
@@ -1342,6 +1378,7 @@ fn worker_protocol_capabilities_for_metadata(
     Ok(with_binding_protocol_capabilities(
         durable_protocol_capabilities_for_metadata(metadata)?,
         config,
+        step_state_recovery_off(),
     ))
 }
 
@@ -1351,6 +1388,7 @@ fn worker_protocol_capabilities_for_metadata(
 fn with_binding_protocol_capabilities(
     (mut supported, required): (Vec<String>, Vec<String>),
     config: &WorkerConfig,
+    step_state_recovery_off: bool,
 ) -> (Vec<String>, Vec<String>) {
     let durable = supported
         .iter()
@@ -1369,7 +1407,75 @@ fn with_binding_protocol_capabilities(
     if durable && config.step_scoped_questions_v1 {
         supported.push(crate::client::STEP_SCOPED_QUESTIONS_V1_CAPABILITY.to_string());
     }
+    // A step's evidence comes back in the answer to BeginActivation.
+    if durable && config.activation_replay_evidence_v1 && !step_state_recovery_off {
+        supported.push(crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY.to_string());
+    }
     (supported, required)
+}
+
+/// Whether `AGNT5_STEP_STATE_RECOVERY=off` turned off recording what steps
+/// change in a workflow's state, and making those changes again.
+fn step_state_recovery_off() -> bool {
+    step_state_recovery_off_requested(std::env::var(STEP_STATE_RECOVERY_ENV).ok().as_deref())
+}
+
+fn step_state_recovery_off_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("off"))
+}
+
+/// Tells the operator once that this worker's workflows can lose the state
+/// their finished steps set. The worker registers again every hour and after
+/// each lost connection, and clones share the mark, so it isn't repeated.
+#[derive(Clone)]
+struct StepStateRecoveryNotice {
+    has_workflows: bool,
+    binding_recovers_state: bool,
+    turned_off: bool,
+    told: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StepStateRecoveryNotice {
+    fn new(has_workflows: bool, binding_recovers_state: bool, turned_off: bool) -> Self {
+        Self {
+            has_workflows,
+            binding_recovers_state,
+            turned_off,
+            told: Arc::default(),
+        }
+    }
+
+    /// The warning for a session that did or didn't negotiate the capability.
+    fn take(&self, negotiated: bool) -> Option<String> {
+        if negotiated || !self.has_workflows || !self.binding_recovers_state {
+            return None;
+        }
+        if self.told.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return None;
+        }
+        let cause = if self.turned_off {
+            "AGNT5_STEP_STATE_RECOVERY=off is set on this worker"
+        } else {
+            "its runtime doesn't offer activation_replay_evidence_v1"
+        };
+        Some(format!(
+            "workflow state set by finished steps isn't recorded, because {cause}; a run that moves to another worker goes on without it"
+        ))
+    }
+
+    fn warn_if_needed(&self, client: &WorkerCoordinatorClient) {
+        // A worker without durable steps already said that steps and pauses
+        // fail on it, or runs on a runtime that has none.
+        if !client.negotiated_protocol_capability(crate::client::DURABLE_ACTIVATION_V1_CAPABILITY) {
+            return;
+        }
+        let negotiated = client.negotiated_protocol_capability(
+            crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY,
+        );
+        if let Some(warning) = self.take(negotiated) {
+            eprintln!("[WARN] agnt5 {warning}");
+        }
+    }
 }
 
 /// Why this worker can't use the durable steps its runtime offers, or None.
@@ -2517,6 +2623,8 @@ fn refused_result_failure(mut request: CompleteJobRequest, refusal: &str) -> Com
         "completed_steps",
         "step_events",
         "workflow_state",
+        // Which step changes that state has, so it goes with it.
+        "workflow_state_through",
         "checkpoint_state",
     ] {
         request.metadata.remove(key);
@@ -4207,6 +4315,20 @@ impl Worker {
             engine_client: Arc::new(TokioMutex::new(None)),
             journal_flush_locks: RunFlushLocks::default(),
             slot_phases: WorkerSlotPhases::default(),
+            step_state_recovery_told: Arc::default(),
+        }
+    }
+
+    fn step_state_recovery_notice(&self) -> StepStateRecoveryNotice {
+        StepStateRecoveryNotice {
+            told: self.step_state_recovery_told.clone(),
+            ..StepStateRecoveryNotice::new(
+                self.components.iter().any(|component| {
+                    component.component_type == crate::pb::ComponentType::Workflow as i32
+                }),
+                self.config.activation_replay_evidence_v1,
+                step_state_recovery_off(),
+            )
         }
     }
 
@@ -6291,6 +6413,7 @@ impl Worker {
             let (tx, rx) = client
                 .create_worker_stream_with_registration(self.config.worker_id.clone(), registration)
                 .await?;
+            self.step_state_recovery_notice().warn_if_needed(&client);
             (tx, rx, None)
         };
 
@@ -7677,6 +7800,7 @@ impl Worker {
         let journal_queue = self.journal_queue.clone();
         let journal_flush_locks = self.journal_flush_locks.clone();
         let slot_phases = self.slot_phases.clone();
+        let step_state_recovery_notice = self.step_state_recovery_notice();
         let cancel_tokens = self.cancel_tokens.clone();
         let cancel_hook = self.cancel_hook.clone();
         let revoked_executions = self.revoked_executions.clone();
@@ -7775,6 +7899,7 @@ impl Worker {
                 eprintln!("[INFO] worker ready");
             }
             let worker_session_id = Arc::new(TokioMutex::new(initial_session_id));
+            step_state_recovery_notice.warn_if_needed(&client);
 
             eprintln!(
                 "[INFO] Parked polling started (deployment={}, min_slots={}, base_slots={}, concurrency_ceiling={}, runtime_lag_limit_ms={}, server_slot_scaling={})",
@@ -8121,14 +8246,15 @@ mod tests {
         retryable_uncommitted_records_in_reverse, runtime_message_from_job_assignment,
         stamp_activation_dispatch_metadata, stamp_dispatch_mode,
         stamp_execution_authority_metadata, stamp_negotiated_protocol_capabilities,
-        stamp_protocol_capability, stamp_session_capabilities, take_correlation_ids,
-        try_retire_parked_slot, uncommitted_records_in_reverse, valid_activation_artifact_sha256,
-        wait_for_parked_run_events_flush, with_binding_protocol_capabilities, worker_capabilities,
+        stamp_protocol_capability, stamp_session_capabilities, step_state_recovery_off_requested,
+        take_correlation_ids, try_retire_parked_slot, uncommitted_records_in_reverse,
+        valid_activation_artifact_sha256, wait_for_parked_run_events_flush,
+        with_binding_protocol_capabilities, worker_capabilities,
         worker_protocol_capabilities_for_metadata, ActiveLeaseAuthority, ActiveLeaseSession,
         AppendGroupProgress, CompleteJobSender, EntityStateSender, ParkedSlotEvent,
         ParkedWorkerSessionRegistration, ParkedWorkerSessionRegistrationFailure, RunFlushLocks,
-        ServerSlotScalingGate, ServerSlotScalingHint, Worker, WorkerConfig,
-        WorkerSlotPhaseSnapshot, WorkerSlotPhases, DEPLOYMENT_ARTIFACT_DOMAIN,
+        ServerSlotScalingGate, ServerSlotScalingHint, StepStateRecoveryNotice, Worker,
+        WorkerConfig, WorkerSlotPhaseSnapshot, WorkerSlotPhases, DEPLOYMENT_ARTIFACT_DOMAIN,
     };
     use crate::error::{ErrorCode, SdkError};
     use crate::journal_queue::{JournalEventMessage, JournalEventQueue, JournalQueueConfig};
@@ -9572,6 +9698,100 @@ mod tests {
     }
 
     #[test]
+    fn replay_evidence_is_advertised_only_when_the_binding_and_the_worker_want_it() {
+        let name = crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY;
+        let durable = || {
+            (
+                vec![crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string()],
+                Vec::new(),
+            )
+        };
+        let mut config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+        let (supported, _) = with_binding_protocol_capabilities(durable(), &config, false);
+        assert!(
+            !advertises(&supported, name),
+            "off unless the binding opts in"
+        );
+
+        config.activation_replay_evidence_v1 = true;
+        let (supported, required) = with_binding_protocol_capabilities(durable(), &config, false);
+        assert!(advertises(&supported, name));
+        assert!(
+            !advertises(&required, name),
+            "a runtime without it would refuse the worker"
+        );
+
+        let (supported, _) = with_binding_protocol_capabilities(durable(), &config, true);
+        assert!(
+            !advertises(&supported, name),
+            "AGNT5_STEP_STATE_RECOVERY=off"
+        );
+
+        let (supported, _) =
+            with_binding_protocol_capabilities((Vec::new(), Vec::new()), &config, false);
+        assert!(!advertises(&supported, name), "needs durable steps");
+    }
+
+    #[test]
+    fn step_state_recovery_is_turned_off_only_by_off() {
+        for value in ["off", " OFF "] {
+            assert!(step_state_recovery_off_requested(Some(value)), "{value}");
+        }
+        for value in [None, Some(""), Some("on"), Some("true")] {
+            assert!(!step_state_recovery_off_requested(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_dispatch_says_replay_evidence_only_when_this_session_negotiated_it() {
+        // A caller can put any key in a run's metadata. This one must come
+        // from the session: a runtime that didn't offer the capability would
+        // show what a step recorded in the run's public events.
+        let key = "activation_replay_evidence_v1";
+        let from_caller = [(key, "true")];
+        let stamped = |granted: &[&str]| {
+            dispatch_metadata_after_session_stamping(&from_caller, granted, false)
+                .get(key)
+                .cloned()
+        };
+        assert_eq!(stamped(WRITES_AND_DURABLE), None);
+        assert_eq!(
+            stamped(&[crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY]),
+            None,
+            "a session without durable steps records nothing"
+        );
+        assert_eq!(
+            stamped(&[
+                crate::client::DURABLE_ACTIVATION_V1_CAPABILITY,
+                crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY,
+            ])
+            .as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn a_worker_whose_state_cannot_come_back_says_so_once() {
+        let warning = |workflows, wanted, off, negotiated| {
+            StepStateRecoveryNotice::new(workflows, wanted, off).take(negotiated)
+        };
+        assert_eq!(warning(true, true, false, true), None);
+        assert_eq!(warning(false, true, false, false), None, "no workflows");
+        assert_eq!(warning(true, false, false, false), None, "not this binding");
+        assert!(warning(true, true, false, false)
+            .expect("the runtime doesn't offer it")
+            .contains("runtime"));
+        assert!(warning(true, true, true, false)
+            .expect("the worker turned it off")
+            .contains("AGNT5_STEP_STATE_RECOVERY"));
+
+        // Workers register again every hour and after each lost connection.
+        let notice = StepStateRecoveryNotice::new(true, true, false);
+        assert!(notice.clone().take(false).is_some());
+        assert_eq!(notice.take(false), None);
+    }
+
+    #[test]
     fn step_scoped_questions_are_off_unless_the_binding_opts_in() {
         let config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
         assert!(!config.step_scoped_questions_v1);
@@ -9596,7 +9816,7 @@ mod tests {
             vec![crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string()],
             Vec::new(),
         );
-        let (supported, required) = with_binding_protocol_capabilities(durable, &config);
+        let (supported, required) = with_binding_protocol_capabilities(durable, &config, false);
         assert!(advertises(&supported, name));
         assert!(
             !advertises(&required, name),
@@ -9604,7 +9824,7 @@ mod tests {
         );
 
         let (supported, required) =
-            with_binding_protocol_capabilities((Vec::new(), Vec::new()), &config);
+            with_binding_protocol_capabilities((Vec::new(), Vec::new()), &config, false);
         assert!(!advertises(&supported, name) && !advertises(&required, name));
     }
 
@@ -9638,7 +9858,7 @@ mod tests {
             vec![crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string()],
             Vec::new(),
         );
-        let (supported, required) = with_binding_protocol_capabilities(durable, &config);
+        let (supported, required) = with_binding_protocol_capabilities(durable, &config, false);
         assert!(advertises(
             &supported,
             crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY
@@ -9650,7 +9870,8 @@ mod tests {
 
         // With durable activation off, completed steps don't replay from the
         // runtime, so the worker must not claim it can resume without them.
-        let (supported, _) = with_binding_protocol_capabilities((Vec::new(), Vec::new()), &config);
+        let (supported, _) =
+            with_binding_protocol_capabilities((Vec::new(), Vec::new()), &config, false);
         assert!(!advertises(
             &supported,
             crate::client::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY
@@ -9667,7 +9888,7 @@ mod tests {
         };
         let mut config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
         config.tool_policy_v1 = true;
-        let (supported, _) = with_binding_protocol_capabilities(durable(), &config);
+        let (supported, _) = with_binding_protocol_capabilities(durable(), &config, false);
         assert!(advertises(
             &supported,
             crate::client::TOOL_POLICY_V1_CAPABILITY
@@ -9679,7 +9900,7 @@ mod tests {
 
         config.tool_policy_v1 = false;
         config.resume_state_by_reference_v1 = true;
-        let (supported, _) = with_binding_protocol_capabilities(durable(), &config);
+        let (supported, _) = with_binding_protocol_capabilities(durable(), &config, false);
         assert!(!advertises(
             &supported,
             crate::client::TOOL_POLICY_V1_CAPABILITY
@@ -10926,6 +11147,7 @@ mod tests {
             "completed_steps",
             "step_events",
             "workflow_state",
+            "workflow_state_through",
             "checkpoint_state",
         ] {
             let mut request = paused_completion_request();

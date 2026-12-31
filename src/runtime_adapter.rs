@@ -1,8 +1,8 @@
 use crate::client::EngineClient;
 use crate::error::{ErrorCode, Result, SdkError};
 use crate::pb::{
-    ActivationConflictReceipt, ActivationErrorCode, ActivationErrorDetail, ActivationPayload,
-    ActivationSpendReceipt, ActivationStatus, ActivationUnknownOutcomeReceipt,
+    ActivationConflictReceipt, ActivationErrorCode, ActivationErrorDetail, ActivationEvidence,
+    ActivationPayload, ActivationSpendReceipt, ActivationStatus, ActivationUnknownOutcomeReceipt,
     ActivationWaitReceipt, BeginActivationOutcome, BeginActivationRequest, BeginActivationResponse,
     CommitApprovalWaitRequest, CompleteActivationRequest, FailActivationRequest,
     SuspendActivationRequest,
@@ -35,6 +35,15 @@ pub struct ActivationReplayReceipt {
     pub attempt: u32,
     pub result: ActivationPayload,
     pub accepted_journal_offset: u64,
+    /// The evidence recorded with the result, as the runtime sent it. Empty
+    /// when there was none, and from a runtime that never sends it.
+    ///
+    /// Ignore it unless the dispatch's metadata has
+    /// `activation_replay_evidence_v1` set to `"true"`. This is a plain
+    /// reading of the response, which doesn't know what the session agreed on
+    /// or that `AGNT5_STEP_STATE_RECOVERY=off` turned recovery off, so it can
+    /// hold evidence in those cases too.
+    pub evidence: Vec<ActivationEvidence>,
 }
 
 /// Complete typed begin surface. Only Execute permits user code to run.
@@ -58,6 +67,10 @@ pub enum ActivationDecision {
     UnknownOutcome {
         activation_id: String,
         receipt: ActivationUnknownOutcomeReceipt,
+        /// The evidence recorded with a final failure, which gets this answer
+        /// too. Ignore it in the same cases as
+        /// [`ActivationReplayReceipt::evidence`].
+        evidence: Vec<ActivationEvidence>,
     },
     /// The runtime's tool policy holds the call for a person's approval. The
     /// call never started; the worker commits the wait with
@@ -279,6 +292,7 @@ pub fn activation_decision(response: BeginActivationResponse) -> Result<Activati
                 attempt: response.attempt,
                 result,
                 accepted_journal_offset: response.accepted_journal_offset,
+                evidence: response.replay_evidence,
             }))
         }
         BeginActivationOutcome::Wait => Ok(ActivationDecision::Wait {
@@ -318,6 +332,7 @@ pub fn activation_decision(response: BeginActivationResponse) -> Result<Activati
                     response.attempt,
                 )
             })?,
+            evidence: response.replay_evidence,
         }),
         BeginActivationOutcome::ApprovalRequired => {
             let request_id = response
@@ -784,6 +799,73 @@ mod activation_tests {
         );
     }
 
+    fn state_changes() -> ActivationEvidence {
+        ActivationEvidence {
+            evidence_type: "workflow_state_changes_v1".into(),
+            payload: Some(ActivationPayload {
+                value: Some(activation_payload::Value::InlineData(b"{}".to_vec())),
+            }),
+            sha256: vec![7; 32],
+        }
+    }
+
+    #[test]
+    fn a_replayed_step_returns_the_evidence_recorded_with_its_result() {
+        let decision = activation_decision(BeginActivationResponse {
+            outcome: BeginActivationOutcome::Replay as i32,
+            activation_id: "actv1_step".into(),
+            attempt: 1,
+            replay_result: Some(ActivationPayload::default()),
+            replay_evidence: vec![state_changes()],
+            ..Default::default()
+        })
+        .unwrap();
+        let ActivationDecision::Replay(receipt) = decision else {
+            panic!("expected a replay, got {decision:?}");
+        };
+        assert_eq!(receipt.evidence, vec![state_changes()]);
+    }
+
+    #[test]
+    fn a_step_that_ended_in_failure_returns_the_evidence_recorded_with_it() {
+        let decision = activation_decision(BeginActivationResponse {
+            outcome: BeginActivationOutcome::UnknownOutcome as i32,
+            activation_id: "actv1_step".into(),
+            unknown_outcome: Some(ActivationUnknownOutcomeReceipt {
+                error_code: "CARD_DECLINED".into(),
+                ..Default::default()
+            }),
+            replay_evidence: vec![state_changes()],
+            ..Default::default()
+        })
+        .unwrap();
+        let ActivationDecision::UnknownOutcome {
+            receipt, evidence, ..
+        } = decision
+        else {
+            panic!("expected an unknown outcome, got {decision:?}");
+        };
+        assert_eq!(receipt.error_code, "CARD_DECLINED");
+        assert_eq!(evidence, vec![state_changes()]);
+    }
+
+    #[test]
+    fn a_runtime_that_returns_no_evidence_still_replays() {
+        // An older runtime never sets the field, so it decodes as empty.
+        let decision = activation_decision(BeginActivationResponse {
+            outcome: BeginActivationOutcome::Replay as i32,
+            activation_id: "actv1_step".into(),
+            attempt: 1,
+            replay_result: Some(ActivationPayload::default()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            decision,
+            ActivationDecision::Replay(receipt) if receipt.evidence.is_empty()
+        ));
+    }
+
     #[test]
     fn replay_decision_preserves_canonical_payload() {
         let payload = ActivationPayload {
@@ -805,6 +887,7 @@ mod activation_tests {
                 attempt: 2,
                 result: payload,
                 accepted_journal_offset: 11,
+                evidence: Vec::new(),
             })
         );
     }
