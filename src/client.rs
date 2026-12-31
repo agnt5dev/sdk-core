@@ -922,7 +922,9 @@ impl WorkerTransport {
         }
         let code = error.map(Status::code);
         let missed_deadline = matches!(code, Some(Code::DeadlineExceeded | Code::Cancelled));
-        state.ready = code.is_none();
+        // Any other error, such as an ended session or an expired token, came
+        // back over a connection that works.
+        state.ready = !missed_deadline && code != Some(Code::Unavailable);
         if code == Some(Code::Unavailable) || (missed_deadline && !deadline_used) {
             // A proxy can keep answering on a connection pinned to a failed
             // upstream. Share one timer across slots so a fleet-wide outage
@@ -2888,6 +2890,26 @@ mod tests {
             .transport
             .observe(&channel, Some(&unavailable), false);
         assert!(!Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
+    }
+
+    #[tokio::test]
+    async fn only_a_poll_that_got_no_answer_reports_the_connection_as_not_ready() {
+        let client = coordinator_client(None);
+        let channel = client.transport.snapshot().channel;
+        for (code, ready) in [
+            (Code::Unavailable, false),
+            (Code::PermissionDenied, true),
+            (Code::Cancelled, false),
+            (Code::Unauthenticated, true),
+            (Code::DeadlineExceeded, false),
+            (Code::FailedPrecondition, true),
+        ] {
+            client
+                .transport
+                .observe(&channel, Some(&Status::new(code, "refused")), false);
+            assert_eq!(client.transport.snapshot().ready, ready, "{code:?}");
+        }
+        assert!(Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
     }
 
     #[tokio::test]
