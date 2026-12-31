@@ -856,6 +856,7 @@ async fn wait_for_identity_rotation(
 }
 
 const WORKER_COORDINATOR_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+const WORKER_COORDINATOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PARKED_POLL_CLIENT_GRACE: Duration = Duration::from_secs(5);
 const MAX_PARKED_POLL_WAIT_MS: i64 = 30_000;
 const INITIAL_POLL_RECONNECT_DELAY: Duration = Duration::from_secs(3);
@@ -1011,7 +1012,7 @@ impl WorkerCoordinatorClient {
             }
         })?;
         let endpoint_config = worker_keepalive(channel)
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(WORKER_COORDINATOR_CONNECT_TIMEOUT)
             .timeout(WORKER_COORDINATOR_RPC_TIMEOUT)
             .http2_adaptive_window(true);
         let mut handshake_retries = TLS_HANDSHAKE_RETRIES;
@@ -1498,8 +1499,12 @@ impl WorkerCoordinatorClient {
         let mut client = self.transport.engine(&channel);
         let started = Instant::now();
         // Bound the whole RPC, including time waiting for a connection and the
-        // response body. Only a successful empty response means the queue is idle.
-        let result = tokio::time::timeout(timeout, client.poll_job(request))
+        // response body. The deadline sent with the request starts only once
+        // connected, so allow for connecting on top of it: a slow connect must
+        // not cut an idle poll short. Only a successful empty response means
+        // the queue is idle.
+        let limit = timeout + WORKER_COORDINATOR_CONNECT_TIMEOUT + TLS_HANDSHAKE_TIMEOUT;
+        let result = tokio::time::timeout(limit, client.poll_job(request))
             .await
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("poll response timed out")));
         let deadline_used = started.elapsed() >= timeout;
@@ -2758,6 +2763,148 @@ mod tests {
             identity_authorization: None,
             workload_authorization,
         }
+    }
+
+    /// Connects in memory, after `delay`, and hands the other end to `serve`.
+    /// Paused time would run ahead of a real socket.
+    #[derive(Clone)]
+    struct MemoryConnector {
+        delay: Duration,
+        serve: fn(tokio::io::DuplexStream),
+    }
+
+    impl tonic::codegen::Service<http::Uri> for MemoryConnector {
+        type Response = hyper_util::rt::TokioIo<tokio::io::DuplexStream>;
+        type Error = std::io::Error;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Uri) -> Self::Future {
+            let Self { delay, serve } = self.clone();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                serve(server);
+                Ok(hyper_util::rt::TokioIo::new(client))
+            })
+        }
+    }
+
+    /// Polls for the usual 30 seconds over a connection that takes `delay` to
+    /// open. Returns the outcome, how long it took and whether the client
+    /// moved to another connection.
+    async fn poll_after_connecting_for(
+        delay: Duration,
+        serve: fn(tokio::io::DuplexStream),
+    ) -> (Result<PollJobResponse>, Duration, bool) {
+        let mut client = coordinator_client(None);
+        let endpoint = Channel::from_static("http://127.0.0.1:1");
+        let channel = endpoint.connect_with_connector_lazy(MemoryConnector { delay, serve });
+        client.transport = Arc::new(WorkerTransport::new(
+            endpoint,
+            client.transport.interceptor.clone(),
+            channel,
+        ));
+        let before = client.transport.snapshot().channel;
+        let started = Instant::now();
+        let outcome = client
+            .poll_job(PollJobRequest {
+                wait_ms: MAX_PARKED_POLL_WAIT_MS,
+                ..Default::default()
+            })
+            .await;
+        let replaced = !Arc::ptr_eq(&before, &client.transport.snapshot().channel);
+        (outcome, started.elapsed(), replaced)
+    }
+
+    /// Answers every poll with an empty queue, after the wait it asks for.
+    #[derive(Clone)]
+    struct IdleRuntime;
+
+    impl tonic::server::NamedService for IdleRuntime {
+        const NAME: &'static str = "api.v1.EngineService";
+    }
+
+    impl tonic::server::UnaryService<PollJobRequest> for IdleRuntime {
+        type Response = PollJobResponse;
+        type Future = tonic::codegen::BoxFuture<tonic::Response<PollJobResponse>, Status>;
+
+        fn call(&mut self, request: Request<PollJobRequest>) -> Self::Future {
+            Box::pin(async move {
+                let wait = request.into_inner().wait_ms as u64;
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                Ok(tonic::Response::new(PollJobResponse::default()))
+            })
+        }
+    }
+
+    impl tonic::codegen::Service<http::Request<tonic::body::Body>> for IdleRuntime {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+            Box::pin(async move {
+                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                Ok(grpc.unary(IdleRuntime, request).await)
+            })
+        }
+    }
+
+    fn serve_idle_runtime(connection: tokio::io::DuplexStream) {
+        let incoming = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(connection);
+            std::future::pending::<()>().await;
+        };
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(IdleRuntime)
+                .serve_with_incoming(incoming),
+        );
+    }
+
+    /// Keeps the connection open and never answers on it.
+    fn serve_nothing(connection: tokio::io::DuplexStream) {
+        tokio::spawn(async move {
+            let _open = connection;
+            std::future::pending::<()>().await;
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_connect_does_not_cut_an_idle_poll_short() {
+        // Almost all that connecting and the TLS handshake may take together.
+        let connecting = Duration::from_secs(19);
+        let (outcome, took, replaced) =
+            poll_after_connecting_for(connecting, serve_idle_runtime).await;
+        assert!(outcome
+            .expect("an empty queue is not an error")
+            .job
+            .is_none());
+        assert_eq!(took.as_secs(), 19 + 30);
+        assert!(!replaced);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_still_ends_the_poll_at_its_own_deadline() {
+        let (outcome, took, replaced) =
+            poll_after_connecting_for(Duration::ZERO, serve_nothing).await;
+        outcome.expect_err("nothing answered");
+        assert_eq!(took.as_secs(), 30 + PARKED_POLL_CLIENT_GRACE.as_secs());
+        assert!(replaced);
     }
 
     #[tokio::test]

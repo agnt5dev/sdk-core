@@ -159,6 +159,8 @@ protobuf-src = { version = "2.0", optional = true }
 [dev-dependencies]
 # Already in tonic's dependency tree; tests use it as stand-in servers.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# Already in tonic's dependency tree; tests use it to connect in memory.
+hyper-util = { version = "0.1", features = ["tokio"] }
 opentelemetry_sdk = { version = "0.30", features = ["testing"] }
 tempfile = "3"
 tokio = { version = "1.0", features = ["test-util"] }
