@@ -28,6 +28,12 @@
 
 ### Fixed
 
+- Claude models get `reasoning_effort`, as `output_config.effort`. It was dropped before. `none` and `minimal` are sent as `low`, Claude's lowest level. Models that don't take it (Claude before Opus 4.5, Sonnet 4.6 and Haiku 5) are called without it, with one warning.
+- A model keeps its reasoning between the steps of a tool loop. Claude's thinking blocks and OpenAI's reasoning items come back in the first tool call's `provider_data`, and go back to the provider unchanged and in place when the caller sends that call's result. Before, they were dropped, so the model started each step without the reasoning behind its last call. The earlier reasoning counts as input tokens.
+  - OpenAI reasoning models are asked for `reasoning.encrypted_content` when the request has tools.
+  - Reasoning is left out when the reply's text or calls were changed since, when the reply used a provider-hosted tool, or when it would bring the recorded reply over 224 KiB. That counts `raw`, the provider's whole response, because an SDK may record it too.
+  - When the provider refuses the reasoning, as Claude does when earlier messages changed, the request is sent once more without it, with a warning.
+- A streamed Claude tool call has its arguments. They were always `{}`.
 - When a run's lease ends while its attempt is still running, the runtime hands the run out again, and the same worker can get it. The two attempts no longer affect each other. The old one's end could throw away the new one's result, so the run stayed unfinished until its lease ended again. A late refusal of the old lease could cancel the new attempt, and an event the old attempt left queued could fail the new one's next save. A new attempt now stops the old one, and cancelling a run still stops all of it.
 - A push worker can start new steps after a run is resumed or retried. A dispatch now always carries its own lease as `lease_authority`. When a language SDK reports that value on its events, as the TypeScript SDK does, the next dispatch could bring the previous lease back, and the runtime refused the next new step with `STALE_AUTHORITY`.
 - A model call no longer fails when a long message, system prompt or tool definition containing accents, emoji or non-Latin text is cut to fit its trace span.
