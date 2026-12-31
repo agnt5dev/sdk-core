@@ -370,6 +370,26 @@ async fn oversized_reasoning_is_not_kept() {
     assert_eq!(reply.tool_calls.unwrap()[0].provider_data, None);
 }
 
+/// A reply that isn't streamed carries the reasoning in `raw` too, and an SDK
+/// that records both must stay under the runtime's limit.
+#[tokio::test]
+async fn both_copies_of_the_reasoning_count_towards_the_limit() {
+    for (kib, kept) in [(60, true), (130, false)] {
+        let turn = json!([
+            {"type": "thinking", "thinking": "", "signature": "s".repeat(kib * 1024)},
+            {"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {"city": "Paris"}}
+        ]);
+        let (base, server) = stub(vec![(200, claude_body(turn))]).await;
+        let reply = claude(&base)
+            .generate(weather_request("claude-opus-5-6"))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let calls = reply.tool_calls.unwrap();
+        assert_eq!(calls[0].provider_data.is_some(), kept, "{kib} KiB");
+    }
+}
+
 /// A search Claude ran itself isn't in the history the loop sends, so its
 /// thinking would refer to content that is missing.
 #[tokio::test]

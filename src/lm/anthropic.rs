@@ -772,7 +772,12 @@ fn is_thinking_type(block_type: &str) -> bool {
 ///
 /// A reply that used a tool Claude hosts keeps none. The loop doesn't send
 /// that tool's blocks back, and Claude refuses thinking that is missing them.
-fn keep_thinking(content: &[JsonValue], text: &str, tool_calls: &mut [ToolCall]) {
+fn keep_thinking(
+    content: &[JsonValue],
+    text: &str,
+    tool_calls: &mut [ToolCall],
+    raw: Option<&JsonValue>,
+) {
     let block_type = |block: &JsonValue| block["type"].as_str().unwrap_or_default().to_string();
     if !content.iter().any(|b| is_thinking_type(&block_type(b))) {
         return;
@@ -786,7 +791,7 @@ fn keep_thinking(content: &[JsonValue], text: &str, tool_calls: &mut [ToolCall])
             _ => return,
         });
     }
-    kept_reasoning::keep(PROVIDER, layout, text, tool_calls);
+    kept_reasoning::keep(PROVIDER, layout, text, tool_calls, raw);
 }
 
 /// A reply's content with its thinking back in place, or `None` when it kept
@@ -940,7 +945,7 @@ impl MessagesResponse {
 
         let text = text_parts.join("");
         if let Some(content) = raw["content"].as_array() {
-            keep_thinking(content, &text, &mut tool_calls);
+            keep_thinking(content, &text, &mut tool_calls, Some(&raw));
         }
 
         let object = match response_format {
@@ -1350,7 +1355,7 @@ fn streamed_tool_calls(blocks: &[StreamedBlock], text: &str) -> Vec<ToolCall> {
     let mut tool_calls: Vec<ToolCall> =
         blocks.iter().filter_map(StreamedBlock::tool_call).collect();
     let content: Vec<JsonValue> = blocks.iter().map(StreamedBlock::content).collect();
-    keep_thinking(&content, text, &mut tool_calls);
+    keep_thinking(&content, text, &mut tool_calls, None);
     tool_calls
 }
 

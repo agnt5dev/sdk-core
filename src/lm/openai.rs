@@ -363,7 +363,8 @@ fn keep_reasoning(output: &[Value], text: &str, tool_calls: &mut [ToolCall]) {
             _ => return,
         });
     }
-    kept_reasoning::keep(PROVIDER, layout, text, tool_calls);
+    // An OpenAI reply doesn't carry `raw`.
+    kept_reasoning::keep(PROVIDER, layout, text, tool_calls, None);
 }
 
 /// A reply's items with its reasoning back in place, or `None` when it kept

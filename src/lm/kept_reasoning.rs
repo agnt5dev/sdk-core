@@ -20,11 +20,20 @@ const LAYOUT: &str = "layout";
 
 /// Keeps `layout` with the reply's `text` and tool calls. `provider` names who can read
 /// it back, so a loop that changes provider doesn't send it to the wrong one.
-pub(crate) fn keep(provider: &str, layout: Vec<Value>, text: &str, tool_calls: &mut [ToolCall]) {
+/// `raw` is the provider's whole response when the reply carries it. A language
+/// SDK can record it as a JSON string, which holds the reasoning a second time.
+pub(crate) fn keep(
+    provider: &str,
+    layout: Vec<Value>,
+    text: &str,
+    tool_calls: &mut [ToolCall],
+    raw: Option<&Value>,
+) {
     let layout = Value::Array(layout);
     // Sizes as JSON, which is how the reply is recorded.
     let bytes = layout.to_string().len()
         + json!(text).to_string().len()
+        + raw.map_or(0, |raw| json!(raw.to_string()).to_string().len())
         + tool_calls
             .iter()
             .map(|call| json!(call.arguments).to_string().len())
