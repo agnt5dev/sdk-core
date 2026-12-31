@@ -869,9 +869,11 @@ fn poll_job_deadline(req: &PollJobRequest) -> Duration {
 
 // An open TCP connection can stop delivering replies. Cover both the
 // coordinator and the engine pool so a recovered poll can also write events.
+// The Go SDK pings as often. A proxy may close a connection that pings more
+// often than it allows.
 fn worker_keepalive(endpoint: Endpoint) -> Endpoint {
     endpoint
-        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10))
         .keep_alive_while_idle(true)
 }
@@ -2768,12 +2770,15 @@ mod tests {
     /// Connects in memory, after `delay`, and hands the other end to `serve`.
     /// Paused time would run ahead of a real socket.
     #[derive(Clone)]
-    struct MemoryConnector {
+    struct MemoryConnector<F> {
         delay: Duration,
-        serve: fn(tokio::io::DuplexStream),
+        serve: F,
     }
 
-    impl tonic::codegen::Service<http::Uri> for MemoryConnector {
+    impl<F> tonic::codegen::Service<http::Uri> for MemoryConnector<F>
+    where
+        F: Fn(tokio::io::DuplexStream) + Clone + Send + 'static,
+    {
         type Response = hyper_util::rt::TokioIo<tokio::io::DuplexStream>;
         type Error = std::io::Error;
         type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
@@ -2905,6 +2910,45 @@ mod tests {
         outcome.expect_err("nothing answered");
         assert_eq!(took.as_secs(), 30 + PARKED_POLL_CLIENT_GRACE.as_secs());
         assert!(replaced);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_connection_is_pinged_every_30_seconds_and_closed_10_after_no_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const PREFACE: usize = 24;
+        const PING: u8 = 6;
+        const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+        const PING_REPLY: [u8; 9] = [0, 0, 8, PING, 1, 0, 0, 0, 0];
+
+        let (connections, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let _channel = worker_keepalive(Channel::from_static("http://127.0.0.1:1"))
+            .connect_with_connector(MemoryConnector {
+                delay: Duration::ZERO,
+                serve: move |connection| connections.send(connection).unwrap(),
+            })
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let mut connection = connected.recv().await.unwrap();
+        connection.write_all(&SETTINGS).await.unwrap();
+        connection.read_exact(&mut [0; PREFACE]).await.unwrap();
+        // Answer the first ping only.
+        let mut pings = Vec::new();
+        let mut header = [0; 9];
+        while connection.read_exact(&mut header).await.is_ok() {
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+            let mut payload = vec![0; length as usize];
+            connection.read_exact(&mut payload).await.unwrap();
+            if header[3] == PING {
+                pings.push(started.elapsed().as_secs());
+                if pings.len() == 1 {
+                    connection.write_all(&PING_REPLY).await.unwrap();
+                    connection.write_all(&payload).await.unwrap();
+                }
+            }
+        }
+        assert_eq!(pings, [30, 60]);
+        assert_eq!(started.elapsed().as_secs(), 70);
     }
 
     #[tokio::test]
