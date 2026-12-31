@@ -30,9 +30,10 @@ pub(crate) fn keep(
     raw: Option<&Value>,
 ) {
     let layout = Value::Array(layout);
-    // Sizes as JSON, which is how the reply is recorded.
+    // Sizes as JSON, which is how the reply is recorded. The text counts twice
+    // because a structured reply is recorded with its parsed `object` too.
     let bytes = layout.to_string().len()
-        + json!(text).to_string().len()
+        + 2 * json!(text).to_string().len()
         + raw.map_or(0, |raw| json!(raw.to_string()).to_string().len())
         + tool_calls
             .iter()

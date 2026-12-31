@@ -9,8 +9,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::http::RetryConfig;
 use super::{
     AnthropicConfig, AnthropicProvider, BuiltInTool, GenerateRequest, GenerateResponse,
-    LanguageModel, Message, OpenAiConfig, OpenAiProvider, ReasoningEffort, StreamChunk,
-    ToolDefinition,
+    LanguageModel, Message, OpenAiConfig, OpenAiProvider, ReasoningEffort, ResponseFormat,
+    StreamChunk, ToolDefinition,
 };
 
 /// Serves one reply per request, in order, and hands back the bodies it got.
@@ -385,6 +385,30 @@ async fn both_copies_of_the_reasoning_count_towards_the_limit() {
             .await
             .unwrap();
         server.await.unwrap();
+        let calls = reply.tool_calls.unwrap();
+        assert_eq!(calls[0].provider_data.is_some(), kept, "{kib} KiB");
+    }
+}
+
+/// A structured reply is recorded with its text and with the object parsed
+/// from it, so both count.
+#[tokio::test]
+async fn a_structured_replys_object_counts_towards_the_limit() {
+    for (kib, kept) in [(20, true), (80, false)] {
+        let text = json!({ "note": "n".repeat(kib * 1024) }).to_string();
+        let output = json!([
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "s".repeat(50 * 1024)},
+            {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": text, "annotations": []}]},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "weather",
+             "arguments": "{}", "status": "completed"}
+        ]);
+        let (base, server) = stub(vec![(200, openai_response(output).to_string())]).await;
+        let mut request = weather_request("gpt-5");
+        request.config.response_format = ResponseFormat::Json;
+        let reply = openai(&base).generate(request).await.unwrap();
+        server.await.unwrap();
+        assert!(reply.object.is_some());
         let calls = reply.tool_calls.unwrap();
         assert_eq!(calls[0].provider_data.is_some(), kept, "{kib} KiB");
     }
