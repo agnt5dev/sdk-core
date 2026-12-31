@@ -324,6 +324,10 @@ impl Drop for WorkerSlotPhaseGuard {
     }
 }
 
+#[path = "run_attempts.rs"]
+mod run_attempts;
+use run_attempts::RunAttempts;
+
 #[path = "checkpoint_writer.rs"]
 mod checkpoint_writer;
 use checkpoint_writer::{CheckpointWrite, RunFlushLocks};
@@ -1015,19 +1019,11 @@ pub struct Worker {
     /// DispatchComponentResponse.lease_id without requiring language bindings
     /// to thread the value through their handler code.
     pending_lease_ids: Arc<std::sync::Mutex<HashMap<String, String>>>,
-    /// Executions whose last known durable lease authority was revoked. The
-    /// entry survives handler cancellation so a late language response cannot
-    /// be forwarded after a cooperative cancellation race.
-    revoked_executions: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// The attempts running here, and which of them lost their lease.
+    attempts: RunAttempts,
     /// Per-execution stop handles for push lease renewal tasks. Pull slots own
     /// their stop handles directly because each slot awaits one job at a time.
     lease_renewal_stops: Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    /// Per-invocation soft-cancel channels keyed by run_id. A oneshot sender
-    /// is registered while a dispatched invocation runs; a CancelExecution
-    /// message from the coordinator fires it, the pool task's `select!` drops
-    /// the handler future (soft cancel) and frees the slot. Keyed by run_id to
-    /// match the coordinator's cancellation key.
-    cancel_tokens: Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
     /// Optional language-registered cooperative cancel hook. When set, a
     /// CancelExecution invokes it with the run_id so the language binding can
     /// cancel its own task/promise (raising CancelledError / aborting the
@@ -1697,9 +1693,8 @@ async fn wait_for_poll_or_shutdown<T>(
 
 fn revoke_active_pull_slots(
     slot_phases: &WorkerSlotPhases,
-    revoked_executions: &Arc<std::sync::Mutex<HashSet<String>>>,
-    cancel_tokens: &Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    cancel_hook: &Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>,
+    attempts: &RunAttempts,
+    cancel_hook: &CancelHook,
 ) {
     let runs = slot_phases
         .lock_state()
@@ -1708,7 +1703,7 @@ fn revoke_active_pull_slots(
         .cloned()
         .collect::<Vec<_>>();
     for run_id in runs {
-        revoke_execution_authority(&run_id, revoked_executions, cancel_tokens, cancel_hook);
+        revoke_execution_authority(&run_id, "", attempts, cancel_hook);
     }
 }
 
@@ -1759,8 +1754,7 @@ async fn execute_runtime_message_for_response<F, Fut>(
     response_tx: flume::Sender<ServiceMessage>,
     handler: F,
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
-    cancel_tokens: Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    revoked_executions: Arc<std::sync::Mutex<HashSet<String>>>,
+    attempts: RunAttempts,
     dispatch_mode: &'static str,
 ) -> Option<ServiceMessage>
 where
@@ -1773,9 +1767,13 @@ where
     let dispatch_envelope = dispatch_response_envelope(&runtime_message);
 
     let run_key = dispatch_run_key(&runtime_message);
+    let lease = dispatch_envelope
+        .as_ref()
+        .map(|envelope| envelope.lease_id.clone())
+        .unwrap_or_default();
     if run_key
         .as_deref()
-        .is_some_and(|run_id| execution_is_revoked(&revoked_executions, run_id))
+        .is_some_and(|run_id| attempts.is_revoked(run_id, &lease))
     {
         warn!(
             "Worker {} refusing dispatch after local execution authority was revoked",
@@ -1783,26 +1781,19 @@ where
         );
         return None;
     }
-    let result = if let Some(key) = run_key.clone() {
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        if let Ok(mut m) = cancel_tokens.lock() {
-            m.insert(key.clone(), cancel_tx);
-        }
-        let outcome = tokio::select! {
+    let result = if let Some(run_id) = run_key.as_deref() {
+        let (_dispatch, stopped) = attempts.enter(run_id, &lease);
+        tokio::select! {
             res = handler(runtime_message, tx_clone) => Some(res),
-            _ = cancel_rx => None,
-        };
-        if let Ok(mut m) = cancel_tokens.lock() {
-            m.remove(&key);
+            Ok(()) = stopped => None,
         }
-        outcome
     } else {
         Some(handler(runtime_message, tx_clone).await)
     };
 
     if run_key
         .as_deref()
-        .is_some_and(|run_id| execution_is_revoked(&revoked_executions, run_id))
+        .is_some_and(|run_id| attempts.is_revoked(run_id, &lease))
     {
         warn!(
             "Worker {} suppressing response after execution authority loss",
@@ -1812,7 +1803,18 @@ where
     }
 
     let response = match result {
-        Some(Ok(Some(response))) => Some(response),
+        Some(Ok(Some(mut response))) => {
+            // Named here, while the dispatch is known: by the time the response
+            // is sent, the run may have been handed out under another lease.
+            if let Some(crate::pb::service_message::MessageType::FunctionResponse(answer)) =
+                &mut response.message_type
+            {
+                if answer.lease_id.is_empty() {
+                    answer.lease_id = lease;
+                }
+            }
+            Some(response)
+        }
         Some(Ok(None)) => None,
         Some(Err(SdkError::DurableSuspension { suspension })) => {
             dispatch_envelope.as_ref().map(|envelope| {
@@ -1858,8 +1860,7 @@ async fn execute_runtime_message<F, Fut>(
     response_tx: flume::Sender<ServiceMessage>,
     handler: F,
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
-    cancel_tokens: Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    revoked_executions: Arc<std::sync::Mutex<HashSet<String>>>,
+    attempts: RunAttempts,
 ) where
     F: Fn(RuntimeMessage, flume::Sender<ServiceMessage>) -> Fut + Send + Clone + 'static,
     Fut: std::future::Future<Output = Result<Option<ServiceMessage>>> + Send + 'static,
@@ -1871,8 +1872,7 @@ async fn execute_runtime_message<F, Fut>(
         response_tx.clone(),
         handler,
         in_flight,
-        cancel_tokens,
-        revoked_executions,
+        attempts,
         "push",
     )
     .await
@@ -2163,22 +2163,21 @@ async fn parked_runtime_service_response<S: EntityStateSender>(
     })
 }
 
-/// A finished run's hold on its lease, which the renewal task keeps and gives
-/// up through `revoked_executions`.
+/// A finished attempt's hold on its lease, which the renewal task keeps and
+/// gives up through `attempts`.
 struct HeldLease<'a> {
-    revoked_executions: &'a Arc<std::sync::Mutex<HashSet<String>>>,
+    attempts: &'a RunAttempts,
     run_id: &'a str,
+    lease_id: &'a str,
     give_up_at: tokio::time::Instant,
 }
 
 impl<'a> HeldLease<'a> {
-    fn new(
-        revoked_executions: &'a Arc<std::sync::Mutex<HashSet<String>>>,
-        run_id: &'a str,
-    ) -> Self {
+    fn new(attempts: &'a RunAttempts, run_id: &'a str, lease_id: &'a str) -> Self {
         Self {
-            revoked_executions,
+            attempts,
             run_id,
+            lease_id,
             give_up_at: tokio::time::Instant::now() + PARKED_COMPLETE_JOB_GIVE_UP_AFTER,
         }
     }
@@ -2186,7 +2185,7 @@ impl<'a> HeldLease<'a> {
     /// Whether delivering the run's result is still this worker's to try.
     fn may_deliver(&self) -> bool {
         tokio::time::Instant::now() < self.give_up_at
-            && !execution_is_revoked(self.revoked_executions, self.run_id)
+            && !self.attempts.is_revoked(self.run_id, self.lease_id)
     }
 }
 
@@ -2452,6 +2451,29 @@ impl HeldRunEvents {
     }
 }
 
+/// The lease the attempt that sent `metadata` ran under, or empty.
+fn lease_in(metadata: &HashMap<String, String>) -> &str {
+    metadata.get("lease_id").map_or("", String::as_str)
+}
+
+fn event_is_from_replaced_attempt(attempts: &RunAttempts, event: &JournalEventMessage) -> bool {
+    let run_id = event.run_id.split(':').next().unwrap_or(&event.run_id);
+    attempts.is_replaced(run_id, lease_in(&event.metadata))
+}
+
+/// Drain a run's queued events, less those an attempt before the current one
+/// left behind. The runtime refuses those for their lease, and refuses with
+/// them whatever is sent in the same batch.
+fn drain_current_run_events(
+    journal_queue: &JournalEventQueue,
+    attempts: &RunAttempts,
+    run_id: &str,
+) -> Vec<JournalEventMessage> {
+    let mut events = journal_queue.drain_run_events(run_id);
+    events.retain(|event| !event_is_from_replaced_attempt(attempts, event));
+    events
+}
+
 /// Drain and release a held run under its flush barrier. Pure with respect
 /// to the network: the caller decides whether the records ride in
 /// `CompleteJob`, are appended inline, or go back to the queue.
@@ -2459,13 +2481,18 @@ async fn take_held_run_events(
     journal_queue: &JournalEventQueue,
     journal_flush_locks: &RunFlushLocks,
     tenant_id: &str,
-    run_id: &str,
+    lease: &HeldLease<'_>,
 ) -> Option<HeldRunEvents> {
+    let run_id = lease.run_id;
     if !journal_queue.is_held(run_id) {
         return None;
     }
     let _flush_guard = journal_flush_locks.lock_run(run_id).await;
-    let pending = journal_queue.drain_run_events(run_id);
+    // What is held now is the newer attempt's.
+    if lease.attempts.is_replaced(run_id, lease.lease_id) {
+        return None;
+    }
+    let pending = drain_current_run_events(journal_queue, lease.attempts, run_id);
     journal_queue.release_run(run_id);
     let (transient, durable): (Vec<_>, Vec<_>) =
         pending.into_iter().partition(|event| event.is_sse_only);
@@ -2513,10 +2540,11 @@ async fn take_lifecycle_bundle(
     journal_queue: &JournalEventQueue,
     journal_flush_locks: &RunFlushLocks,
     tenant_id: &str,
-    run_id: &str,
+    lease: &HeldLease<'_>,
 ) -> Vec<Record> {
+    let run_id = lease.run_id;
     let Some(mut held) =
-        take_held_run_events(journal_queue, journal_flush_locks, tenant_id, run_id).await
+        take_held_run_events(journal_queue, journal_flush_locks, tenant_id, lease).await
     else {
         return Vec::new();
     };
@@ -2645,16 +2673,12 @@ async fn append_held_run_events_before_parking(
     journal_queue: &JournalEventQueue,
     journal_flush_locks: &RunFlushLocks,
     tenant_id: &str,
-    assigned_job_id: &str,
+    lease: &HeldLease<'_>,
     slot_idx: usize,
 ) {
-    let Some(held) = take_held_run_events(
-        journal_queue,
-        journal_flush_locks,
-        tenant_id,
-        assigned_job_id,
-    )
-    .await
+    let assigned_job_id = lease.run_id;
+    let Some(held) =
+        take_held_run_events(journal_queue, journal_flush_locks, tenant_id, lease).await
     else {
         return;
     };
@@ -2702,14 +2726,17 @@ async fn complete_or_forward_parked_response(
     response_tx: &flume::Sender<ServiceMessage>,
     journal_queue: &JournalEventQueue,
     journal_flush_locks: &RunFlushLocks,
-    revoked_executions: &Arc<std::sync::Mutex<HashSet<String>>>,
+    attempts: &RunAttempts,
 ) -> bool {
+    let lease = HeldLease::new(attempts, assigned_job_id, assigned_lease_id);
     if is_cancelled_worker_response(&service_message) {
         debug!(
             "Parked poll slot {} observed runtime-authored cancellation for job_id={}",
             slot_idx, assigned_job_id
         );
-        journal_queue.release_run(assigned_job_id);
+        if !attempts.is_replaced(assigned_job_id, assigned_lease_id) {
+            journal_queue.release_run(assigned_job_id);
+        }
         return true;
     }
 
@@ -2722,7 +2749,7 @@ async fn complete_or_forward_parked_response(
             journal_queue,
             journal_flush_locks,
             tenant_id,
-            assigned_job_id,
+            &lease,
             slot_idx,
         )
         .await;
@@ -2741,7 +2768,7 @@ async fn complete_or_forward_parked_response(
             journal_queue,
             journal_flush_locks,
             tenant_id,
-            assigned_job_id,
+            &lease,
             slot_idx,
         )
         .await;
@@ -2792,10 +2819,11 @@ async fn complete_or_forward_parked_response(
         journal_queue,
         journal_flush_locks,
         tenant_id,
-        &job_id,
+        &lease,
     )
     .await;
-    let lease = HeldLease::new(revoked_executions, &job_id);
+    // The time to deliver the result starts here, once it is ready to go.
+    let lease = HeldLease::new(attempts, assigned_job_id, assigned_lease_id);
     if !wait_for_parked_run_events_flush(journal_queue, journal_flush_locks, &job_id, &lease).await
     {
         warn!(
@@ -2925,24 +2953,20 @@ impl ActiveLeaseAuthority {
     }
 }
 
-fn execution_is_revoked(
-    revoked_executions: &Arc<std::sync::Mutex<HashSet<String>>>,
-    run_id: &str,
-) -> bool {
-    revoked_executions
-        .lock()
-        .map(|runs| runs.contains(run_id))
-        .unwrap_or(true)
-}
+/// The binding's cancel hook, called with a run id to stop that run.
+type CancelHook = Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>;
 
+/// Give up `lease_id` of a run and stop the attempt that holds it. An attempt
+/// that was replaced is stopped already, and the hook names only the run, so
+/// calling it then would stop the new attempt.
 fn revoke_execution_authority(
     run_id: &str,
-    revoked_executions: &Arc<std::sync::Mutex<HashSet<String>>>,
-    cancel_tokens: &Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    cancel_hook: &Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>,
+    lease_id: &str,
+    attempts: &RunAttempts,
+    cancel_hook: &CancelHook,
 ) {
-    if let Ok(mut runs) = revoked_executions.lock() {
-        runs.insert(run_id.to_string());
+    if !attempts.revoke(run_id, lease_id) {
+        return;
     }
     let hooked = cancel_hook
         .lock()
@@ -2950,20 +2974,9 @@ fn revoke_execution_authority(
         .and_then(|hook| hook.as_ref().map(|hook| hook(run_id.to_string())))
         .is_some();
     if !hooked {
-        if let Some(cancel) = cancel_tokens
-            .lock()
-            .ok()
-            .and_then(|mut tokens| tokens.remove(run_id))
-        {
-            let _ = cancel.send(());
-        }
+        attempts.stop(run_id);
     }
 }
-
-/// Each running execution's soft-cancel signal, keyed by run id.
-type CancelTokens = Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>;
-/// The binding's cancel hook, called with a run id to stop that run.
-type CancelHook = Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>;
 
 /// Stop the runs a poll response says the runtime revoked, such as cancelled
 /// runs. Only the attempt holding the named lease stops: a revocation for an
@@ -2971,8 +2984,7 @@ type CancelHook = Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>
 fn revoke_polled_runs(
     revoked_runs: &[crate::pb::RevokedRun],
     pending_lease_ids: &Arc<std::sync::Mutex<HashMap<String, String>>>,
-    revoked_executions: &Arc<std::sync::Mutex<HashSet<String>>>,
-    cancel_tokens: &CancelTokens,
+    attempts: &RunAttempts,
     cancel_hook: &CancelHook,
 ) {
     if revoked_runs.is_empty() {
@@ -3010,7 +3022,7 @@ fn revoke_polled_runs(
         }
     };
     for revoked in &held {
-        if execution_is_revoked(revoked_executions, &revoked.run_id) {
+        if attempts.is_revoked(&revoked.run_id, &revoked.lease_id) {
             debug!(
                 agnt5.run.id = %revoked.run_id,
                 lease_id = %revoked.lease_id,
@@ -3024,12 +3036,7 @@ fn revoke_polled_runs(
             lease_id = %revoked.lease_id,
             "Runtime revoked this run's lease on a poll response; stopping it"
         );
-        revoke_execution_authority(
-            &revoked.run_id,
-            revoked_executions,
-            cancel_tokens,
-            cancel_hook,
-        );
+        revoke_execution_authority(&revoked.run_id, &revoked.lease_id, attempts, cancel_hook);
     }
 }
 
@@ -3431,9 +3438,8 @@ struct ParkedPollContext {
     project_id: String,
     response_tx: flume::Sender<ServiceMessage>,
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
-    cancel_tokens: Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    cancel_hook: Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>,
-    revoked_executions: Arc<std::sync::Mutex<HashSet<String>>>,
+    attempts: RunAttempts,
+    cancel_hook: CancelHook,
     streaming_runs: Arc<std::sync::Mutex<HashMap<String, bool>>>,
     pending_lease_ids: Arc<std::sync::Mutex<HashMap<String, String>>>,
     journal_queue: JournalEventQueue,
@@ -3716,8 +3722,7 @@ where
                 revoke_polled_runs(
                     &resp.revoked_runs,
                     &ctx.pending_lease_ids,
-                    &ctx.revoked_executions,
-                    &ctx.cancel_tokens,
+                    &ctx.attempts,
                     &ctx.cancel_hook,
                 );
                 let slot_scaling = negotiated_slot_scaling_hint(
@@ -3853,6 +3858,11 @@ where
                     assignment_has_nothing_recorded,
                     session_durable_steps_refusal(&client, &ctx.worker_metadata),
                 );
+                // Before anything of the run is set up, so an earlier attempt
+                // still ending in another slot leaves it alone. Kept until this
+                // slot has delivered the result, not only until the handler
+                // returns.
+                let _attempt = ctx.attempts.hold(&run_id, &lease_id);
                 // Hold this run's queued lifecycle events so CompleteJob can
                 // carry them. Streaming runs keep per-event delivery so SSE
                 // viewers see boundaries live.
@@ -3879,9 +3889,6 @@ where
                         map.insert(run_id.clone(), true);
                     }
                 }
-                if let Ok(mut revoked) = ctx.revoked_executions.lock() {
-                    revoked.remove(&run_id);
-                }
 
                 let session: Arc<dyn WorkerSessionSource> = Arc::new(ParkedWorkerSession {
                     client: client.clone(),
@@ -3904,8 +3911,7 @@ where
                         lease_expires_at_ms,
                         session: ActiveLeaseSession::Pull(session.clone()),
                     },
-                    ctx.revoked_executions.clone(),
-                    ctx.cancel_tokens.clone(),
+                    ctx.attempts.clone(),
                     ctx.cancel_hook.clone(),
                     renew_handle,
                 );
@@ -3922,8 +3928,7 @@ where
                     slot_response_tx.clone(),
                     handler.clone(),
                     ctx.in_flight.clone(),
-                    ctx.cancel_tokens.clone(),
-                    ctx.revoked_executions.clone(),
+                    ctx.attempts.clone(),
                     "pull",
                 );
                 tokio::pin!(handler_future);
@@ -3977,11 +3982,13 @@ where
                 // terminal event flushing, CompleteJob acknowledgement, or lease
                 // cleanup rather than user-code execution.
                 drop(running);
-                ctx.slot_phases.mark_terminalizing(&run_id);
+                if !ctx.attempts.is_replaced(&run_id, &completion_lease_id) {
+                    ctx.slot_phases.mark_terminalizing(&run_id);
+                }
 
                 let mut completed = false;
                 if let Some(service_message) = returned_response
-                    .filter(|_| !execution_is_revoked(&ctx.revoked_executions, &run_id))
+                    .filter(|_| !ctx.attempts.is_revoked(&run_id, &completion_lease_id))
                 {
                     completed = complete_or_forward_parked_response(
                         &mut client,
@@ -3997,12 +4004,12 @@ where
                         &ctx.response_tx,
                         &ctx.journal_queue,
                         &ctx.journal_flush_locks,
-                        &ctx.revoked_executions,
+                        &ctx.attempts,
                     )
                     .await;
                 }
                 for service_message in buffered_responses {
-                    if execution_is_revoked(&ctx.revoked_executions, &run_id) {
+                    if ctx.attempts.is_revoked(&run_id, &completion_lease_id) {
                         warn!(
                             "Parked poll slot {} suppressing response after lease authority loss for run_id={}",
                             slot_id, completion_run_id
@@ -4039,13 +4046,15 @@ where
                         &ctx.response_tx,
                         &ctx.journal_queue,
                         &ctx.journal_flush_locks,
-                        &ctx.revoked_executions,
+                        &ctx.attempts,
                     )
                     .await
                         || completed;
                 }
 
-                if completed || execution_is_revoked(&ctx.revoked_executions, &run_id) {
+                if !ctx.attempts.is_replaced(&run_id, &completion_lease_id)
+                    && (completed || ctx.attempts.is_revoked(&run_id, &completion_lease_id))
+                {
                     // Anything still held now belongs to the periodic flusher.
                     ctx.journal_queue.release_run(&completion_run_id);
                     if let Ok(mut map) = ctx.pending_lease_ids.lock() {
@@ -4105,9 +4114,8 @@ where
 fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
     mut client: C,
     authority: ActiveLeaseAuthority,
-    revoked_executions: Arc<std::sync::Mutex<HashSet<String>>>,
-    cancel_tokens: Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    cancel_hook: Arc<std::sync::Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>,
+    attempts: RunAttempts,
+    cancel_hook: CancelHook,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if authority.lease_id.is_empty() {
@@ -4132,8 +4140,8 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
                 );
                 revoke_execution_authority(
                     &authority.run_id,
-                    &revoked_executions,
-                    &cancel_tokens,
+                    &authority.lease_id,
+                    &attempts,
                     &cancel_hook,
                 );
                 return;
@@ -4155,8 +4163,8 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
                 );
                 revoke_execution_authority(
                     &authority.run_id,
-                    &revoked_executions,
-                    &cancel_tokens,
+                    &authority.lease_id,
+                    &attempts,
                     &cancel_hook,
                 );
                 return;
@@ -4256,8 +4264,8 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
                     );
                     revoke_execution_authority(
                         &authority.run_id,
-                        &revoked_executions,
-                        &cancel_tokens,
+                        &authority.lease_id,
+                        &attempts,
                         &cancel_hook,
                     );
                     return;
@@ -4306,9 +4314,8 @@ impl Worker {
             tokio_handle: Arc::new(std::sync::Mutex::new(None)),
             streaming_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pending_lease_ids: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            revoked_executions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            attempts: RunAttempts::default(),
             lease_renewal_stops: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cancel_hook: Arc::new(std::sync::Mutex::new(None)),
             event_stream_tx: Arc::new(std::sync::Mutex::new(None)),
             dispatch_tx: Arc::new(std::sync::Mutex::new(None)),
@@ -4355,12 +4362,12 @@ impl Worker {
     pub async fn flush_run_events_before_durable_write(&self, run_id: &str) -> Result<()> {
         let _flush_guard = self.journal_flush_locks.lock_run(run_id).await;
         let authority_run_id = run_id.split(':').next().unwrap_or(run_id);
-        if execution_is_revoked(&self.revoked_executions, authority_run_id) {
+        if self.attempts.is_revoked(authority_run_id, "") {
             return Err(SdkError::Internal(format!(
                 "execution authority was revoked for run_id={authority_run_id}"
             )));
         }
-        let pending = self.journal_queue.drain_run_events(run_id);
+        let pending = drain_current_run_events(&self.journal_queue, &self.attempts, run_id);
         if pending.is_empty() {
             return Ok(());
         }
@@ -4728,7 +4735,10 @@ impl Worker {
         metadata: HashMap<String, String>,
     ) -> Result<(String, HashMap<String, String>)> {
         let authority_run_id = run_id.split(':').next().unwrap_or(run_id);
-        if execution_is_revoked(&self.revoked_executions, authority_run_id) {
+        if self
+            .attempts
+            .is_revoked(authority_run_id, lease_in(&metadata))
+        {
             return Err(SdkError::Internal(format!(
                 "execution authority was revoked for run_id={authority_run_id}"
             )));
@@ -5111,6 +5121,8 @@ impl Worker {
             .next()
             .unwrap_or(&request.invocation_id)
             .to_string();
+        // Before the checks below, which give up this lease and no other.
+        self.attempts.grant(&run_id, &request.lease_id);
         let Ok(attempt) = u32::try_from(request.attempt) else {
             warn!(
                 "Refusing push lease renewal with negative attempt: run_id={} attempt={}",
@@ -5118,8 +5130,8 @@ impl Worker {
             );
             revoke_execution_authority(
                 &run_id,
-                &self.revoked_executions,
-                &self.cancel_tokens,
+                &request.lease_id,
+                &self.attempts,
                 &self.cancel_hook,
             );
             return;
@@ -5136,8 +5148,8 @@ impl Worker {
             );
             revoke_execution_authority(
                 &run_id,
-                &self.revoked_executions,
-                &self.cancel_tokens,
+                &request.lease_id,
+                &self.attempts,
                 &self.cancel_hook,
             );
             return;
@@ -5155,9 +5167,6 @@ impl Worker {
             .filter(|value| *value > 0)
             .unwrap_or_else(|| current_time_ms().saturating_add(lease_timeout_ms));
 
-        if let Ok(mut revoked) = self.revoked_executions.lock() {
-            revoked.remove(&run_id);
-        }
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         if let Ok(mut stops) = self.lease_renewal_stops.lock() {
             if let Some(previous) = stops.insert(run_id.clone(), stop_tx) {
@@ -5177,8 +5186,7 @@ impl Worker {
                 lease_expires_at_ms,
                 session: ActiveLeaseSession::Push,
             },
-            self.revoked_executions.clone(),
-            self.cancel_tokens.clone(),
+            self.attempts.clone(),
             self.cancel_hook.clone(),
             stop_rx,
         );
@@ -5214,6 +5222,16 @@ impl Worker {
             map.remove(run_id);
         }
         self.journal_queue.release_run(run_id);
+        self.attempts.finish(run_id, "");
+    }
+
+    /// `cleanup_run_tracking` for an attempt that ended, unless the run has a
+    /// newer one here: what is tracked by run is then that attempt's.
+    fn cleanup_ended_attempt(&self, invocation_id: &str, lease_id: &str) {
+        let run_id = invocation_id.split(':').next().unwrap_or(invocation_id);
+        if !self.attempts.is_replaced(run_id, lease_id) {
+            self.cleanup_run_tracking(invocation_id);
+        }
     }
 
     /// Persist a checkpoint and await the Engine's durability acknowledgement.
@@ -5260,7 +5278,10 @@ impl Worker {
                 .await;
         }
         let authority_run_id = run_id.split(':').next().unwrap_or(&run_id);
-        if execution_is_revoked(&self.revoked_executions, authority_run_id) {
+        if self
+            .attempts
+            .is_revoked(authority_run_id, lease_in(&metadata))
+        {
             return Err(SdkError::Internal(format!(
                 "execution authority was revoked for run_id={authority_run_id}"
             )));
@@ -5332,13 +5353,15 @@ impl Worker {
                 // Keep later writes behind an uncertain durable prefix. Return
                 // the original error to waiters rather than cancelling them
                 // through the language hook before they receive that error.
-                self.revoked_executions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(run_id.to_string());
-                // A revoked push response is suppressed, so normal response
-                // cleanup cannot stop renewal. Let the lease expire for recovery.
-                self.stop_execution_lease_renewal(run_id);
+                if self
+                    .attempts
+                    .revoke(run_id, lease_in(&writes[0].record.metadata))
+                {
+                    // A revoked push response is suppressed, so normal response
+                    // cleanup cannot stop renewal. Let the lease expire for
+                    // recovery.
+                    self.stop_execution_lease_renewal(run_id);
+                }
             }
         }
         result
@@ -5349,7 +5372,10 @@ impl Worker {
         let run_id = &first.record.run_id;
         let queue_wait_ms = first.queued_at.elapsed().as_secs_f64() * 1000.0;
         let authority_run_id = run_id.split(':').next().unwrap_or(run_id);
-        if execution_is_revoked(&self.revoked_executions, authority_run_id) {
+        if self
+            .attempts
+            .is_revoked(authority_run_id, lease_in(&first.record.metadata))
+        {
             return Err(SdkError::Internal(format!(
                 "execution authority was revoked for run_id={authority_run_id}"
             )));
@@ -5410,7 +5436,7 @@ impl Worker {
             && (first.record.event_type == "run.completed"
                 || first.record.event_type == "run.failed")
         {
-            self.cleanup_run_tracking(run_id);
+            self.cleanup_ended_attempt(run_id, lease_in(&first.record.metadata));
         }
         result
     }
@@ -5422,7 +5448,7 @@ impl Worker {
         event_type: &str,
         metadata: &HashMap<String, String>,
     ) -> Result<()> {
-        let pending = self.journal_queue.drain_run_events(&run_id);
+        let pending = drain_current_run_events(&self.journal_queue, &self.attempts, &run_id);
         if !pending.is_empty() {
             let tenant_id = self
                 .routing_value_for_metadata("project_id", &metadata)
@@ -5509,7 +5535,10 @@ impl Worker {
         timeout_ms: u64,
     ) -> Result<()> {
         let authority_run_id = run_id.split(':').next().unwrap_or(&run_id);
-        if execution_is_revoked(&self.revoked_executions, authority_run_id) {
+        if self
+            .attempts
+            .is_revoked(authority_run_id, lease_in(&metadata))
+        {
             return Err(SdkError::Internal(format!(
                 "execution authority was revoked for run_id={authority_run_id}"
             )));
@@ -5517,6 +5546,7 @@ impl Worker {
         if event_type == "run.started" {
             self.mark_execution_started(&run_id);
         }
+        let lease_id = lease_in(&metadata).to_string();
         let is_terminal = event_type == "run.completed" || event_type == "run.failed";
         let is_durable_checkpoint = JournalEventMessage::is_checkpoint_event_type(&event_type);
         // ── Engine path: when AGNT5_ENGINE_URL is set, route directly to engine ──
@@ -5598,7 +5628,7 @@ impl Worker {
             );
 
             if is_terminal && result.is_ok() {
-                self.cleanup_run_tracking(&run_id);
+                self.cleanup_ended_attempt(&run_id, &lease_id);
             }
 
             return result;
@@ -5611,7 +5641,7 @@ impl Worker {
         // Route through EventStream (EE) which is the single SSE publisher.
         // Falls back to dispatch stream (WC) only if EventStream is unavailable.
         if is_durable_checkpoint {
-            let pending = self.journal_queue.drain_run_events(&run_id);
+            let pending = drain_current_run_events(&self.journal_queue, &self.attempts, &run_id);
             if !pending.is_empty() {
                 let es_tx = self.event_stream_tx.lock().ok().and_then(|g| g.clone());
                 let dispatch = self.dispatch_tx.lock().ok().and_then(|g| g.clone());
@@ -5788,7 +5818,7 @@ impl Worker {
         );
 
         if is_terminal && result.is_ok() {
-            self.cleanup_run_tracking(&run_id);
+            self.cleanup_ended_attempt(&run_id, &lease_id);
         }
 
         result
@@ -5903,9 +5933,12 @@ impl Worker {
             .lock_runs(run_ids.iter().cloned())
             .await;
 
-        for run_id in &run_ids {
+        for (run_id, _, _, _, metadata, _) in &events {
             let authority_run_id = run_id.split(':').next().unwrap_or(run_id);
-            if execution_is_revoked(&self.revoked_executions, authority_run_id) {
+            if self
+                .attempts
+                .is_revoked(authority_run_id, lease_in(metadata))
+            {
                 return Err(SdkError::Internal(format!(
                     "execution authority was revoked for run_id={authority_run_id}"
                 )));
@@ -5917,7 +5950,7 @@ impl Worker {
             // checkpoint. Flush anything already queued for these runs before
             // appending the batch so an earlier stream frame cannot be overtaken.
             for run_id in &run_ids {
-                let pending = self.journal_queue.drain_run_events(run_id);
+                let pending = drain_current_run_events(&self.journal_queue, &self.attempts, run_id);
                 if pending.is_empty() {
                     continue;
                 }
@@ -6551,8 +6584,7 @@ impl Worker {
             let worker_name = format!("{}-{}", self.config.worker_id, worker_id);
             let response_worker_id = self.config.worker_id.clone();
             let in_flight = in_flight.clone();
-            let cancel_tokens = self.cancel_tokens.clone();
-            let revoked_executions = self.revoked_executions.clone();
+            let attempts = self.attempts.clone();
 
             let handle = tokio::spawn(async move {
                 while let Ok(runtime_message) = task_rx.recv_async().await {
@@ -6563,8 +6595,7 @@ impl Worker {
                         response_tx.clone(),
                         handler.clone(),
                         in_flight.clone(),
-                        cancel_tokens.clone(),
-                        revoked_executions.clone(),
+                        attempts.clone(),
                     )
                     .await;
                 }
@@ -6608,8 +6639,7 @@ impl Worker {
                 _ = client.wait_for_identity_rotation() => {
                     revoke_active_pull_slots(
                         &self.slot_phases,
-                        &self.revoked_executions,
-                        &self.cancel_tokens,
+                        &self.attempts,
                         &self.cancel_hook,
                     );
                     break Err(SdkError::Connection {
@@ -6723,16 +6753,7 @@ impl Worker {
                                             self.config.worker_id, run_key
                                         );
                                     } else {
-                                        let fired = self
-                                            .cancel_tokens
-                                            .lock()
-                                            .ok()
-                                            .and_then(|mut m| m.remove(&run_key))
-                                            .map(|tx| {
-                                                let _ = tx.send(());
-                                            })
-                                            .is_some();
-                                        if fired {
+                                        if self.attempts.stop(&run_key) {
                                             info!(
                                                 "Worker {} soft-cancelling invocation {}",
                                                 self.config.worker_id, run_key
@@ -6935,12 +6956,7 @@ impl Worker {
                     warn!(
                         "Pull worker drain deadline reached; cancelling remaining local execution"
                     );
-                    revoke_active_pull_slots(
-                        &self.slot_phases,
-                        &self.revoked_executions,
-                        &self.cancel_tokens,
-                        &self.cancel_hook,
-                    );
+                    revoke_active_pull_slots(&self.slot_phases, &self.attempts, &self.cancel_hook);
                     task.abort();
                     let _ = task.await;
                 }
@@ -7004,9 +7020,7 @@ impl Worker {
                 let _ = stop.send(());
             }
         }
-        if let Ok(mut revoked) = self.revoked_executions.lock() {
-            revoked.clear();
-        }
+        self.attempts.clear();
 
         dispatch_result
     }
@@ -7031,12 +7045,17 @@ impl Worker {
                 .next()
                 .unwrap_or(&resp.invocation_id)
                 .to_string();
-            if execution_is_revoked(&self.revoked_executions, &run_id) {
+            let attempt_lease = if resp.lease_id.is_empty() {
+                lease_in(&resp.metadata).to_string()
+            } else {
+                resp.lease_id.clone()
+            };
+            if self.attempts.is_revoked(&run_id, &attempt_lease) {
                 warn!(
                     "Suppressing worker response after lease authority loss: run_id={}",
                     run_id
                 );
-                self.cleanup_run_tracking(&resp.invocation_id);
+                self.cleanup_ended_attempt(&resp.invocation_id, &attempt_lease);
                 return Ok(());
             }
             let is_terminal = is_terminal_worker_response(&resp.event_type);
@@ -7136,7 +7155,7 @@ impl Worker {
         let journal_queue_outer = self.journal_queue.clone();
         let streaming_runs_outer = self.streaming_runs.clone();
         let pending_lease_ids_outer = self.pending_lease_ids.clone();
-        let revoked_executions_outer = self.revoked_executions.clone();
+        let attempts_outer = self.attempts.clone();
         let journal_flush_locks_outer = self.journal_flush_locks.clone();
         let ee_endpoint_outer = self.config.ee_endpoint.clone();
         let engine_endpoint_outer = self.config.engine_endpoint.clone();
@@ -7177,7 +7196,7 @@ impl Worker {
                     .max(1);
                 let streaming_runs = streaming_runs_outer.clone();
                 let pending_lease_ids = pending_lease_ids_outer.clone();
-                let revoked_executions = revoked_executions_outer.clone();
+                let attempts = attempts_outer.clone();
                 let journal_flush_locks = journal_flush_locks_outer.clone();
                 let ee_endpoint = ee_endpoint_outer.clone();
                 let engine_endpoint = engine_endpoint_outer.clone();
@@ -7225,7 +7244,7 @@ impl Worker {
                             .filter(|event| {
                                 let run_id =
                                     event.run_id.split(':').next().unwrap_or(&event.run_id);
-                                !execution_is_revoked(&revoked_executions, run_id)
+                                !attempts.is_revoked(run_id, lease_in(&event.metadata))
                             })
                             .collect();
                         if batch.is_empty() {
@@ -7801,9 +7820,8 @@ impl Worker {
         let journal_flush_locks = self.journal_flush_locks.clone();
         let slot_phases = self.slot_phases.clone();
         let step_state_recovery_notice = self.step_state_recovery_notice();
-        let cancel_tokens = self.cancel_tokens.clone();
+        let attempts = self.attempts.clone();
         let cancel_hook = self.cancel_hook.clone();
-        let revoked_executions = self.revoked_executions.clone();
         let ParkedSlotSettings {
             bounds,
             min_slots,
@@ -7949,9 +7967,8 @@ impl Worker {
                 project_id,
                 response_tx,
                 in_flight,
-                cancel_tokens,
+                attempts,
                 cancel_hook,
-                revoked_executions,
                 streaming_runs,
                 pending_lease_ids,
                 journal_queue,
@@ -7990,7 +8007,7 @@ impl Worker {
                             while slots.join_next().await.is_some() {}
                         }).await.is_err() {
                             warn!("Pull slot drain deadline reached; cancelling remaining local execution");
-                            revoke_active_pull_slots(&ctx.slot_phases, &ctx.revoked_executions, &ctx.cancel_tokens, &ctx.cancel_hook);
+                            revoke_active_pull_slots(&ctx.slot_phases, &ctx.attempts, &ctx.cancel_hook);
                             slots.abort_all();
                             while slots.join_next().await.is_some() {}
                         }
@@ -8197,13 +8214,12 @@ fn is_cancelled_worker_response(service_message: &ServiceMessage) -> bool {
 mod tests {
     use super::{
         current_time_ms, is_registration_env_var, set_dev_source_metadata,
-        spawn_active_lease_renewal, HeldLease, LeaseRenewalSender, WorkerSessionSource,
-        DEV_SOURCE_ENV, DEV_SOURCE_METADATA, PARKED_COMPLETE_JOB_ATTEMPTS,
+        spawn_active_lease_renewal, HeldLease, LeaseRenewalSender, RunAttempts,
+        WorkerSessionSource, DEV_SOURCE_ENV, DEV_SOURCE_METADATA, PARKED_COMPLETE_JOB_ATTEMPTS,
         PARKED_COMPLETE_JOB_GIVE_UP_AFTER, PARKED_COMPLETE_JOB_MAX_RETRY_DELAY,
         PARKED_COMPLETION_RETRY,
     };
     use crate::pb::{LeaseRenewalOutcome, RenewJobLeaseRequest, RenewJobLeaseResponse};
-    use std::collections::HashSet;
     use std::sync::Arc;
 
     #[test]
@@ -8236,7 +8252,7 @@ mod tests {
         canonical_activation_component_config, classify_parked_worker_session_registration_failure,
         complete_job_request_from_polled_completion, complete_job_with_retry, complete_polled_job,
         deployment_artifact_sha256, durable_suspension_service_message,
-        effective_activation_artifact_sha256, execution_is_revoked, is_cancelled_worker_response,
+        effective_activation_artifact_sha256, is_cancelled_worker_response,
         is_parked_worker_session_registration_rejection, is_terminal_worker_response,
         is_worker_session_refresh_required_error, negotiated_slot_scaling_hint,
         parked_hint_spawn_count, parked_ramp_spawn_count, parked_runtime_service_response,
@@ -8363,8 +8379,8 @@ mod tests {
         }
     }
 
-    fn held(revoked: &Arc<std::sync::Mutex<HashSet<String>>>) -> HeldLease<'_> {
-        HeldLease::new(revoked, "run-1")
+    fn held(attempts: &RunAttempts) -> HeldLease<'_> {
+        HeldLease::new(attempts, "run-1", "lease-7")
     }
 
     fn unavailable() -> SdkError {
@@ -8387,7 +8403,7 @@ mod tests {
     /// `unavailable`. Returns the outcome, and how many times it was sent.
     async fn deliver(
         outcomes: Vec<crate::error::Result<CompleteJobResponse>>,
-        revoked: &Arc<std::sync::Mutex<HashSet<String>>>,
+        revoked: &RunAttempts,
     ) -> (crate::error::Result<()>, Vec<CompleteJobRequest>) {
         struct Runtime(
             VecDeque<crate::error::Result<CompleteJobResponse>>,
@@ -8439,12 +8455,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_result_is_not_sent_after_its_lease_is_lost() {
-        let revoked: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
+        let revoked = RunAttempts::default();
         let lose_lease = {
             let revoked = revoked.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                revoked.lock().unwrap().insert("run-1".to_string());
+                revoked.revoke("run-1", "lease-7");
             })
         };
         let started = tokio::time::Instant::now();
@@ -8568,8 +8584,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_moved_route_is_not_retried_once_the_lease_is_lost() {
-        let revoked: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
-        revoked.lock().unwrap().insert("run-1".to_string());
+        let revoked = RunAttempts::default();
+        revoked.revoke("run-1", "lease-7");
         let refused = || Err(refusal(tonic::Code::PermissionDenied, ROUTE_MOVED));
         let (outcome, sent) = deliver(vec![refused(), refused()], &revoked).await;
         assert!(outcome.is_err());
@@ -8600,7 +8616,7 @@ mod tests {
                 std::future::pending().await
             }
         }
-        let revoked: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
+        let revoked = RunAttempts::default();
         let (_stop, stop_rx) = tokio::sync::oneshot::channel();
         let task = spawn_active_lease_renewal(
             Silent,
@@ -8617,7 +8633,6 @@ mod tests {
             },
             revoked.clone(),
             Default::default(),
-            Default::default(),
             stop_rx,
         )
         .expect("a leased run is renewed");
@@ -8625,7 +8640,7 @@ mod tests {
             .await
             .expect("the renewal outlived the lease")
             .unwrap();
-        assert!(execution_is_revoked(&revoked, "run-1"));
+        assert!(revoked.is_revoked("run-1", "lease-7"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -8687,7 +8702,7 @@ mod tests {
     /// and returns the sessions it renewed under and whether the run stopped.
     async fn renew_for(sessions: &[&str], lease_ms: i64, watch: Duration) -> (Vec<String>, bool) {
         let renewals: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-        let revoked: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
+        let revoked = RunAttempts::default();
         let (stop, stop_rx) = tokio::sync::oneshot::channel();
         let task = spawn_active_lease_renewal(
             OneLiveSession {
@@ -8708,12 +8723,11 @@ mod tests {
             },
             revoked.clone(),
             Default::default(),
-            Default::default(),
             stop_rx,
         )
         .expect("a leased run is renewed");
         tokio::time::sleep(watch).await;
-        let stopped = execution_is_revoked(&revoked, "run-1");
+        let stopped = revoked.is_revoked("run-1", "lease-7");
         let _ = stop.send(());
         let _ = task.await;
         let sent = renewals.lock().unwrap().clone();
@@ -8776,7 +8790,6 @@ mod tests {
             },
             Default::default(),
             Default::default(),
-            Default::default(),
             stop_rx,
         )
         .expect("a leased run is renewed");
@@ -8805,7 +8818,7 @@ mod tests {
                 std::future::pending().await
             }
         }
-        let revoked: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
+        let revoked = RunAttempts::default();
         let (_stop, stop_rx) = tokio::sync::oneshot::channel();
         let task = spawn_active_lease_renewal(
             OneLiveSession {
@@ -8826,7 +8839,6 @@ mod tests {
             },
             revoked.clone(),
             Default::default(),
-            Default::default(),
             stop_rx,
         )
         .expect("a leased run is renewed");
@@ -8834,7 +8846,7 @@ mod tests {
             .await
             .expect("the refresh outlived the lease")
             .unwrap();
-        assert!(execution_is_revoked(&revoked, "run-1"));
+        assert!(revoked.is_revoked("run-1", "lease-7"));
     }
 
     #[tokio::test]
@@ -9110,11 +9122,7 @@ mod tests {
             "standalone".to_string(),
         );
         let worker = Worker::new(config, Vec::new(), HashMap::new());
-        worker
-            .revoked_executions
-            .lock()
-            .unwrap()
-            .insert("run-1".to_string());
+        worker.attempts.revoke("run-1", "lease-stale");
         let (tx, rx) = flume::bounded(1);
         let message = ServiceMessage {
             worker_id: "worker-1".to_string(),
@@ -9136,7 +9144,87 @@ mod tests {
             .unwrap();
 
         assert!(rx.try_recv().is_err());
-        assert!(execution_is_revoked(&worker.revoked_executions, "run-1"));
+        assert!(worker.attempts.is_revoked("run-1", ""));
+    }
+
+    #[tokio::test]
+    async fn a_replaced_attempts_late_push_response_leaves_the_new_attempt() {
+        let config = WorkerConfig::new(
+            "svc".to_string(),
+            "1.0.0".to_string(),
+            "standalone".to_string(),
+        );
+        let worker = Worker::new(config, Vec::new(), HashMap::new());
+        worker.attempts.grant("run-1", "lease-0");
+        let (_first, _) = worker.attempts.enter("run-1", "lease-0");
+        worker.attempts.grant("run-1", "lease-1");
+        let (_second, _) = worker.attempts.enter("run-1", "lease-1");
+        worker
+            .pending_lease_ids
+            .lock()
+            .unwrap()
+            .insert("run-1".to_string(), "lease-1".to_string());
+        let (tx, rx) = flume::bounded(1);
+        let response = |lease: &str| ServiceMessage {
+            message_type: Some(service_message::MessageType::FunctionResponse(
+                DispatchComponentResponse {
+                    invocation_id: "run-1".to_string(),
+                    success: true,
+                    event_type: "run.completed".to_string(),
+                    // A language SDK may name the lease only here.
+                    metadata: HashMap::from([("lease_id".to_string(), lease.to_string())]),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+
+        worker
+            .forward_worker_response(response("lease-0"), false, &tx)
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err(), "the old attempt answered the run");
+
+        worker
+            .forward_worker_response(response("lease-1"), false, &tx)
+            .await
+            .unwrap();
+        let Some(service_message::MessageType::FunctionResponse(sent)) =
+            rx.try_recv().unwrap().message_type
+        else {
+            panic!("expected the new attempt's response");
+        };
+        assert_eq!(sent.lease_id, "lease-1");
+    }
+
+    /// Some dispatches, such as a built-in scorer's, are answered without going
+    /// through the pool, so sending the result has to end the attempt.
+    #[tokio::test]
+    async fn a_sent_push_result_ends_the_attempt() {
+        let config = WorkerConfig::new(
+            "svc".to_string(),
+            "1.0.0".to_string(),
+            "standalone".to_string(),
+        );
+        let worker = Worker::new(config, Vec::new(), HashMap::new());
+        worker.attempts.grant("run-1", "lease-1");
+        let (tx, _rx) = flume::bounded(1);
+        let message = ServiceMessage {
+            message_type: Some(service_message::MessageType::FunctionResponse(
+                DispatchComponentResponse {
+                    invocation_id: "run-1".to_string(),
+                    event_type: "run.completed".to_string(),
+                    lease_id: "lease-1".to_string(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        worker
+            .forward_worker_response(message, false, &tx)
+            .await
+            .unwrap();
+        assert!(!worker.attempts.is_replaced("run-1", "lease-0"));
     }
 
     #[test]
@@ -9156,13 +9244,13 @@ mod tests {
 
         super::revoke_execution_authority(
             "run-1",
-            &worker.revoked_executions,
-            &worker.cancel_tokens,
+            "lease-1",
+            &worker.attempts,
             &worker.cancel_hook,
         );
 
         assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(execution_is_revoked(&worker.revoked_executions, "run-1"));
+        assert!(worker.attempts.is_revoked("run-1", ""));
     }
 
     #[test]
@@ -10716,7 +10804,6 @@ mod tests {
                 },
                 in_flight.clone(),
                 Default::default(),
-                Default::default(),
                 mode,
             )
             .await
@@ -11199,8 +11286,8 @@ mod tests {
     #[tokio::test]
     async fn held_run_events_become_lifecycle_records_in_order() {
         use super::{
-            requeue_held_run_events, take_held_run_events, HeldRunEvents, PULL_LIFECYCLE_MAX_BYTES,
-            PULL_LIFECYCLE_MAX_RECORDS,
+            requeue_held_run_events, take_held_run_events, HeldLease, HeldRunEvents, RunAttempts,
+            PULL_LIFECYCLE_MAX_BYTES, PULL_LIFECYCLE_MAX_RECORDS,
         };
         let queue = JournalEventQueue::new(JournalQueueConfig::default());
         let locks = RunFlushLocks::default();
@@ -11222,9 +11309,14 @@ mod tests {
                 .unwrap();
         }
 
-        let held = take_held_run_events(&queue, &locks, "project-1", "run-1")
-            .await
-            .expect("run was held");
+        let held = take_held_run_events(
+            &queue,
+            &locks,
+            "project-1",
+            &HeldLease::new(&RunAttempts::default(), "run-1", "lease-1"),
+        )
+        .await
+        .expect("run was held");
         assert_eq!(
             held.records
                 .iter()
@@ -11243,9 +11335,14 @@ mod tests {
         assert!(held.within_bundle_caps());
         assert!(!queue.is_held("run-1"), "draining releases the hold");
         assert!(
-            take_held_run_events(&queue, &locks, "project-1", "run-1")
-                .await
-                .is_none(),
+            take_held_run_events(
+                &queue,
+                &locks,
+                "project-1",
+                &HeldLease::new(&RunAttempts::default(), "run-1", "lease-1")
+            )
+            .await
+            .is_none(),
             "a released run is not drained again"
         );
 

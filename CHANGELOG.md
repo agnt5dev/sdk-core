@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- When a run's lease ends while its attempt is still running, the runtime hands the run out again, and the same worker can get it. The two attempts no longer affect each other. The old one's end could throw away the new one's result, so the run stayed unfinished until its lease ended again. A late refusal of the old lease could cancel the new attempt, and an event the old attempt left queued could fail the new one's next save. A new attempt now stops the old one, and cancelling a run still stops all of it.
 - A model call no longer fails when a long message, system prompt or tool definition containing accents, emoji or non-Latin text is cut to fit its trace span.
 - A pull worker saves a run's state again on a new session when the runtime refuses the save because the worker's session has ended, as it already did for a read. Sessions end after an hour, so a save made while the worker replaced its session failed, and could fail the run. The save keeps its version and operation ID, so it is never applied twice.
 
