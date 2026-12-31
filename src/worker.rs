@@ -3862,8 +3862,7 @@ where
                 // still ending in another slot leaves it alone. Kept until this
                 // slot has delivered the result, not only until the handler
                 // returns.
-                ctx.attempts.grant(&run_id, &lease_id);
-                let (_attempt, _) = ctx.attempts.enter(&run_id, &lease_id);
+                let _attempt = ctx.attempts.hold(&run_id, &lease_id);
                 // Hold this run's queued lifecycle events so CompleteJob can
                 // carry them. Streaming runs keep per-event delivery so SSE
                 // viewers see boundaries live.
@@ -5223,6 +5222,7 @@ impl Worker {
             map.remove(run_id);
         }
         self.journal_queue.release_run(run_id);
+        self.attempts.finish(run_id, "");
     }
 
     /// `cleanup_run_tracking` for an attempt that ended, unless the run has a
@@ -9195,6 +9195,36 @@ mod tests {
             panic!("expected the new attempt's response");
         };
         assert_eq!(sent.lease_id, "lease-1");
+    }
+
+    /// Some dispatches, such as a built-in scorer's, are answered without going
+    /// through the pool, so sending the result has to end the attempt.
+    #[tokio::test]
+    async fn a_sent_push_result_ends_the_attempt() {
+        let config = WorkerConfig::new(
+            "svc".to_string(),
+            "1.0.0".to_string(),
+            "standalone".to_string(),
+        );
+        let worker = Worker::new(config, Vec::new(), HashMap::new());
+        worker.attempts.grant("run-1", "lease-1");
+        let (tx, _rx) = flume::bounded(1);
+        let message = ServiceMessage {
+            message_type: Some(service_message::MessageType::FunctionResponse(
+                DispatchComponentResponse {
+                    invocation_id: "run-1".to_string(),
+                    event_type: "run.completed".to_string(),
+                    lease_id: "lease-1".to_string(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        worker
+            .forward_worker_response(message, false, &tx)
+            .await
+            .unwrap();
+        assert!(!worker.attempts.is_replaced("run-1", "lease-0"));
     }
 
     #[test]

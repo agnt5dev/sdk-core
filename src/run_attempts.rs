@@ -24,6 +24,10 @@ struct State {
 struct Run {
     /// The newest lease this worker was granted. Empty if none was named.
     lease: String,
+    /// The newest lease was granted and its attempt has not finished. A push
+    /// dispatch waits in a queue before it runs, and its result waits in
+    /// another after, so having no dispatch in flight doesn't mean it is over.
+    granted: bool,
     /// The newest lease was lost, or the run was cancelled. Kept after its
     /// dispatches end, so what the handler still sends is refused.
     revoked: bool,
@@ -34,6 +38,20 @@ struct Dispatch {
     id: u64,
     lease: String,
     stop: Option<oneshot::Sender<()>>,
+}
+
+impl State {
+    /// A lost lease is kept, because what its handler still sends has to be
+    /// refused.
+    fn forget_if_over(&mut self, run_id: &str) {
+        if self
+            .runs
+            .get(run_id)
+            .is_some_and(|run| run.dispatches.is_empty() && !run.granted && !run.revoked)
+        {
+            self.runs.remove(run_id);
+        }
+    }
 }
 
 impl Run {
@@ -60,6 +78,7 @@ impl RunAttempts {
         let mut state = self.state();
         let run = state.runs.entry(run_id.to_string()).or_default();
         run.lease = lease.to_string();
+        run.granted = true;
         run.revoked = false;
         for dispatch in &mut run.dispatches {
             if dispatch.lease != lease {
@@ -95,6 +114,15 @@ impl RunAttempts {
             id,
         };
         (guard, stopped)
+    }
+
+    /// `grant`, for a caller that stays with the attempt until it is over, and
+    /// so holds a guard for all of it.
+    pub(super) fn hold(&self, run_id: &str, lease: &str) -> DispatchGuard {
+        self.grant(run_id, lease);
+        let (guard, _) = self.enter(run_id, lease);
+        self.finish(run_id, lease);
+        guard
     }
 
     /// Whether the run was handed out again under a lease other than `lease`.
@@ -144,17 +172,16 @@ impl RunAttempts {
         stopped
     }
 
-    /// Forget a finished run, unless a dispatch of it is still here or what it
-    /// sends has to be refused.
-    pub(super) fn forget_finished(&self, run_id: &str) {
+    /// The attempt holding `lease` is over. Its run is forgotten once no
+    /// dispatch of it is left here either.
+    pub(super) fn finish(&self, run_id: &str, lease: &str) {
         let mut state = self.state();
-        if state
-            .runs
-            .get(run_id)
-            .is_some_and(|run| run.dispatches.is_empty() && !run.revoked)
-        {
-            state.runs.remove(run_id);
+        if let Some(run) = state.runs.get_mut(run_id) {
+            if !run.replaced(lease) {
+                run.granted = false;
+            }
         }
+        state.forget_if_over(run_id);
     }
 
     pub(super) fn clear(&self) {
@@ -164,13 +191,11 @@ impl RunAttempts {
 
 impl Drop for DispatchGuard {
     fn drop(&mut self) {
-        {
-            let mut state = self.attempts.state();
-            if let Some(run) = state.runs.get_mut(&self.run_id) {
-                run.dispatches.retain(|dispatch| dispatch.id != self.id);
-            }
+        let mut state = self.attempts.state();
+        if let Some(run) = state.runs.get_mut(&self.run_id) {
+            run.dispatches.retain(|dispatch| dispatch.id != self.id);
         }
-        self.attempts.forget_finished(&self.run_id);
+        state.forget_if_over(&self.run_id);
     }
 }
 
@@ -194,6 +219,40 @@ mod tests {
 
         assert!(attempts.stop("run"));
         second_stopped.await.unwrap();
+        drop(second);
+        attempts.finish("run", "lease-1");
+        assert!(attempts.state().runs.is_empty());
+    }
+
+    /// A push dispatch is granted before a pool worker takes it, and its result
+    /// is sent after the worker is done with it. The old attempt can end, or
+    /// lose its lease, in either gap.
+    #[test]
+    fn the_old_attempt_cannot_take_the_run_back_between_dispatches() {
+        let attempts = RunAttempts::default();
+        attempts.grant("run", "lease-0");
+        let (first, _) = attempts.enter("run", "lease-0");
+        attempts.grant("run", "lease-1");
+        drop(first);
+        attempts.finish("run", "lease-0");
+        assert!(!attempts.revoke("run", "lease-0"));
+        assert!(!attempts.is_revoked("run", "lease-1"));
+
+        drop(attempts.enter("run", "lease-1"));
+        assert!(!attempts.revoke("run", "lease-0"));
+        assert!(!attempts.is_revoked("run", "lease-1"));
+
+        attempts.finish("run", "lease-1");
+        assert!(attempts.state().runs.is_empty());
+    }
+
+    #[test]
+    fn a_held_attempt_is_over_when_its_guard_is_dropped() {
+        let attempts = RunAttempts::default();
+        let first = attempts.hold("run", "lease-0");
+        let second = attempts.hold("run", "lease-1");
+        drop(first);
+        assert!(attempts.is_replaced("run", "lease-0"));
         drop(second);
         assert!(attempts.state().runs.is_empty());
     }
