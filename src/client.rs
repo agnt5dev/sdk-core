@@ -660,6 +660,14 @@ pub const RESUME_STATE_BY_REFERENCE_V1_CAPABILITY: &str = "resume_state_by_refer
 /// is advertised only with durable activation, since the runtime knows about a
 /// step only through its recorded start.
 pub const STEP_SCOPED_QUESTIONS_V1_CAPABILITY: &str = "step_scoped_questions_v1";
+/// The runtime returns the evidence recorded with a step's outcome when it
+/// answers a later begin for that step, and keeps that evidence out of run
+/// events. A language binding opts in with
+/// `WorkerConfig::activation_replay_evidence_v1`; it is advertised only with
+/// durable activation, and not when `AGNT5_STEP_STATE_RECOVERY=off`. A binding
+/// may record evidence it wants back only when the dispatch carries this name
+/// as `"true"`: other runtimes store the evidence but show it in run events.
+pub const ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY: &str = "activation_replay_evidence_v1";
 /// Lets a non-streaming pull job carry its lifecycle records inside
 /// `CompleteJob` instead of appending them one RPC at a time. Always optional;
 /// `AGNT5_PULL_COMPLETION_LIFECYCLE=disabled` stops advertising it.

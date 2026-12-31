@@ -9,6 +9,11 @@
 
 ### Added
 
+- A language SDK can get back the evidence it recorded with a step. When the runtime answers a begin with a step's recorded result, `ActivationReplayReceipt::evidence` has the evidence sent with that result; for a step that ended in a final failure, `ActivationDecision::UnknownOutcome` has it in `evidence`. SDKs use this to bring back the workflow state a finished step set when another worker takes over the run.
+  - `WorkerConfig::activation_replay_evidence_v1` turns it on for a language SDK. It is off by default and sent only with durable steps.
+  - A dispatch has `activation_replay_evidence_v1` set to `"true"` in its metadata only when the runtime offers this. An SDK must not record such evidence without it: other runtimes store the evidence, but show it in run events. A value in a run's own metadata is removed.
+  - `AGNT5_STEP_STATE_RECOVERY=off` on a worker turns it off. A worker with workflows says once, when it starts, that step state can't come back, whether that is why or the runtime doesn't offer it.
+  - On other runtimes nothing changes: `evidence` is empty.
 - `WorkerConfig::step_scoped_questions_v1` tells the runtime that the language SDK can go on with a step that asked a person a question or waited for a signal. It is off by default and is sent only with durable steps. A language SDK that sets it must give each question its own answer when the step runs again, and must record the start of every step around the question before the run pauses. Code that builds `WorkerConfig` without `WorkerConfig::new` has to add the field.
 - Telemetry that a worker sends to AGNT5 carries the worker's runtime token, so AGNT5 can tell who sent it. The token goes only to the host of the worker's runtime endpoint, and only over TLS; a collector of your own never gets it. An `authorization` value in `OTEL_EXPORTER_OTLP_HEADERS` is kept. A worker with a credential holds its first exports for up to 3 seconds while it connects.
 - `lm::SpanContentRedactor` rewrites or drops what a model call's span records. A language SDK sets it for a run with `context.with_value(redactor)` on the request's `otel_context`.
@@ -16,6 +21,7 @@
 
 ### Upgrade
 
+- Code that builds `WorkerConfig` without `WorkerConfig::new`, or `ActivationReplayReceipt` or `BeginActivationResponse` with every field listed, has to set the new field. Code that matches `ActivationDecision::UnknownOutcome` has to name `evidence` or end the pattern with `..`.
 - To keep prompts and answers in your own traces, set `AGNT5_LLM_CAPTURE_CONTENT=true` (or `on`, `1`, `yes`), or `AGNT5_CAPTURE_CONTENT_MODE=full`. `AGNT5_CAPTURE_CONTENT_MODE=redacted` records only what a `SpanContentRedactor` returned, so without one it records nothing. `AGNT5_CAPTURE=off` turns content off whatever else is set. Other values of these variables leave it off; `AGNT5_LLM_CAPTURE_CONTENT` used to turn it on for any value but `false` and `0`.
 
 ### Fixed

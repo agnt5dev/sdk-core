@@ -2083,6 +2083,11 @@ message BeginActivationResponse {
   // Set only for BEGIN_ACTIVATION_OUTCOME_EXECUTE of a MODEL begin on a run
   // with a cost cap.
   ActivationSpendReceipt spend = 12;
+  // The evidence recorded with the outcome. Set for
+  // BEGIN_ACTIVATION_OUTCOME_REPLAY, and for
+  // BEGIN_ACTIVATION_OUTCOME_UNKNOWN_OUTCOME, which is also the answer for a
+  // step that ended in a recorded failure.
+  repeated ActivationEvidence replay_evidence = 13;
 }
 
 // CompleteActivationRequest commits one fenced logical completion.
