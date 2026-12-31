@@ -912,7 +912,8 @@ impl WorkerTransport {
         EngineServiceClient::with_interceptor(channel.clone(), self.interceptor.clone())
     }
 
-    fn observe(&self, channel: &Arc<Channel>, error: Option<&Status>) {
+    /// `deadline_used` says the poll lasted as long as its own deadline.
+    fn observe(&self, channel: &Arc<Channel>, error: Option<&Status>, deadline_used: bool) {
         let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
         // Several slots can time out together. Only the first replaces the
         // channel. Late replies still carry valid jobs but describe the old link.
@@ -920,11 +921,14 @@ impl WorkerTransport {
             return;
         }
         let code = error.map(Status::code);
+        let missed_deadline = matches!(code, Some(Code::DeadlineExceeded | Code::Cancelled));
         state.ready = code.is_none();
-        if code == Some(Code::Unavailable) {
+        if code == Some(Code::Unavailable) || (missed_deadline && !deadline_used) {
             // A proxy can keep answering on a connection pinned to a failed
             // upstream. Share one timer across slots so a fleet-wide outage
-            // doesn't cause a new connection on every retry.
+            // doesn't cause a new connection on every retry. A timeout that
+            // comes back early belongs here too: only a poll that lasted its
+            // whole deadline limits how often it can reconnect.
             let now = Instant::now();
             let delay = state.reconnect_delay;
             if now < *state.reconnect_at.get_or_insert(now + delay) {
@@ -935,7 +939,7 @@ impl WorkerTransport {
         } else {
             state.reconnect_at = None;
             state.reconnect_delay = INITIAL_POLL_RECONNECT_DELAY;
-            if !matches!(code, Some(Code::DeadlineExceeded | Code::Cancelled)) {
+            if !missed_deadline {
                 return;
             }
         }
@@ -1490,12 +1494,15 @@ impl WorkerCoordinatorClient {
         request.set_timeout(timeout);
         let channel = self.transport.snapshot().channel;
         let mut client = self.transport.engine(&channel);
+        let started = Instant::now();
         // Bound the whole RPC, including time waiting for a connection and the
         // response body. Only a successful empty response means the queue is idle.
         let result = tokio::time::timeout(timeout, client.poll_job(request))
             .await
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("poll response timed out")));
-        self.transport.observe(&channel, result.as_ref().err());
+        let deadline_used = started.elapsed() >= timeout;
+        self.transport
+            .observe(&channel, result.as_ref().err(), deadline_used);
         result
             .map(tonic::Response::into_inner)
             .map_err(|e| SdkError::Connection {
@@ -2791,16 +2798,20 @@ mod tests {
         let unavailable = Status::unavailable("no healthy upstream");
         for seconds in [3, 6, 12, 24, 30, 30] {
             let channel = client.transport.snapshot().channel;
-            client.transport.observe(&channel, Some(&unavailable));
+            client
+                .transport
+                .observe(&channel, Some(&unavailable), false);
             assert!(!other.transport.snapshot().ready);
             tokio::time::advance(Duration::from_secs(seconds - 1)).await;
-            other.transport.observe(&channel, Some(&unavailable));
+            other.transport.observe(&channel, Some(&unavailable), false);
             assert!(Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
             tokio::time::advance(Duration::from_secs(1)).await;
-            client.transport.observe(&channel, Some(&unavailable));
+            client
+                .transport
+                .observe(&channel, Some(&unavailable), false);
             let replacement = other.transport.snapshot().channel;
             assert!(!Arc::ptr_eq(&channel, &replacement));
-            other.transport.observe(&channel, None);
+            other.transport.observe(&channel, None, false);
             assert!(!client.transport.snapshot().ready);
             assert!(Arc::ptr_eq(
                 &replacement,
@@ -2809,11 +2820,13 @@ mod tests {
         }
 
         let channel = client.transport.snapshot().channel;
-        client.transport.observe(&channel, None);
+        client.transport.observe(&channel, None, false);
         assert!(other.transport.snapshot().ready);
-        other.transport.observe(&channel, Some(&unavailable));
+        other.transport.observe(&channel, Some(&unavailable), false);
         tokio::time::advance(Duration::from_secs(3)).await;
-        client.transport.observe(&channel, Some(&unavailable));
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
         assert!(!Arc::ptr_eq(&channel, &other.transport.snapshot().channel));
     }
 
@@ -2822,14 +2835,58 @@ mod tests {
         let client = coordinator_client(None);
         let channel = client.transport.snapshot().channel;
         let unavailable = Status::unavailable("coordinator is shutting down");
-        client.transport.observe(&channel, Some(&unavailable));
-        client.transport.observe(&channel, None);
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
+        client.transport.observe(&channel, None, false);
         tokio::time::advance(Duration::from_secs(10)).await;
-        client.transport.observe(&channel, Some(&unavailable));
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
         assert!(Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
         client
             .transport
-            .observe(&channel, Some(&Status::deadline_exceeded("timeout")));
+            .observe(&channel, Some(&Status::deadline_exceeded("timeout")), true);
+        assert!(!Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeouts_that_come_back_early_share_the_unavailable_backoff() {
+        for code in [Code::Cancelled, Code::DeadlineExceeded] {
+            let client = coordinator_client(None);
+            let early = Status::new(code, "upstream request timeout");
+            let mut replaced = 0;
+            // Ten slots, each polling again every 50 ms for a minute.
+            for _ in 0..60 * 20 {
+                let channel = client.transport.snapshot().channel;
+                for _ in 0..10 {
+                    client.transport.observe(&channel, Some(&early), false);
+                }
+                if !Arc::ptr_eq(&channel, &client.transport.snapshot().channel) {
+                    replaced += 1;
+                }
+                tokio::time::advance(Duration::from_millis(50)).await;
+            }
+            assert_eq!(replaced, 4, "after 3, 9, 21 and 45 seconds: {code:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_early_timeout_does_not_restart_the_unavailable_backoff() {
+        let client = coordinator_client(None);
+        let channel = client.transport.snapshot().channel;
+        let unavailable = Status::unavailable("no healthy upstream");
+        let early = Status::cancelled("upstream request timeout");
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
+        tokio::time::advance(INITIAL_POLL_RECONNECT_DELAY / 2).await;
+        client.transport.observe(&channel, Some(&early), false);
+        assert!(Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
+        tokio::time::advance(INITIAL_POLL_RECONNECT_DELAY / 2).await;
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
         assert!(!Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
     }
 
@@ -2840,19 +2897,21 @@ mod tests {
         let original = client.transport.snapshot().channel;
         client
             .transport
-            .observe(&original, Some(&Status::cancelled("Timeout expired")));
+            .observe(&original, Some(&Status::cancelled("Timeout expired")), true);
         let replacement = other.transport.snapshot().channel;
         assert!(!Arc::ptr_eq(&original, &replacement));
-        other
-            .transport
-            .observe(&original, Some(&Status::deadline_exceeded("late timeout")));
-        other.transport.observe(&original, None);
+        other.transport.observe(
+            &original,
+            Some(&Status::deadline_exceeded("late timeout")),
+            true,
+        );
+        other.transport.observe(&original, None, false);
         assert!(!client.transport.snapshot().ready);
         assert!(Arc::ptr_eq(
             &replacement,
             &client.transport.snapshot().channel
         ));
-        other.transport.observe(&replacement, None);
+        other.transport.observe(&replacement, None, false);
         assert!(client.transport.snapshot().ready);
         assert!(Arc::ptr_eq(
             &replacement,

@@ -279,7 +279,11 @@ where
                 .remote_addr()
                 .unwrap();
             if peer == *failed {
-                return Box::pin(async {
+                let is_poll = request.uri().path().ends_with("/PollJob");
+                return Box::pin(async move {
+                    if is_poll {
+                        std::future::pending::<()>().await;
+                    }
                     Ok(tonic::Status::deadline_exceeded("stalled upstream").into_http())
                 });
             }
@@ -424,8 +428,9 @@ async fn fixture_with_connection_fault(
     (fixture, worker, server)
 }
 
-// Keep the original socket open but refuse every RPC on it. A clone made
-// before polling recovers must still finish the job on the fresh connection.
+// Keep the original socket open, but never answer its poll and refuse every
+// other RPC on it. A clone made before polling recovers must still finish the
+// job on the fresh connection.
 #[tokio::test]
 async fn a_recovered_poll_moves_capacity_leases_and_completions_to_the_new_connection() {
     let (fixture, worker, server) = fixture_with_connection_fault(true).await;
@@ -438,7 +443,7 @@ async fn a_recovered_poll_moves_capacity_leases_and_completions_to_the_new_conne
         ..Default::default()
     };
     let error = poller.poll_job(request.clone()).await.unwrap_err();
-    assert!(error.to_string().contains("stalled upstream"));
+    assert!(error.to_string().contains("Timeout expired"), "{error}");
     let job = poller.poll_job(request.clone()).await.unwrap().job.unwrap();
     other
         .report_worker_capacity(ReportWorkerCapacityRequest {
