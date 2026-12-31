@@ -1586,10 +1586,12 @@ fn stamp_activation_dispatch_metadata(
         .metadata
         .entry("run_authority".to_string())
         .or_insert_with(|| request.invocation_id.clone());
+    // Always this dispatch's lease. An SDK copies this metadata onto its events,
+    // so a resumed or retried run's metadata can hold the previous lease, and the
+    // runtime refuses new steps under that one.
     request
         .metadata
-        .entry("lease_authority".to_string())
-        .or_insert_with(|| request.lease_id.clone());
+        .insert("lease_authority".to_string(), request.lease_id.clone());
     request
         .metadata
         .insert("component_name".to_string(), request.component_name.clone());
@@ -9438,10 +9440,7 @@ mod tests {
                             "run_authority".to_string(),
                             "runtime-run-authority".to_string(),
                         ),
-                        (
-                            "lease_authority".to_string(),
-                            "runtime-lease-authority".to_string(),
-                        ),
+                        ("lease_authority".to_string(), "previous-lease".to_string()),
                         (
                             "activation_artifact_sha256".to_string(),
                             "c51344c186e74ccb1ce5b5f6122362285d9dd3a4b125d442280de1dcacae8c9f"
@@ -9503,7 +9502,7 @@ mod tests {
         );
         assert_eq!(
             request.metadata.get("lease_authority").map(String::as_str),
-            Some("runtime-lease-authority")
+            Some("lease-1")
         );
         assert_eq!(
             request
