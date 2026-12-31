@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result as SdkResult, SdkError};
 
 use super::http;
+use super::key_source::{self, Route};
 
 // ============================================================================
 // Embedder Trait
@@ -149,26 +150,28 @@ impl OpenAiEmbedderConfig {
     }
 
     /// Create config from environment variables
-    /// OPENAI_API_KEY (required)
+    /// OPENAI_API_KEY (required, unless the credential broker holds the project's key)
     /// OPENAI_BASE_URL (optional)
     /// OPENAI_EMBEDDING_MODEL (optional, defaults to text-embedding-3-small)
     /// OPENAI_ORGANIZATION (optional)
     /// OPENAI_PROJECT (optional)
     pub fn from_env() -> SdkResult<Self> {
-        let api_key = env::var("OPENAI_API_KEY").map_err(|_| SdkError::Configuration {
-            message: "OPENAI_API_KEY must be set".to_string(),
-            field: Some("OPENAI_API_KEY".to_string()),
-        })?;
+        Self::from_lookup(|name| env::var(name).ok())
+    }
 
-        let mut config = Self::new(api_key);
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> SdkResult<Self> {
+        let key =
+            key_source::from_lookup(&lookup, "openai", &["OPENAI_API_KEY"], Route::OpenAiStyle)?;
+        let mut config = Self::new(key.api_key());
 
-        if let Ok(base_url) = env::var("OPENAI_BASE_URL") {
+        if let Some(base_url) = lookup("OPENAI_BASE_URL") {
             if !base_url.trim().is_empty() {
                 config.base_url = base_url;
             }
         }
+        key.apply_base_url(&mut config.base_url);
 
-        if let Ok(model_str) = env::var("OPENAI_EMBEDDING_MODEL") {
+        if let Some(model_str) = lookup("OPENAI_EMBEDDING_MODEL") {
             if let Some(model) = OpenAiEmbeddingModel::from_str(&model_str) {
                 config.model = model;
             } else {
@@ -179,13 +182,13 @@ impl OpenAiEmbedderConfig {
             }
         }
 
-        if let Ok(org) = env::var("OPENAI_ORGANIZATION") {
+        if let Some(org) = lookup("OPENAI_ORGANIZATION") {
             if !org.trim().is_empty() {
                 config.organization = Some(org);
             }
         }
 
-        if let Ok(project) = env::var("OPENAI_PROJECT") {
+        if let Some(project) = lookup("OPENAI_PROJECT") {
             if !project.trim().is_empty() {
                 config.project = Some(project);
             }
@@ -214,7 +217,7 @@ impl OpenAiEmbedder {
         Self::new(config)
     }
 
-    fn build_request_headers(&self) -> SdkResult<reqwest::header::HeaderMap> {
+    fn build_request_headers(&self, api_key: &str) -> SdkResult<reqwest::header::HeaderMap> {
         let mut headers = reqwest::header::HeaderMap::new();
 
         headers.insert(
@@ -222,7 +225,7 @@ impl OpenAiEmbedder {
             "application/json".parse().unwrap(),
         );
 
-        let auth_value = format!("Bearer {}", self.config.api_key);
+        let auth_value = format!("Bearer {api_key}");
         headers.insert(
             reqwest::header::AUTHORIZATION,
             auth_value.parse().map_err(|_| SdkError::Configuration {
@@ -322,7 +325,8 @@ impl Embedder for OpenAiEmbedder {
             encoding_format: "float".to_string(),
         };
 
-        let headers = self.build_request_headers()?;
+        let api_key = key_source::resolve(&self.config.api_key).await?;
+        let headers = self.build_request_headers(&api_key)?;
 
         tracing::debug!(
             "Sending embedding request for {} texts to {}",
@@ -456,12 +460,12 @@ impl EmbedderRegistry {
 
     /// Load providers from environment variables
     /// Currently supports:
-    /// - OpenAI (OPENAI_API_KEY)
+    /// - OpenAI (OPENAI_API_KEY, or the credential broker)
     pub fn load_from_environment(&mut self) -> SdkResult<()> {
         let mut loaded_count = 0;
 
         // OpenAI embeddings
-        if env::var("OPENAI_API_KEY").is_ok() {
+        if key_source::from_env("openai", &["OPENAI_API_KEY"], Route::OpenAiStyle).is_ok() {
             match OpenAiEmbedder::from_env() {
                 Ok(provider) => {
                     self.register_provider("openai".to_string(), Arc::new(provider));
@@ -536,6 +540,60 @@ mod tests {
         assert_eq!(config.api_key, "test-key");
         assert_eq!(config.model, OpenAiEmbeddingModel::TextEmbedding3Large);
         assert_eq!(config.organization, Some("test-org".to_string()));
+    }
+
+    fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+
+    #[test]
+    fn brokered_model_keys_give_an_embedder_that_calls_the_broker_alone() {
+        let config = OpenAiEmbedderConfig::from_lookup(env(&[
+            ("AGNT5_MODEL_KEYS", "broker"),
+            (
+                "AGNT5_CREDENTIAL_BROKER_URL",
+                "https://credentials.agnt5.test/",
+            ),
+            ("OPENAI_BASE_URL", "https://my-proxy.example/v1"),
+            ("OPENAI_EMBEDDING_MODEL", "text-embedding-3-large"),
+        ]))
+        .unwrap();
+        assert_eq!(config.api_key, key_source::BROKER_KEY);
+        assert_eq!(
+            config.base_url,
+            "https://credentials.agnt5.test/c/openai/v1"
+        );
+        assert_eq!(config.model, OpenAiEmbeddingModel::TextEmbedding3Large);
+    }
+
+    #[test]
+    fn a_key_in_the_environment_still_goes_to_its_own_base_url() {
+        let config = OpenAiEmbedderConfig::from_lookup(env(&[
+            ("OPENAI_API_KEY", "sk-own"),
+            ("OPENAI_BASE_URL", "https://my-proxy.example/v1"),
+            ("AGNT5_MODEL_KEYS", "broker"),
+            (
+                "AGNT5_CREDENTIAL_BROKER_URL",
+                "https://credentials.agnt5.test",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(config.api_key, "sk-own");
+        assert_eq!(config.base_url, "https://my-proxy.example/v1");
+    }
+
+    #[test]
+    fn no_key_and_no_broker_is_still_an_error() {
+        let err = OpenAiEmbedderConfig::from_lookup(env(&[])).unwrap_err();
+        assert!(
+            err.to_string().contains("OPENAI_API_KEY must be set"),
+            "{err}"
+        );
     }
 
     #[test]

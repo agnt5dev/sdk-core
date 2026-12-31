@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use tonic::codegen::{Body, BoxFuture, Service, StdError};
 
+const FIRST_LEASE: &str = "shutdown-test-lease";
+const SECOND_LEASE: &str = "second-test-lease";
+
 struct RuntimeFixture {
     polls: AtomicUsize,
     register_entered: Semaphore,
@@ -27,11 +30,23 @@ struct RuntimeFixture {
     runtime_capabilities: std::sync::Mutex<Vec<String>>,
     /// Metadata the first job carries beside the project and deployment.
     job_metadata: std::sync::Mutex<HashMap<String, String>>,
+    /// The first job's run and the signed lease it comes with. Leases are kept
+    /// for the whole process, so a test that sends one has a run of its own.
+    signed_run: std::sync::Mutex<(String, String)>,
     /// The session the runtime holds as current, once another slot has
     /// re-registered. CompleteJob under any other is refused, as the runtime
     /// refuses it with "worker session is not active".
     current_session: std::sync::Mutex<Option<String>>,
     acknowledged: AtomicUsize,
+    /// Hands the first job's run out again, under `SECOND_LEASE`, on the poll
+    /// after a permit is added.
+    second_grant: Semaphore,
+    second_granted: AtomicUsize,
+    /// The one lease the runtime refuses to renew.
+    refused_renewal: std::sync::Mutex<String>,
+    renewals_refused: AtomicUsize,
+    /// The lease each appended record was written under.
+    appended: std::sync::Mutex<Vec<String>>,
     /// The metadata of each dispatch the handler got.
     dispatched: std::sync::Mutex<Vec<HashMap<String, String>>>,
 }
@@ -52,9 +67,15 @@ impl RuntimeFixture {
             revoked_with_job: std::sync::Mutex::new(Vec::new()),
             runtime_capabilities: std::sync::Mutex::new(Vec::new()),
             job_metadata: std::sync::Mutex::new(HashMap::new()),
+            signed_run: std::sync::Mutex::new(("shutdown-test-run".into(), String::new())),
             dispatched: std::sync::Mutex::new(Vec::new()),
             current_session: std::sync::Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
+            second_grant: Semaphore::new(0),
+            second_granted: AtomicUsize::new(0),
+            refused_renewal: std::sync::Mutex::new(String::new()),
+            renewals_refused: AtomicUsize::new(0),
+            appended: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -87,10 +108,12 @@ impl RuntimeFixture {
                 ("deployment_id".into(), "shutdown-deployment".into()),
             ]);
             metadata.extend(self.job_metadata.lock().unwrap().clone());
+            let (run_id, run_lease) = self.signed_run.lock().unwrap().clone();
             PollJobResponse {
                 job: Some(JobAssignment {
-                    job_id: "shutdown-test-run".into(),
-                    run_id: "shutdown-test-run".into(),
+                    job_id: run_id.clone(),
+                    run_id,
+                    run_lease,
                     component_name: "drain".into(),
                     component_type: ComponentType::Function as i32,
                     lease_id: "shutdown-test-lease".into(),
@@ -104,7 +127,26 @@ impl RuntimeFixture {
                 ..Default::default()
             }
         } else {
-            std::future::pending().await
+            self.second_grant.acquire().await.unwrap().forget();
+            self.second_granted.fetch_add(1, Ordering::SeqCst);
+            PollJobResponse {
+                job: Some(JobAssignment {
+                    job_id: "shutdown-test-run".into(),
+                    run_id: "shutdown-test-run".into(),
+                    component_name: "drain".into(),
+                    component_type: ComponentType::Function as i32,
+                    lease_id: SECOND_LEASE.into(),
+                    lease_expires_at_ms: current_time_ms() + 300_000,
+                    attempt: 4,
+                    input_data: b"{}".to_vec(),
+                    metadata: HashMap::from([
+                        ("project_id".into(), "shutdown-project".into()),
+                        ("deployment_id".into(), "shutdown-deployment".into()),
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
         }
     }
 
@@ -112,7 +154,38 @@ impl RuntimeFixture {
         ReportWorkerCapacityResponse::default()
     }
 
-    async fn renew(&self, _: RenewJobLeaseRequest) -> RenewJobLeaseResponse {
+    /// Takes a batch as the runtime does: whole, or not at all when a record
+    /// in it was written under a lease that is no longer the run's.
+    async fn append_batch(
+        &self,
+        request: AppendBatchRequest,
+    ) -> std::result::Result<AppendBatchResponse, tonic::Status> {
+        let leases: Vec<_> = request
+            .records
+            .iter()
+            .map(|record| record.metadata["lease_id"].clone())
+            .collect();
+        let replaced = self.second_granted.load(Ordering::SeqCst) > 0;
+        if replaced && leases.iter().any(|lease| lease != SECOND_LEASE) {
+            return Err(tonic::Status::failed_precondition("authority_stale"));
+        }
+        let offsets: Vec<_> = (1..=leases.len() as u64).collect();
+        self.appended.lock().unwrap().extend(leases);
+        Ok(AppendBatchResponse {
+            written_count: offsets.len() as i32,
+            offsets,
+        })
+    }
+
+    async fn renew(&self, request: RenewJobLeaseRequest) -> RenewJobLeaseResponse {
+        if request.lease_id == *self.refused_renewal.lock().unwrap() {
+            self.renewals_refused.fetch_add(1, Ordering::SeqCst);
+            return RenewJobLeaseResponse {
+                renewed: false,
+                outcome: LeaseRenewalOutcome::AuthorityLost as i32,
+                ..Default::default()
+            };
+        }
         RenewJobLeaseResponse {
             renewed: true,
             lease_expires_at_ms: current_time_ms() + 300_000,
@@ -147,7 +220,7 @@ impl RuntimeFixture {
         else {
             panic!("expected dispatched pull job");
         };
-        assert_eq!(request.invocation_id, "shutdown-test-run");
+        assert_eq!(request.invocation_id, self.signed_run.lock().unwrap().0);
         assert_eq!(request.metadata["dispatch_mode"], "pull");
         self.dispatched
             .lock()
@@ -246,6 +319,30 @@ where
                         Box::pin(async move {
                             fixture
                                 .complete(request.into_inner())
+                                .await
+                                .map(tonic::Response::new)
+                        })
+                    }
+                }
+                let method = Method(self.0.clone());
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(method, request).await)
+                })
+            }
+            "/api.v1.EngineService/AppendBatch" => {
+                struct Method(Arc<RuntimeFixture>);
+                impl tonic::server::UnaryService<AppendBatchRequest> for Method {
+                    type Response = AppendBatchResponse;
+                    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                    fn call(
+                        &mut self,
+                        request: tonic::Request<AppendBatchRequest>,
+                    ) -> Self::Future {
+                        let fixture = self.0.clone();
+                        Box::pin(async move {
+                            fixture
+                                .append_batch(request.into_inner())
                                 .await
                                 .map(tonic::Response::new)
                         })
@@ -462,10 +559,9 @@ async fn pull_drain_deadline_cancels_language_work_without_completing_its_lease(
     task.await.unwrap();
     assert_eq!(cancellations.load(Ordering::SeqCst), 1);
     assert!(fixture.completions.lock().unwrap().is_empty());
-    assert!(execution_is_revoked(
-        &worker.revoked_executions,
-        "shutdown-test-run"
-    ));
+    assert!(worker
+        .attempts
+        .is_revoked("shutdown-test-run", "shutdown-test-lease"));
     assert_eq!(
         worker
             .pending_lease_ids
@@ -833,7 +929,7 @@ async fn pulled_dispatch_metadata(
         async move { fixture.handle(message).await }
     };
     let (shutdown, rx) = tokio::sync::watch::channel(false);
-    // The worker offers both; what the session negotiates is up to the
+    // The worker offers them all; what the session negotiates is up to the
     // runtime.
     let task = worker.spawn_parked_poll_task(
         flume::unbounded().0,
@@ -844,6 +940,7 @@ async fn pulled_dispatch_metadata(
         vec![
             crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string(),
             crate::client::ACTIVATION_WRITES_V1_CAPABILITY.to_string(),
+            crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY.to_string(),
         ],
         vec![],
     );
@@ -862,6 +959,57 @@ async fn pulled_dispatch_metadata(
         .unwrap();
     server.abort();
     metadata
+}
+
+#[tokio::test]
+async fn a_run_has_its_signed_lease_while_it_runs_and_its_dispatch_never_does() {
+    let (fixture, worker, server) = fixture_worker().await;
+    *fixture.signed_run.lock().unwrap() = ("signed-lease-run".into(), "signed-proof".into());
+    let handler_fixture = fixture.clone();
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let handler_seen = seen.clone();
+    let handler = move |message: RuntimeMessage, _| {
+        let fixture = handler_fixture.clone();
+        *handler_seen.lock().unwrap() = Some((
+            crate::credential_broker::run_lease("signed-lease-run"),
+            format!("{message:?}"),
+        ));
+        async move { fixture.handle(message).await }
+    };
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let task = worker.spawn_parked_poll_task(
+        flume::unbounded().0,
+        handler,
+        rx,
+        1,
+        Arc::new(AtomicUsize::new(0)),
+        vec![],
+        vec![],
+    );
+    fixture.handler_release.add_permits(1);
+    fixture.completion_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), fixture.completion_entered.acquire())
+        .await
+        .expect("the run completed")
+        .unwrap()
+        .forget();
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    let (lease, dispatch) = seen.lock().unwrap().take().expect("the handler ran");
+    assert_eq!(lease.as_deref(), Some("signed-proof"));
+    assert!(!dispatch.contains("signed-proof"), "{dispatch}");
+    let completions = format!("{:?}", fixture.completions.lock().unwrap());
+    assert!(!completions.contains("signed-proof"), "{completions}");
+    assert_eq!(
+        crate::credential_broker::run_lease("signed-lease-run"),
+        None,
+        "the lease outlived its run"
+    );
 }
 
 fn step_write_keys(metadata: &HashMap<String, String>) -> (Option<&str>, Option<&str>) {
@@ -886,6 +1034,16 @@ async fn a_pulled_fresh_run_gets_step_writes_when_the_session_negotiated_them() 
         Some("true")
     );
     assert_eq!(step_write_keys(&metadata), (Some("true"), Some("none")));
+}
+
+#[tokio::test]
+async fn a_pulled_run_records_evidence_to_get_back_only_if_the_runtime_offers_it() {
+    let durable = crate::client::DURABLE_ACTIVATION_V1_CAPABILITY;
+    let evidence = crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY;
+    let offered = pulled_dispatch_metadata(&[durable, evidence], &[]).await;
+    assert_eq!(offered.get(evidence).map(String::as_str), Some("true"));
+    let not_offered = pulled_dispatch_metadata(&[durable], &[(evidence, "true")]).await;
+    assert_eq!(not_offered.get(evidence), None);
 }
 
 #[tokio::test]
@@ -1073,4 +1231,222 @@ async fn result_survives_another_slot_refreshing_the_worker_session() {
         "the worker gave up {:?} after the refresh; it sent {sent:?}",
         started.elapsed()
     );
+}
+
+/// A run the runtime hands out again while its first attempt still runs here.
+struct Overlap {
+    fixture: Arc<RuntimeFixture>,
+    worker: Worker,
+    /// The runs the cancel hook was called with.
+    cancelled: Arc<AtomicUsize>,
+    /// Lets the first attempt's handler return.
+    first_may_end: Arc<Semaphore>,
+    first_ended: Arc<AtomicUsize>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+/// Counts the first attempt's handler as ended when it returns or is dropped.
+struct Ended(Arc<AtomicUsize>);
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+async fn acquired(permits: &Semaphore, what: &str) {
+    tokio::time::timeout(Duration::from_secs(5), permits.acquire())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        .unwrap()
+        .forget();
+}
+
+impl Overlap {
+    /// Returns once both attempts' handlers are entered. `before_second` runs
+    /// while only the first one is.
+    async fn start(hook: bool, before_second: impl FnOnce(&Worker)) -> Self {
+        let (fixture, worker, server) = fixture_worker().await;
+        *fixture.runtime_capabilities.lock().unwrap() =
+            vec![crate::client::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.into()];
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        if hook {
+            let cancelled = cancelled.clone();
+            worker.set_cancel_hook(move |_| {
+                cancelled.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let first_may_end = Arc::new(Semaphore::new(0));
+        let first_ended = Arc::new(AtomicUsize::new(0));
+        let handler = {
+            let (fixture, may_end, ended) =
+                (fixture.clone(), first_may_end.clone(), first_ended.clone());
+            move |message: RuntimeMessage, _| {
+                let (fixture, may_end, ended) = (fixture.clone(), may_end.clone(), ended.clone());
+                async move {
+                    let Some(runtime_message::MessageData::DispatchComponent(request)) =
+                        &message.message_data
+                    else {
+                        panic!("expected dispatched pull job");
+                    };
+                    if request.lease_id == FIRST_LEASE {
+                        let _ended = Ended(ended);
+                        fixture.handler_entered.add_permits(1);
+                        may_end.acquire().await.unwrap().forget();
+                        return Err(SdkError::Internal("authority_stale".into()));
+                    }
+                    fixture.handle(message).await
+                }
+            }
+        };
+        let mut settings = worker.parked_slot_settings(2, |name| {
+            (name == "AGNT5_MIN_SLOTS").then(|| "2".to_string())
+        });
+        // Renewals go out about every 100 ms.
+        settings.claim_timeout_ms = 200;
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let task = worker.spawn_parked_poll_task_with(
+            settings,
+            flume::unbounded().0,
+            handler,
+            rx,
+            Arc::new(AtomicUsize::new(0)),
+            vec![crate::client::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.into()],
+            vec![],
+        );
+        acquired(&fixture.handler_entered, "the first attempt").await;
+        before_second(&worker);
+        fixture.second_grant.add_permits(1);
+        acquired(&fixture.handler_entered, "the second attempt").await;
+        Self {
+            fixture,
+            worker,
+            cancelled,
+            first_may_end,
+            first_ended,
+            shutdown,
+            task,
+            server,
+        }
+    }
+
+    async fn first_ends(&self) {
+        self.first_may_end.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.first_ended.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first attempt did not end");
+        // Time for its slot to finish with it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// Lets the second attempt end, and returns every result sent.
+    async fn second_completes(self) -> Vec<CompleteJobRequest> {
+        self.fixture.handler_release.add_permits(1);
+        self.fixture.completion_release.add_permits(2);
+        acquired(&self.fixture.completion_entered, "the second result").await;
+        let _ = self.shutdown.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        self.server.abort();
+        let completions = self.fixture.completions.lock().unwrap().clone();
+        completions
+    }
+}
+
+fn assert_only_the_second(completions: &[CompleteJobRequest]) {
+    let sent: Vec<_> = completions
+        .iter()
+        .map(|sent| (sent.lease_id.as_str(), sent.attempt, sent.success))
+        .collect();
+    assert_eq!(sent, [(SECOND_LEASE, Some(4), true)]);
+}
+
+fn event_under(lease: &str) -> JournalEventMessage {
+    let mut event = JournalEventMessage::new(
+        "shutdown-test-run".into(),
+        "function.started".into(),
+        b"{}".to_vec(),
+    );
+    event.metadata = HashMap::from([
+        ("project_id".into(), "shutdown-project".into()),
+        ("lease_id".into(), lease.into()),
+    ]);
+    event
+}
+
+// When the first attempt ended, it took the second one's cancel token with it,
+// and the second one's result was dropped.
+#[tokio::test]
+async fn a_replaced_attempts_end_leaves_the_new_attempts_result() {
+    for hook in [false, true] {
+        let overlap = Overlap::start(hook, |_| {}).await;
+        overlap.first_ends().await;
+        assert!(overlap.worker.journal_queue.is_held("shutdown-test-run"));
+        assert_eq!(
+            overlap.worker.pending_lease_ids.lock().unwrap()["shutdown-test-run"],
+            SECOND_LEASE
+        );
+        assert_only_the_second(&overlap.second_completes().await);
+    }
+}
+
+#[tokio::test]
+async fn a_late_refusal_of_the_old_lease_leaves_the_new_attempt_running() {
+    let overlap = Overlap::start(true, |_| {}).await;
+    *overlap.fixture.refused_renewal.lock().unwrap() = FIRST_LEASE.into();
+    // Several renewal intervals.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(overlap.cancelled.load(Ordering::SeqCst), 0);
+    overlap
+        .worker
+        .flush_run_events_before_durable_write("shutdown-test-run")
+        .await
+        .expect("the new attempt still owns the run");
+    assert_only_the_second(&overlap.second_completes().await);
+}
+
+// The runtime refuses a batch whole, so one event queued under the old lease
+// failed the new attempt's next durable write.
+#[tokio::test]
+async fn events_queued_under_the_old_lease_do_not_fail_the_new_attempt() {
+    let overlap = Overlap::start(true, |worker| {
+        worker.queue_event(event_under(FIRST_LEASE)).unwrap();
+    })
+    .await;
+    overlap
+        .worker
+        .queue_event(event_under(SECOND_LEASE))
+        .unwrap();
+    overlap
+        .worker
+        .flush_run_events_before_durable_write("shutdown-test-run")
+        .await
+        .expect("the old attempt's event must not go out with the new one's");
+    assert_eq!(*overlap.fixture.appended.lock().unwrap(), [SECOND_LEASE]);
+    assert_only_the_second(&overlap.second_completes().await);
+}
+
+#[tokio::test]
+async fn a_cancelled_run_stops_whichever_attempt_holds_it() {
+    let overlap = Overlap::start(true, |_| {}).await;
+    *overlap.fixture.refused_renewal.lock().unwrap() = SECOND_LEASE.into();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while overlap.cancelled.load(Ordering::SeqCst) == 0
+            || overlap.first_ended.load(Ordering::SeqCst) == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("both attempts must stop when the run's current lease is revoked");
+    assert_eq!(overlap.cancelled.load(Ordering::SeqCst), 1);
+    overlap.fixture.handler_release.add_permits(1);
+    let _ = overlap.shutdown.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), overlap.task).await;
+    assert!(overlap.fixture.completions.lock().unwrap().is_empty());
+    overlap.server.abort();
 }

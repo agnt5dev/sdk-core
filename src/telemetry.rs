@@ -1,10 +1,12 @@
 // OpenTelemetry telemetry module with OTLP exporter for traces, logs, and metrics
 use crate::error::SdkError;
+use crate::telemetry_auth::TelemetryAuth;
 use opentelemetry::global::BoxedSpan;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
 use opentelemetry::propagation::{Extractor, TextMapCompositePropagator, TextMapPropagator};
 use opentelemetry::trace::{Span, SpanKind, Status, Tracer, TracerProvider};
 use opentelemetry::{baggage::BaggageExt, global, Context, KeyValue};
+use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
 use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter, WithExportConfig};
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider,
@@ -200,24 +202,33 @@ struct OtlpExporters {
 }
 
 fn build_otlp_exporters(otel_endpoint: &str) -> Result<OtlpExporters, SdkError> {
-    use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
-    use opentelemetry_otlp::WithTonicConfig;
-
     // The exporter's channel does not turn TLS on by itself for an https URL;
     // without a TLS config it would send plaintext gRPC to it.
     let tls = otel_endpoint
         .get(..8)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
         .then(|| ClientTlsConfig::new().with_webpki_roots());
+    otlp_exporters(otel_endpoint, tls, TelemetryAuth::new(otel_endpoint))
+}
+
+fn otlp_exporters(
+    otel_endpoint: &str,
+    tls: Option<ClientTlsConfig>,
+    auth: TelemetryAuth,
+) -> Result<OtlpExporters, SdkError> {
+    use opentelemetry_otlp::WithTonicConfig;
 
     let mut span = SpanExporter::builder()
         .with_tonic()
+        .with_interceptor(auth.clone())
         .with_endpoint(otel_endpoint);
     let mut log = LogExporter::builder()
         .with_tonic()
+        .with_interceptor(auth.clone())
         .with_endpoint(otel_endpoint);
     let mut metric = MetricExporter::builder()
         .with_tonic()
+        .with_interceptor(auth)
         .with_endpoint(otel_endpoint);
     if let Some(tls) = tls {
         span = span.with_tls_config(tls.clone());
@@ -683,17 +694,7 @@ pub fn create_tool_execution_span(
 
     // Capture tool arguments if provided (typically JSON string)
     if let Some(args) = arguments {
-        // Truncate to prevent huge span attributes
-        let truncated = if args.len() > 2000 {
-            format!(
-                "{}... [truncated {} bytes]",
-                &args[..2000],
-                args.len() - 2000
-            )
-        } else {
-            args.to_string()
-        };
-        attributes.push(KeyValue::new("gen_ai.tool.arguments", truncated));
+        attributes.push(tool_arguments_attribute(args));
     }
 
     // Tool execution is INTERNAL span kind (not CLIENT)
@@ -706,18 +707,46 @@ pub fn create_tool_execution_span(
     span
 }
 
+/// The start of `text`, at most `max_bytes` long. The limit can fall inside a
+/// character that takes several bytes, and slicing there panics, so the cut
+/// moves back to the start of that character.
+#[expect(
+    clippy::string_slice,
+    reason = "the loop stops on a character boundary"
+)]
+pub(crate) fn truncate_to_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// `text` cut to `max_bytes` for a span attribute, saying how much was removed.
+pub(crate) fn truncate_for_span(text: &str, max_bytes: usize) -> String {
+    let kept = truncate_to_bytes(text, max_bytes);
+    match text.len() - kept.len() {
+        0 => text.to_string(),
+        removed => format!("{kept}... [truncated {removed} bytes]"),
+    }
+}
+
+fn tool_arguments_attribute(args: &str) -> KeyValue {
+    KeyValue::new("gen_ai.tool.arguments", truncate_for_span(args, 2000))
+}
+
 /// Record tool execution success with result
 pub fn record_tool_success(span: &mut BoxedSpan, result: Option<&str>) {
     span.set_attribute(KeyValue::new("gen_ai.tool.status", "success"));
 
     if let Some(res) = result {
-        // Truncate result to prevent huge span attributes
-        let truncated = if res.len() > 5000 {
-            format!("{}... [truncated {} bytes]", &res[..5000], res.len() - 5000)
-        } else {
-            res.to_string()
-        };
-        span.set_attribute(KeyValue::new("gen_ai.tool.result", truncated));
+        span.set_attribute(KeyValue::new(
+            "gen_ai.tool.result",
+            truncate_for_span(res, 5000),
+        ));
     }
 
     span.set_status(Status::Ok);
@@ -1634,6 +1663,131 @@ mod tests {
         match first_byte {
             Ok(Ok(byte)) => assert_eq!(byte, 0x16, "exporter did not start a TLS handshake"),
             other => panic!("exporter never connected to the https endpoint: {other:?}"),
+        }
+    }
+
+    /// Traces, logs and metrics each reach the collector with the token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_signal_carries_the_runtime_token() {
+        use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _};
+        use opentelemetry_sdk::metrics::PeriodicReader;
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let identity = tonic::transport::Identity::from_pem(
+            certified.cert.pem(),
+            certified.signing_key.serialize_pem(),
+        );
+        let received = Arc::new(Mutex::new(BTreeMap::new()));
+        let record = received.clone();
+        let collector = tonic::transport::Server::builder()
+            .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+            .unwrap()
+            .add_routes(tonic::service::Routes::from(axum::Router::new().fallback(
+                move |request: axum::extract::Request| {
+                    let authorization = request.headers().get("authorization").cloned();
+                    record.lock().unwrap().insert(
+                        request.uri().path().to_string(),
+                        authorization.map(|value| value.to_str().unwrap().to_string()),
+                    );
+                    async { http::StatusCode::OK }
+                },
+            )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::spawn(
+            collector.serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+        );
+
+        let token = Arc::new(RwLock::new(Some("Bearer runtime".parse().unwrap())));
+        let tls = ClientTlsConfig::new().ca_certificate(
+            opentelemetry_otlp::tonic_types::transport::Certificate::from_pem(certified.cert.pem()),
+        );
+        let exporters = otlp_exporters(
+            &endpoint,
+            Some(tls),
+            TelemetryAuth::for_runtime(&endpoint, &endpoint, &token),
+        )
+        .unwrap();
+        let traces = SdkTracerProvider::builder()
+            .with_batch_exporter(exporters.span)
+            .build();
+        let logs = SdkLoggerProvider::builder()
+            .with_batch_exporter(exporters.log)
+            .build();
+        let metrics = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporters.metric).build())
+            .build();
+        traces.tracer("test").start("span").end();
+        let logger = logs.logger("test");
+        let mut log = logger.create_log_record();
+        log.set_body("log".into());
+        logger.emit(log);
+        opentelemetry::metrics::MeterProvider::meter(&metrics, "test")
+            .u64_counter("count")
+            .build()
+            .add(1, &[]);
+        tokio::task::spawn_blocking(move || {
+            let _ = traces.force_flush();
+            let _ = logs.force_flush();
+            let _ = metrics.force_flush();
+        })
+        .await
+        .unwrap();
+
+        let service = |signal: &str| {
+            format!(
+                "/opentelemetry.proto.collector.{}.v1.{signal}Service/Export",
+                signal.to_ascii_lowercase()
+            )
+        };
+        let want: BTreeMap<_, _> = ["Trace", "Logs", "Metrics"]
+            .map(|signal| (service(signal), Some("Bearer runtime".to_string())))
+            .into();
+        assert_eq!(*received.lock().unwrap(), want);
+    }
+
+    #[test]
+    fn long_tool_arguments_and_results_are_cut_on_a_whole_character() {
+        use opentelemetry_sdk::trace::InMemorySpanExporter;
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = global::BoxedTracer::new(Box::new(provider.tracer("test")));
+        for character in ["é", "日", "🙂"] {
+            for shift in 0..character.len() {
+                let text = format!("{}{}", "x".repeat(shift), character.repeat(3_000));
+                let mut span = tracer.start("tool");
+                span.set_attribute(tool_arguments_attribute(&text));
+                record_tool_success(&mut span, Some(&text));
+                drop(span);
+
+                let spans = exporter.get_finished_spans().unwrap();
+                for (key, limit) in [
+                    ("gen_ai.tool.arguments", 2000),
+                    ("gen_ai.tool.result", 5000),
+                ] {
+                    let recorded = spans[0]
+                        .attributes
+                        .iter()
+                        .find(|attribute| attribute.key.as_str() == key)
+                        .unwrap()
+                        .value
+                        .as_str()
+                        .into_owned();
+                    let (kept, removed) = recorded.split_once("... [truncated ").unwrap();
+                    assert!(text.starts_with(kept));
+                    assert!(kept.len() <= limit && kept.len() + character.len() > limit);
+                    assert_eq!(removed, format!("{} bytes]", text.len() - kept.len()));
+                }
+                exporter.reset();
+            }
         }
     }
 

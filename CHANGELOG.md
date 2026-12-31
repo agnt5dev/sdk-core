@@ -2,22 +2,65 @@
 
 ## Unreleased
 
+### Changed
+
+- **A model call's trace span no longer carries the system prompt, messages, answer or tool definitions unless you opt in.** It used to, unless `AGNT5_LLM_CAPTURE_CONTENT` was `false` or `0`. The model, token counts, cost, duration and number of tools are still recorded. Run events are unchanged, so the prompts and answers a run's page shows are too.
+- The error and the warning for a worker with no usable artifact identity name which of those it is.
+
 ### Added
 
-- A pull worker names its run when it reads saved state, as it already did when it wrote it, and `RuntimeServiceRequest` carries `run_id`. A runtime that keeps a dev session's saved state apart from production's needs this. Workers announce it as `saved_data_environment_v1`. If the worker's session has expired, the read is sent again on a new one.
-- Claude models get `reasoning_effort`, as `output_config.effort`. It was dropped before. `none` and `minimal` are sent as `low`, Claude's lowest level. Models that don't take it (Claude before Opus 4.5, Sonnet 4.6 and Haiku 5) are called without it, with one warning.
+- A language SDK can get back the evidence it recorded with a step. When the runtime answers a begin with a step's recorded result, `ActivationReplayReceipt::evidence` has the evidence sent with that result; for a step that ended in a final failure, `ActivationDecision::UnknownOutcome` has it in `evidence`. SDKs use this to bring back the workflow state a finished step set when another worker takes over the run.
+  - `WorkerConfig::activation_replay_evidence_v1` turns it on for a language SDK. It is off by default and sent only with durable steps.
+  - A dispatch has `activation_replay_evidence_v1` set to `"true"` in its metadata only when the runtime offers this. An SDK must not record such evidence without it: other runtimes store the evidence, but show it in run events. A value in a run's own metadata is removed.
+  - An SDK must also ignore `evidence` on a dispatch without it. A decision has whatever the runtime sent, also when this wasn't negotiated or is turned off.
+  - A pause that the runtime refuses for its size fails without its `workflow_state_through`, as it does without its `workflow_state`, so the failure itself fits.
+  - `AGNT5_STEP_STATE_RECOVERY=off` on a worker turns it off. A worker with workflows says once, when it starts, that step state can't come back, whether that is why or the runtime doesn't offer it.
+  - On other runtimes nothing changes: `evidence` is empty.
+- `WorkerConfig::step_scoped_questions_v1` tells the runtime that the language SDK can go on with a step that asked a person a question or waited for a signal. It is off by default and is sent only with durable steps. A language SDK that sets it must give each question its own answer when the step runs again, and must record the start of every step around the question before the run pauses. Code that builds `WorkerConfig` without `WorkerConfig::new` has to add the field.
+- Telemetry that a worker sends to AGNT5 carries the worker's runtime token, so AGNT5 can tell who sent it. The token goes only to the host of the worker's runtime endpoint, and only over TLS; a collector of your own never gets it. An `authorization` value in `OTEL_EXPORTER_OTLP_HEADERS` is kept. A worker with a credential holds its first exports for up to 3 seconds while it connects.
+- `lm::SpanContentRedactor` rewrites or drops what a model call's span records. A language SDK sets it for a run with `context.with_value(redactor)` on the request's `otel_context`.
+- A worker that its own settings keep from using the runtime's durable steps says so on every dispatch: the `durable_activation_unavailable` metadata key has the cause and the fix. A language SDK can then refuse steps and pauses, instead of running them with nothing recorded. It is set when `AGNT5_DURABLE_ACTIVATION_MODE` is `disabled`, when the configured activation artifact isn't a SHA-256 or doesn't match the deployment, and when the worker has no deployment ID. It is absent on a runtime that offers no durable steps, and a value in a run's own metadata is removed.
 
 ### Upgrade
 
+- Code that builds `WorkerConfig` without `WorkerConfig::new`, or `ActivationReplayReceipt` or `BeginActivationResponse` with every field listed, has to set the new field. Code that matches `ActivationDecision::UnknownOutcome` has to name `evidence` or end the pattern with `..`.
+- To keep prompts and answers in your own traces, set `AGNT5_LLM_CAPTURE_CONTENT=true` (or `on`, `1`, `yes`), or `AGNT5_CAPTURE_CONTENT_MODE=full`. `AGNT5_CAPTURE_CONTENT_MODE=redacted` records only what a `SpanContentRedactor` returned, so without one it records nothing. `AGNT5_CAPTURE=off` turns content off whatever else is set. Other values of these variables leave it off; `AGNT5_LLM_CAPTURE_CONTENT` used to turn it on for any value but `false` and `0`.
+
+### Fixed
+
+- Claude models get `reasoning_effort`, as `output_config.effort`. It was dropped before. `none` and `minimal` are sent as `low`, Claude's lowest level. Models that don't take it (Claude before Opus 4.5, Sonnet 4.6 and Haiku 5) are called without it, with one warning.
+- A model keeps its reasoning between the steps of a tool loop. Claude's thinking blocks and OpenAI's reasoning items come back in the first tool call's `provider_data`, and go back to the provider unchanged and in place when the caller sends that call's result. Before, they were dropped, so the model started each step without the reasoning behind its last call. The earlier reasoning counts as input tokens.
+  - OpenAI reasoning models are asked for `reasoning.encrypted_content` when the request has tools.
+  - Reasoning is left out when the reply's text or calls were changed since, when the reply used a provider-hosted tool, or when it would bring the recorded reply over 224 KiB. That counts `raw`, the provider's whole response, because an SDK may record it too.
+  - When the provider refuses the reasoning, as Claude does when earlier messages changed, the request is sent once more without it, with a warning.
+- A streamed Claude tool call has its arguments. They were always `{}`.
+- When a run's lease ends while its attempt is still running, the runtime hands the run out again, and the same worker can get it. The two attempts no longer affect each other. The old one's end could throw away the new one's result, so the run stayed unfinished until its lease ended again. A late refusal of the old lease could cancel the new attempt, and an event the old attempt left queued could fail the new one's next save. A new attempt now stops the old one, and cancelling a run still stops all of it.
+- A push worker can start new steps after a run is resumed or retried. A dispatch now always carries its own lease as `lease_authority`. When a language SDK reports that value on its events, as the TypeScript SDK does, the next dispatch could bring the previous lease back, and the runtime refused the next new step with `STALE_AUTHORITY`.
+- A model call no longer fails when a long message, system prompt or tool definition containing accents, emoji or non-Latin text is cut to fit its trace span.
+- A pull worker saves a run's state again on a new session when the runtime refuses the save because the worker's session has ended, as it already did for a read. Sessions end after an hour, so a save made while the worker replaced its session failed, and could fail the run. The save keeps its version and operation ID, so it is never applied twice.
+- A step no longer fails because the runtime was unreachable for a moment while the step's live events, such as logs and streamed output, were being sent. Sending them is retried for up to 10 seconds after a temporary failure, as saving a run's durable events already was. The runtime doesn't say how much of a broken batch it received, so the whole batch is sent again and someone watching the run live can see a line twice. The run's saved events are not affected. A refusal, such as a lease that was lost, is still returned at once.
+
+## 0.7.5 - 2026-12-28
+
+### Fixed
+
+- `OpenAiEmbedder::from_env` and `EmbedderRegistry::load_from_environment` use the credential broker when a project's model keys are kept there, as chat models do. Before, they read only `OPENAI_API_KEY`, so a worker with brokered keys had no embedder and its semantic memory was off. A key in the environment is still used first.
+
+## 0.7.4 - 2026-12-25
+
+### Added
+
+- A pull worker names its run when it reads saved state, as it already did when it wrote it, and `RuntimeServiceRequest` carries `run_id`. A runtime that keeps a dev session's saved state apart from production's needs this. Workers announce it as `saved_data_environment_v1`. If the worker's session has expired, the read is sent again on a new one.
+
+- `credential_broker::run_lease` returns the signed proof that the worker holds a run, which the credential broker needs before it uses the account of the person the run acts for. The worker keeps the newest one for each run and drops it when the run ends. It is empty for a run that acts for nobody, and from a runtime that signs none.
+
+### Upgrade
+
+- Code that builds `JobAssignment` or `RenewJobLeaseResponse` with every field listed has to set `run_lease` or end with `..Default::default()`.
 - Code that builds `GetEntityStateRequest` or `RuntimeServiceRequest` with every field listed has to set the new fields or end with `..Default::default()`.
 
 ### Fixed
 
-- A model keeps its reasoning between the steps of a tool loop. Claude's thinking blocks and OpenAI's reasoning items come back in the first tool call's `provider_data`, and go back to the provider unchanged and in place when the caller sends that call's result. Before, they were dropped, so the model started each step without the reasoning behind its last call. The earlier reasoning counts as input tokens.
-  - OpenAI reasoning models are asked for `reasoning.encrypted_content` when the request has tools.
-  - Reasoning is left out when the reply's text or calls were changed since, when the reply used a provider-hosted tool, or when it would bring the recorded reply over 224 KiB.
-  - When the provider refuses the reasoning, as Claude does when earlier messages changed, the request is sent once more without it, with a warning.
-- A streamed Claude tool call has its arguments. They were always `{}`.
 - A pull worker keeps a finished run's result when the runtime can't take it for a while, for example while a partition changes leader. It sends the same result again, up to 2 seconds apart, for as long as it holds the run's lease and for at most 5 minutes; before, it dropped the result after three tries, about 9 seconds, and the run was executed again. The result also waits that long behind the run's queued events, where it waited 5 seconds. A result refused because the lease was lost or the run already has another outcome is sent once. A stopping worker still stops within 25 seconds.
 - A pull worker registers a new session and sends a finished run's result again when the runtime answers "worker session does not own this project/deployment lease", which happens while the runtime node it registered on stops. Before, it repeated the old session and dropped the result after three tries, about 0.3 seconds. If another worker has the lease by then, the runtime refuses the second try and the worker stops.
 - A lease renewal the runtime doesn't answer is tried again after 10 seconds, and the run stops when its lease ends. Before, one unanswered call could keep the run going up to 45 seconds past that.
