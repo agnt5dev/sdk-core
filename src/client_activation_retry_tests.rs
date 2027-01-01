@@ -1,5 +1,6 @@
 //! What an activation command does while the runtime can't be reached.
 use super::*;
+use crate::pb;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -77,6 +78,43 @@ impl Service<http::Request<tonic::body::Body>> for Runtime {
                 }
                 "FailActivation" => answer!(FailActivationRequest, FailActivationResponse),
                 "SuspendActivation" => answer!(SuspendActivationRequest, SuspendActivationResponse),
+                "CommitApprovalWait" => {
+                    answer!(CommitApprovalWaitRequest, CommitApprovalWaitResponse)
+                }
+                "SetInstanceTimer" => answer!(pb::SetInstanceTimerRequest, pb::InstanceTimer),
+                "CancelInstanceTimer" => answer!(
+                    pb::CancelInstanceTimerRequest,
+                    pb::CancelInstanceTimerResponse
+                ),
+                "SetInstanceCron" => {
+                    answer!(pb::SetInstanceCronRequest, pb::SetInstanceCronResponse)
+                }
+                "CancelInstanceCron" => answer!(
+                    pb::CancelInstanceCronRequest,
+                    pb::CancelInstanceCronResponse
+                ),
+                "ListInstanceCrons" => {
+                    answer!(pb::ListInstanceCronsRequest, pb::ListInstanceCronsResponse)
+                }
+                "SendInstanceMessage" => answer!(
+                    pb::SendInstanceMessageRequest,
+                    pb::SendInstanceMessageResponse
+                ),
+                "ChangeInstanceState" => answer!(
+                    pb::ChangeInstanceStateRequest,
+                    pb::ChangeInstanceStateResponse
+                ),
+                "ReadInstanceState" => {
+                    answer!(pb::ReadInstanceStateRequest, pb::ReadInstanceStateResponse)
+                }
+                "KeepInstanceStateReads" => answer!(
+                    pb::KeepInstanceStateReadsRequest,
+                    pb::KeepInstanceStateReadsResponse
+                ),
+                "InstanceStateHistory" => answer!(
+                    pb::InstanceStateHistoryRequest,
+                    pb::InstanceStateHistoryResponse
+                ),
                 _ => Ok(tonic::Status::unimplemented("test RPC").into_http()),
             }
         })
@@ -176,9 +214,9 @@ async fn a_run_handed_to_another_worker_of_the_process_is_not_lost() {
         .unwrap();
 }
 
-fn typed(code: crate::pb::ActivationErrorCode) -> tonic::Status {
+fn typed(code: pb::ActivationErrorCode) -> tonic::Status {
     use prost::Message;
-    let detail = crate::pb::ActivationErrorDetail {
+    let detail = pb::ActivationErrorDetail {
         code: code as i32,
         ..Default::default()
     };
@@ -189,7 +227,7 @@ fn typed(code: crate::pb::ActivationErrorCode) -> tonic::Status {
 /// A new leader answers this while it can't read a record the last one wrote.
 #[tokio::test]
 async fn an_activation_command_goes_again_when_its_outcome_is_unknown() {
-    let away = typed(crate::pb::ActivationErrorCode::UnknownWriteOutcome);
+    let away = typed(pb::ActivationErrorCode::UnknownWriteOutcome);
     let (client, _) = runtime_answering(away, Duration::from_millis(700)).await;
     let (mut begin, mut complete, mut fail, mut suspend) =
         (client.clone(), client.clone(), client.clone(), client);
@@ -207,11 +245,62 @@ async fn an_activation_command_goes_again_when_its_outcome_is_unknown() {
 
 #[tokio::test]
 async fn a_decided_answer_is_final() {
-    let away = typed(crate::pb::ActivationErrorCode::PayloadConflict);
+    let away = typed(pb::ActivationErrorCode::PayloadConflict);
     let (mut client, runtime) = runtime_answering(away, Duration::from_secs(600)).await;
     client
         .complete_activation(CompleteActivationRequest::default())
         .await
         .unwrap_err();
     assert_eq!(runtime.calls(), 1);
+}
+
+#[tokio::test]
+async fn approval_waits_and_instance_requests_outlast_a_coordinator_restart() {
+    let (client, runtime) = runtime_back_after(Duration::from_secs(4)).await;
+    macro_rules! all {
+        ($($method:ident $request:ident),* $(,)?) => {{
+            let calls = ($({
+                let mut client = client.clone();
+                async move { client.$method(pb::$request::default()).await.map(|_| ()) }
+            },)*);
+            #[allow(non_snake_case)]
+            let ($($request,)*) = calls;
+            let ($($request,)*) = tokio::join!($($request),*);
+            $($request.expect(stringify!($method));)*
+        }};
+    }
+    all!(
+        commit_approval_wait CommitApprovalWaitRequest,
+        set_instance_timer SetInstanceTimerRequest,
+        cancel_instance_timer CancelInstanceTimerRequest,
+        set_instance_cron SetInstanceCronRequest,
+        cancel_instance_cron CancelInstanceCronRequest,
+        list_instance_crons ListInstanceCronsRequest,
+        send_instance_message SendInstanceMessageRequest,
+        change_instance_state ChangeInstanceStateRequest,
+        read_instance_state ReadInstanceStateRequest,
+        keep_instance_state_reads KeepInstanceStateReadsRequest,
+        instance_state_history InstanceStateHistoryRequest,
+    );
+    assert!(runtime.calls() < 160, "{} sends", runtime.calls());
+}
+
+#[tokio::test]
+async fn an_instance_request_stops_when_its_run_is_lost() {
+    let (mut client, _) = runtime_back_after(Duration::from_secs(600)).await;
+    let worker = crate::worker::worker_holding("lost-instance-run", "lease-1");
+    let request = pb::ChangeInstanceStateRequest {
+        run_id: "lost-instance-run".into(),
+        ..Default::default()
+    };
+    let call = tokio::spawn(async move { client.change_instance_state(request).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!call.is_finished());
+    worker.lose_run("lost-instance-run", "lease-1");
+    let error = tokio::time::timeout(Duration::from_secs(1), call)
+        .await
+        .expect("the request stops at once")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), crate::error::ErrorCode::StaleAuthority);
 }

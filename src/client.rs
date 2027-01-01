@@ -1719,11 +1719,12 @@ pub async fn create_ee_event_stream(
 const ENGINE_POOL_SIZE: usize = 8;
 const ENGINE_RPC_RETRY_ATTEMPTS: usize = 20;
 const ENGINE_ACTIVATION_RPC_ATTEMPTS: usize = 6;
-/// How long an activation command is sent again while the runtime can't be
-/// reached. Long enough for a coordinator restart and most leader changes. A
-/// lease lasts 60 seconds by default and half of it can be used up when it is
-/// next renewed, so this ends before a lease that can't be renewed does.
-const ENGINE_ACTIVATION_RETRY_FOR: Duration = Duration::from_secs(25);
+/// How long an activation command or an instance request is sent again while the
+/// runtime can't be reached. A leader change takes 20 to 30 seconds. This can be
+/// longer than what is left of the run's lease, which is what ends the call
+/// then: the worker gives the run up when its lease runs out, and the runtime
+/// refuses a command under a lease that is over.
+const ENGINE_ACTIVATION_RETRY_FOR: Duration = Duration::from_secs(45);
 /// The longest wait between two sends, before up to half more or less, so the
 /// runs of a worker that failed together don't come back together.
 const ENGINE_ACTIVATION_MAX_RETRY_DELAY: Duration = Duration::from_millis(1_500);
@@ -1859,7 +1860,7 @@ fn activation_retry_delay(attempt: usize) -> Duration {
         .mul_f64(rand::rng().random_range(0.5..=1.5))
 }
 
-/// Whether an activation command goes again after `delay`. Besides a runtime
+/// Whether an activation command or instance request goes again after `delay`. Besides a runtime
 /// that can't be reached, that is for one that can't tell whether the command
 /// was recorded: a repeat gets the recorded answer, or records it. The first
 /// few sends don't count against the time, because one that hangs can use it
@@ -2038,6 +2039,8 @@ impl EngineClient {
     /// - A completion or failure finds the same settlement and answers its
     ///   first receipt.
     /// - A suspension finds the same timer and keeps its first deadline.
+    /// - An approval wait is named after its requests, and a repeat answers the
+    ///   first commit, whose expiry stands.
     ///
     /// When another attempt has gone on with the step since, each of them is
     /// refused and writes nothing.
@@ -2062,15 +2065,54 @@ impl EngineClient {
             >,
         >,
     {
+        self.call_while_held(operation, run_id, request, activation_status, call)
+            .await
+    }
+
+    /// Send `request` until the runtime answers it, the run is lost or the
+    /// time is up. Only for a request whose repeat gets the first answer. That
+    /// includes the requests about a run's agent instance: each only reads, or
+    /// is named after the run and the step. `to_error` types a final refusal
+    /// from the operation's name and the runtime's status.
+    async fn call_while_held<Req, Resp, Call>(
+        &mut self,
+        operation: &'static str,
+        run_id: &str,
+        request: Req,
+        to_error: impl FnOnce(&'static str, tonic::Status) -> SdkError,
+        call: Call,
+    ) -> Result<Resp>
+    where
+        Req: Clone,
+        Call: for<'a> Fn(
+            &'a mut EngineServiceClient<AuthenticatedChannel>,
+            Req,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<tonic::Response<Resp>, tonic::Status>,
+                    > + Send
+                    + 'a,
+            >,
+        >,
+    {
         let give_up_at = tokio::time::Instant::now() + ENGINE_ACTIVATION_RETRY_FOR;
         let lost = crate::worker::run_is_lost(run_id);
         tokio::pin!(lost);
         let mut attempt = 0;
         loop {
-            let client = self.next_client().await?;
+            let send = async {
+                // A renewed certificate needs a new connection, which can fail
+                // for the same outage.
+                let client = self
+                    .next_client()
+                    .await
+                    .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
+                call(client, request.clone()).await
+            };
             let status = tokio::select! {
                 biased;
-                answer = call(client, request.clone()) => match answer {
+                answer = send => match answer {
                     Ok(response) => return Ok(response.into_inner()),
                     Err(status) => status,
                 },
@@ -2078,13 +2120,13 @@ impl EngineClient {
             };
             let delay = activation_retry_delay(attempt);
             if !should_retry_activation_status(&status, attempt, give_up_at, delay) {
-                return Err(activation_status(operation, status));
+                return Err(to_error(operation, status));
             }
             debug!(
                 attempt = attempt + 1,
                 status = %status,
                 operation,
-                "activation command hit a transient gRPC status; retrying the exact command"
+                "request hit a transient gRPC status; sending the exact request again"
             );
             attempt += 1;
             tokio::select! {
@@ -2201,8 +2243,10 @@ impl EngineClient {
         &mut self,
         request: crate::pb::SetInstanceTimerRequest,
     ) -> Result<crate::pb::InstanceTimer> {
-        self.instance_call(
+        let run_id = request.run_id.clone();
+        self.call_while_held(
             "SetInstanceTimer",
+            &run_id,
             request,
             crate::instance_timers::instance_timer_status_error,
             |client, request| Box::pin(async move { client.set_instance_timer(request).await }),
@@ -2218,8 +2262,10 @@ impl EngineClient {
         &mut self,
         request: crate::pb::CancelInstanceTimerRequest,
     ) -> Result<crate::pb::CancelInstanceTimerResponse> {
-        self.instance_call(
+        let run_id = request.run_id.clone();
+        self.call_while_held(
             "CancelInstanceTimer",
+            &run_id,
             request,
             crate::instance_timers::instance_timer_status_error,
             |client, request| Box::pin(async move { client.cancel_instance_timer(request).await }),
@@ -2235,8 +2281,10 @@ impl EngineClient {
         &mut self,
         request: crate::pb::SetInstanceCronRequest,
     ) -> Result<crate::pb::SetInstanceCronResponse> {
-        self.instance_call(
+        let run_id = request.run_id.clone();
+        self.call_while_held(
             "SetInstanceCron",
+            &run_id,
             request,
             crate::instance_crons::instance_cron_status_error,
             |client, request| Box::pin(async move { client.set_instance_cron(request).await }),
@@ -2251,8 +2299,10 @@ impl EngineClient {
         &mut self,
         request: crate::pb::CancelInstanceCronRequest,
     ) -> Result<crate::pb::CancelInstanceCronResponse> {
-        self.instance_call(
+        let run_id = request.run_id.clone();
+        self.call_while_held(
             "CancelInstanceCron",
+            &run_id,
             request,
             crate::instance_crons::instance_cron_status_error,
             |client, request| Box::pin(async move { client.cancel_instance_cron(request).await }),
@@ -2266,8 +2316,10 @@ impl EngineClient {
         &mut self,
         request: crate::pb::ListInstanceCronsRequest,
     ) -> Result<crate::pb::ListInstanceCronsResponse> {
-        self.instance_call(
+        let run_id = request.run_id.clone();
+        self.call_while_held(
             "ListInstanceCrons",
+            &run_id,
             request,
             crate::instance_crons::instance_cron_status_error,
             |client, request| Box::pin(async move { client.list_instance_crons(request).await }),
@@ -2284,8 +2336,10 @@ impl EngineClient {
         &mut self,
         request: crate::pb::SendInstanceMessageRequest,
     ) -> Result<crate::pb::SendInstanceMessageResponse> {
-        self.instance_call(
+        let run_id = request.run_id.clone();
+        self.call_while_held(
             "SendInstanceMessage",
+            &run_id,
             request,
             |_, status| crate::instance_messages::instance_message_status_error(status),
             |client, request| Box::pin(async move { client.send_instance_message(request).await }),
@@ -2304,8 +2358,9 @@ impl EngineClient {
         request: crate::pb::ChangeInstanceStateRequest,
     ) -> Result<crate::pb::ChangeInstanceStateResponse> {
         let (run_id, key) = (request.run_id.clone(), request.key.clone());
-        self.instance_call(
+        self.call_while_held(
             "ChangeInstanceState",
+            &run_id,
             request,
             |operation, status| {
                 crate::instance_state::instance_state_status_error(
@@ -2329,8 +2384,9 @@ impl EngineClient {
         request: crate::pb::ReadInstanceStateRequest,
     ) -> Result<crate::pb::ReadInstanceStateResponse> {
         let run_id = request.run_id.clone();
-        self.instance_call(
+        self.call_while_held(
             "ReadInstanceState",
+            &run_id,
             request,
             |operation, status| {
                 crate::instance_state::instance_state_status_error(operation, &run_id, None, status)
@@ -2347,8 +2403,9 @@ impl EngineClient {
         request: crate::pb::KeepInstanceStateReadsRequest,
     ) -> Result<crate::pb::KeepInstanceStateReadsResponse> {
         let run_id = request.run_id.clone();
-        self.instance_call(
+        self.call_while_held(
             "KeepInstanceStateReads",
+            &run_id,
             request,
             |operation, status| {
                 crate::instance_state::instance_state_status_error(operation, &run_id, None, status)
@@ -2366,8 +2423,9 @@ impl EngineClient {
         request: crate::pb::InstanceStateHistoryRequest,
     ) -> Result<crate::pb::InstanceStateHistoryResponse> {
         let run_id = request.run_id.clone();
-        self.instance_call(
+        self.call_while_held(
             "InstanceStateHistory",
+            &run_id,
             request,
             |operation, status| {
                 crate::instance_state::instance_state_status_error(operation, &run_id, None, status)
@@ -2375,53 +2433,6 @@ impl EngineClient {
             |client, request| Box::pin(async move { client.instance_state_history(request).await }),
         )
         .await
-    }
-
-    /// Send a request about the calling run's own agent instance, retrying
-    /// the exact request on a transient status: each RPC answers a repeated
-    /// step with its first result. `to_error` types a final refusal from the
-    /// operation's name and the runtime's status.
-    async fn instance_call<Req, Resp, Call>(
-        &mut self,
-        operation: &'static str,
-        request: Req,
-        to_error: impl FnOnce(&'static str, tonic::Status) -> SdkError,
-        call: Call,
-    ) -> Result<Resp>
-    where
-        Req: Clone,
-        Call: for<'a> Fn(
-            &'a mut EngineServiceClient<AuthenticatedChannel>,
-            Req,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = std::result::Result<tonic::Response<Resp>, tonic::Status>,
-                    > + Send
-                    + 'a,
-            >,
-        >,
-    {
-        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
-            match call(self.next_client().await?, request.clone()).await {
-                Ok(response) => return Ok(response.into_inner()),
-                Err(status)
-                    if attempt + 1 < ENGINE_ACTIVATION_RPC_ATTEMPTS
-                        && activation_status_is_temporary(&status) =>
-                {
-                    debug!(
-                        attempt = attempt + 1,
-                        status = %status,
-                        operation,
-                        "instance request hit a transient gRPC status; retrying the exact request"
-                    );
-                    sleep_engine_retry(attempt).await;
-                }
-                Err(status) => return Err(to_error(operation, status)),
-            }
-        }
-        // The last attempt never retries, so the loop returns before here.
-        unreachable!("instance request retry loop always returns")
     }
 
     /// Make the run wait for the approval requests this attempt got from
@@ -2432,41 +2443,19 @@ impl EngineClient {
         &mut self,
         request: CommitApprovalWaitRequest,
     ) -> Result<CommitApprovalWaitResponse> {
-        let mut timer = crate::core_metrics::RpcTimer::new(&request.run_id, "commit_approval_wait");
-        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
-            match self
-                .next_client()
-                .await?
-                .commit_approval_wait(request.clone())
-                .await
-            {
-                Ok(response) => {
-                    let response = response.into_inner();
-                    timer.outcome(if response.replayed {
-                        "replay"
-                    } else {
-                        "success"
-                    });
-                    return Ok(response);
-                }
-                Err(status)
-                    if attempt + 1 < ENGINE_ACTIVATION_RPC_ATTEMPTS
-                        && activation_status_is_temporary(&status) =>
-                {
-                    debug!(
-                        attempt = attempt + 1,
-                        status = %status,
-                        "CommitApprovalWait hit a transient gRPC status; retrying the exact command"
-                    );
-                    sleep_engine_retry(attempt).await;
-                }
-                Err(status) => {
-                    timer.outcome("error");
-                    return Err(activation_status("CommitApprovalWait", status));
-                }
-            }
-        }
-        unreachable!("activation retry loop always returns")
+        let run_id = request.run_id.clone();
+        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "commit_approval_wait");
+        let result: Result<CommitApprovalWaitResponse> = self
+            .activation_call("CommitApprovalWait", &run_id, request, |client, request| {
+                Box::pin(async move { client.commit_approval_wait(request).await })
+            })
+            .await;
+        timer.outcome(match &result {
+            Ok(response) if response.replayed => "replay",
+            Ok(_) => "success",
+            Err(_) => "error",
+        });
+        result
     }
 
     /// Append a single record to the engine.
