@@ -6,8 +6,8 @@
 //! here, resumed ones included, since each one is a new lease.
 use super::*;
 
-/// `disabled` turns the start off. `enabled` turned it on for trials before the
-/// capability had a name; it can't force it on a runtime that doesn't offer it.
+/// `disabled` turns the start off. Nothing forces it on a runtime that doesn't
+/// offer it.
 const RUN_STARTED_ON_RECEIPT_ENV: &str = "AGNT5_RUN_STARTED_ON_RECEIPT";
 
 /// The dispatch metadata a language SDK copies onto its own lifecycle records.
@@ -36,7 +36,6 @@ const LIFECYCLE_METADATA_KEYS: &[&str] = &[
 pub(super) enum RunStartMode {
     /// Commit only when the session negotiated the capability.
     Negotiated,
-    Enabled,
     Disabled,
 }
 
@@ -50,30 +49,20 @@ impl RunStartMode {
             .map(|value| value.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("enabled") => Self::Enabled,
             Some("disabled") => Self::Disabled,
             _ => Self::Negotiated,
         }
     }
 
-    /// The capability to offer at registration, if there is a name for it.
-    pub(super) fn advertised(self, capability: Option<&'static str>) -> Option<&'static str> {
-        capability.filter(|_| self != Self::Disabled)
+    /// The capability to offer at registration.
+    pub(super) fn advertised(self) -> Option<&'static str> {
+        (self != Self::Disabled).then_some(crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY)
     }
 
-    /// Whether to commit starts under a session. Once the capability has a
-    /// name, only its negotiation counts, so an older runtime always gets the
-    /// lifecycle it knows. Until then the switch alone decides.
-    pub(super) fn commits(
-        self,
-        capability: Option<&str>,
-        negotiated: impl Fn(&str) -> bool,
-    ) -> bool {
-        match (self, capability) {
-            (Self::Disabled, _) => false,
-            (_, Some(capability)) => negotiated(capability),
-            (mode, None) => mode == Self::Enabled,
-        }
+    /// Whether to commit starts under a session. Only its negotiation counts,
+    /// so an older runtime always gets the lifecycle it knows.
+    pub(super) fn commits(self, negotiated: impl Fn(&str) -> bool) -> bool {
+        self != Self::Disabled && negotiated(crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY)
     }
 }
 
@@ -81,10 +70,11 @@ impl RunStartMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RunStart {
     Committed,
-    /// The runtime doesn't take this record, and never said it would. The run
-    /// goes on as it does without this feature: the language SDK's own start
-    /// travels with it.
-    Unsupported,
+    /// The runtime won't take this record, for its size for example. Every
+    /// attempt would send the same one, so the run fails with the reason.
+    Refused {
+        error: String,
+    },
     /// The run is not for this worker to execute, or not any more.
     Dropped {
         reason: &'static str,
@@ -266,6 +256,56 @@ fn refusal_code(error: &SdkError) -> Option<tonic::Code> {
     }
 }
 
+/// Whether the runtime turned the record down before writing it. Any other
+/// error, a runtime that can't be reached included, can follow a write.
+fn refused_unwritten(error: &SdkError) -> bool {
+    matches!(
+        refusal_code(error),
+        Some(
+            tonic::Code::FailedPrecondition
+                | tonic::Code::PermissionDenied
+                | tonic::Code::Unauthenticated
+                | tonic::Code::ResourceExhausted
+        )
+    )
+}
+
+/// The result of a run whose start the runtime refused. It is final, because
+/// each attempt would send the same start.
+pub(super) fn refused_start_failure(
+    worker_id: &str,
+    message: &RuntimeMessage,
+    error: &str,
+) -> Option<ServiceMessage> {
+    let envelope = dispatch_response_envelope(message)?;
+    let mut metadata = envelope.metadata;
+    for (key, value) in [
+        ("error_code", "RUN_START_REFUSED"),
+        ("error_type", "RunStartRefused"),
+        ("workerless_retryable", "false"),
+    ] {
+        metadata.insert(key.to_string(), value.to_string());
+    }
+    Some(ServiceMessage {
+        worker_id: worker_id.to_string(),
+        metadata: HashMap::new(),
+        message_type: Some(crate::pb::service_message::MessageType::FunctionResponse(
+            DispatchComponentResponse {
+                invocation_id: envelope.invocation_id,
+                success: false,
+                error_message: format!(
+                    "The runtime could not save this run's start, so its code did not run: {error}"
+                ),
+                metadata,
+                event_type: "run.failed".to_string(),
+                attempt: envelope.attempt,
+                lease_id: envelope.lease_id,
+                ..Default::default()
+            },
+        )),
+    })
+}
+
 /// Move the run's time in a dispatch on by the time its start took to commit.
 /// The language SDK counts from when it receives the dispatch.
 pub(super) fn advance_run_time(message: &mut RuntimeMessage, waited: Duration) {
@@ -290,34 +330,67 @@ pub(super) struct RunStartWait<'a> {
     pub(super) granted_session: &'a str,
     pub(super) session: &'a dyn WorkerSessionSource,
     pub(super) lease: &'a StartLease,
-    /// Whether the runtime said it takes these starts.
-    pub(super) negotiated: bool,
     pub(super) is_revoked: &'a (dyn Fn() -> bool + Sync),
     pub(super) is_stopping: &'a (dyn Fn() -> bool + Sync),
     pub(super) retry: &'a RunStartRetry,
 }
 
 impl RunStartWait<'_> {
-    /// Why the run may no longer start, if it may not.
-    fn over(&self) -> Option<&'static str> {
-        if (self.is_stopping)() {
-            Some("worker_stopping")
-        } else if self.lease.ended() {
+    /// Why the run may no longer start, if it may not. A stop doesn't end the
+    /// wait while the start may be on the journal: the run would count as
+    /// started and lose a try without its code having run. The worker's drain
+    /// bounds that wait, and the run after it.
+    fn over(&self, may_have_committed: bool) -> Option<&'static str> {
+        if self.lease.ended() {
             Some("lease_ended")
         } else if (self.is_revoked)() {
             Some("cancelled_or_lease_lost")
+        } else if !may_have_committed && (self.is_stopping)() {
+            Some("worker_stopping")
         } else {
             None
         }
     }
 
-    async fn until_over(&self) -> &'static str {
+    async fn until_over(&self, tries: &RunStartTries) -> &'static str {
         loop {
-            if let Some(reason) = self.over() {
+            if let Some(reason) = self.over(tries.may_have_committed()) {
                 return reason;
             }
             tokio::time::sleep(RUN_START_CHECK_INTERVAL).await;
         }
+    }
+}
+
+/// What is known of the tries so far.
+#[derive(Default)]
+struct RunStartTries {
+    /// A try is under way, or ended without saying whether it was written.
+    may_have_committed: std::sync::atomic::AtomicBool,
+    last_error: std::sync::Mutex<Option<String>>,
+}
+
+impl RunStartTries {
+    fn may_have_committed(&self) -> bool {
+        self.may_have_committed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Returns what was known before this try, for `refused`.
+    fn sending(&self) -> bool {
+        self.may_have_committed
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The runtime turned the try down without writing it, which leaves what
+    /// was known `before` it.
+    fn refused(&self, before: bool) {
+        self.may_have_committed
+            .store(before, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn failed(&self, error: &SdkError) {
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
     }
 }
 
@@ -330,14 +403,16 @@ pub(super) async fn commit_run_start<S: RunStartSender>(
     record: Record,
     wait: &RunStartWait<'_>,
 ) -> RunStart {
-    let last_error = std::sync::Mutex::new(None);
+    let tries = RunStartTries::default();
     let start = tokio::select! {
+        // First, so a worker that is stopping already sends nothing.
+        biased;
         // Also ends a try nobody answers.
-        reason = wait.until_over() => RunStart::Dropped { reason, last_error: None },
-        start = send_until_answered(sender, record, wait, &last_error) => start,
+        reason = wait.until_over(&tries) => RunStart::Dropped { reason, last_error: None },
+        start = send_until_answered(sender, record, wait, &tries) => start,
     };
-    // The answer can arrive together with a cancel or a stop.
-    let reason = match (&start, wait.over()) {
+    // The answer can arrive together with a cancel.
+    let reason = match (&start, wait.over(true)) {
         (RunStart::Dropped { reason, .. }, _) => *reason,
         (_, Some(reason)) => reason,
         (_, None) => {
@@ -347,7 +422,10 @@ pub(super) async fn commit_run_start<S: RunStartSender>(
     };
     RunStart::Dropped {
         reason,
-        last_error: last_error.into_inner().unwrap_or_else(|e| e.into_inner()),
+        last_error: tries
+            .last_error
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner()),
     }
 }
 
@@ -355,7 +433,7 @@ async fn send_until_answered<S: RunStartSender>(
     sender: &mut S,
     mut record: Record,
     wait: &RunStartWait<'_>,
-    last_error: &std::sync::Mutex<Option<String>>,
+    tries: &RunStartTries,
 ) -> RunStart {
     let dropped = |reason| RunStart::Dropped {
         reason,
@@ -366,6 +444,10 @@ async fn send_until_answered<S: RunStartSender>(
     let mut retried_new_session = false;
     let mut warned = false;
     loop {
+        if let Some(reason) = wait.over(tries.may_have_committed()) {
+            return dropped(reason);
+        }
+        let before = tries.sending();
         record
             .metadata
             .insert("worker_session_id".to_string(), sending_session.clone());
@@ -383,9 +465,12 @@ async fn send_until_answered<S: RunStartSender>(
                 duration_ms: Some(wait.retry.attempt_timeout.as_millis() as u64),
             },
         };
-        *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
+        tries.failed(&error);
 
         let session_refused = is_worker_session_refresh_required_error(&error);
+        if session_refused || refused_unwritten(&error) {
+            tries.refused(before);
+        }
         match refusal_code(&error) {
             // The runtime reports a session it can't use as a lost lease, so
             // only a refusal of the newest session settles it.
@@ -411,18 +496,13 @@ async fn send_until_answered<S: RunStartSender>(
             }
             // Such as a token for another project. It won't pass later either.
             Some(tonic::Code::PermissionDenied) => return dropped("not_permitted"),
-            Some(
-                tonic::Code::Unimplemented | tonic::Code::InvalidArgument | tonic::Code::OutOfRange,
-            ) => {
-                if wait.negotiated {
-                    return dropped("start_not_accepted");
+            // The record itself, such as one over the journal's size limit.
+            Some(tonic::Code::InvalidArgument | tonic::Code::OutOfRange) => {
+                return RunStart::Refused {
+                    error: error.to_string(),
                 }
-                warn!(
-                    "The runtime does not take run.started on receipt; starting run_id={} without it: {error}",
-                    record.run_id
-                );
-                return RunStart::Unsupported;
             }
+            Some(tonic::Code::Unimplemented) => return dropped("start_not_accepted"),
             _ => {}
         }
         // Once per job. The last error is in the line that says it was dropped.

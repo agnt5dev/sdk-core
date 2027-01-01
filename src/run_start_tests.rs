@@ -6,14 +6,14 @@ use super::*;
 use crate::pb::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const NAME: &str = "a_name_for_tests";
+const NAME: &str = "run_started_on_receipt_v1";
 
 #[test]
-fn the_switch_reads_enabled_and_disabled_and_nothing_else() {
+fn the_switch_reads_disabled_and_nothing_else() {
     for (value, mode) in [
-        (Some("enabled"), RunStartMode::Enabled),
-        (Some(" Enabled "), RunStartMode::Enabled),
+        (Some("enabled"), RunStartMode::Negotiated),
         (Some("DISABLED"), RunStartMode::Disabled),
+        (Some(" Disabled "), RunStartMode::Disabled),
         (Some("true"), RunStartMode::Negotiated),
         (Some(""), RunStartMode::Negotiated),
         (None, RunStartMode::Negotiated),
@@ -23,32 +23,16 @@ fn the_switch_reads_enabled_and_disabled_and_nothing_else() {
 }
 
 #[test]
-fn an_unnamed_capability_is_never_advertised_and_needs_the_switch() {
-    for mode in [
-        RunStartMode::Negotiated,
-        RunStartMode::Enabled,
-        RunStartMode::Disabled,
-    ] {
-        assert_eq!(mode.advertised(None), None);
-        assert_eq!(
-            mode.commits(None, |_| panic!("nothing to negotiate")),
-            mode == RunStartMode::Enabled
-        );
-    }
-}
-
-#[test]
-fn a_named_capability_is_advertised_and_used_only_where_negotiated() {
-    for mode in [RunStartMode::Negotiated, RunStartMode::Enabled] {
-        assert_eq!(mode.advertised(Some(NAME)), Some(NAME));
-        assert!(mode.commits(Some(NAME), |capability| capability == NAME));
-        assert!(
-            !mode.commits(Some(NAME), |_| false),
-            "an older runtime keeps the lifecycle it knows"
-        );
-    }
-    assert_eq!(RunStartMode::Disabled.advertised(Some(NAME)), None);
-    assert!(!RunStartMode::Disabled.commits(Some(NAME), |_| true));
+fn the_capability_is_advertised_and_used_only_where_negotiated() {
+    let mode = RunStartMode::Negotiated;
+    assert_eq!(mode.advertised(), Some(NAME));
+    assert!(mode.commits(|capability| capability == NAME));
+    assert!(
+        !mode.commits(|_| false),
+        "an older runtime keeps the lifecycle it knows"
+    );
+    assert_eq!(RunStartMode::Disabled.advertised(), None);
+    assert!(!RunStartMode::Disabled.commits(|_| true));
 }
 
 fn dispatch(input: &[u8]) -> RuntimeMessage {
@@ -188,7 +172,6 @@ struct Start<'a> {
     then: Answer,
     session: &'a Sessions,
     lease: Arc<StartLease>,
-    negotiated: bool,
     on_send: Box<dyn Fn(usize) + Send + Sync + 'a>,
     revoked: &'a std::sync::atomic::AtomicBool,
     stopping: &'a std::sync::atomic::AtomicBool,
@@ -203,7 +186,6 @@ impl<'a> Start<'a> {
             then: Answer::Written,
             session,
             lease: StartLease::new(0, LEASE.as_millis() as i64),
-            negotiated: false,
             on_send: Box::new(|_| {}),
             revoked: &NEVER,
             stopping: &NEVER,
@@ -239,7 +221,6 @@ impl<'a> Start<'a> {
             granted_session: "session-1",
             session: self.session,
             lease: &self.lease,
-            negotiated: self.negotiated,
             is_revoked: &is_revoked,
             is_stopping: &is_stopping,
             retry: &RUN_START_RETRY,
@@ -480,29 +461,27 @@ async fn a_worker_without_permission_does_not_hold_the_slot() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_a_runtime_that_never_offered_starts_may_go_without_one() {
-    for code in [
-        tonic::Code::Unimplemented,
-        tonic::Code::InvalidArgument,
-        tonic::Code::OutOfRange,
-    ] {
-        for negotiated in [false, true] {
-            let session = Sessions::new("session-1", None);
-            let mut start = Start::new(&session, vec![Answer::Refusal(code, "no")]);
-            start.negotiated = negotiated;
-            let (start, sent) = start.commit().await;
-            if negotiated {
-                assert_eq!(reason(&start), "start_not_accepted");
-            } else {
-                assert_eq!(start, RunStart::Unsupported);
-            }
-            assert_eq!(sent.len(), 1);
-        }
+async fn a_start_the_runtime_will_never_take_is_sent_once() {
+    for code in [tonic::Code::InvalidArgument, tonic::Code::OutOfRange] {
+        let session = Sessions::new("session-1", None);
+        let refusal = Answer::Refusal(code, "the record is too large");
+        let (start, sent) = Start::new(&session, vec![refusal]).commit().await;
+        assert!(
+            matches!(&start, RunStart::Refused { error } if error.contains("too large")),
+            "{start:?}"
+        );
+        assert_eq!(sent.len(), 1);
     }
+    // Says nothing about the record, so another worker may still start the run.
+    let session = Sessions::new("session-1", None);
+    let refusal = Answer::Refusal(tonic::Code::Unimplemented, "no");
+    let (start, sent) = Start::new(&session, vec![refusal]).commit().await;
+    assert_eq!(reason(&start), "start_not_accepted");
+    assert_eq!(sent.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_cancel_or_a_stop_ends_the_wait_whatever_the_runtime_answers() {
+async fn a_cancel_ends_the_wait_whatever_the_runtime_answers() {
     for answer in [Answer::Written, Answer::Silence, NO_LEADER] {
         for stops in [false, true] {
             let session = Sessions::new("session-1", None);
@@ -510,24 +489,65 @@ async fn a_cancel_or_a_stop_ends_the_wait_whatever_the_runtime_answers() {
             let mut start = Start::new(&session, vec![]);
             start.then = answer.clone();
             start.on_send = Box::new(|_| raised.store(true, Ordering::SeqCst));
+            start.revoked = &raised;
             if stops {
                 start.stopping = &raised;
-            } else {
-                start.revoked = &raised;
             }
             let began = tokio::time::Instant::now();
             let (start, _) = start.commit().await;
-            assert_eq!(
-                reason(&start),
-                if stops {
-                    "worker_stopping"
-                } else {
-                    "cancelled_or_lease_lost"
-                }
-            );
+            assert_eq!(reason(&start), "cancelled_or_lease_lost");
             assert!(began.elapsed() < Duration::from_millis(200));
         }
     }
+}
+
+/// The worker stops while the first try is under way.
+async fn commit_while_stopping(answers: Vec<Answer>) -> (RunStart, usize) {
+    let session = Sessions::new("session-1", None);
+    let stopping = std::sync::atomic::AtomicBool::new(false);
+    let mut start = Start::new(&session, answers);
+    start.on_send = Box::new(|_| stopping.store(true, Ordering::SeqCst));
+    start.stopping = &stopping;
+    let (start, sent) = start.commit().await;
+    (start, sent.len())
+}
+
+const SLOW_DOWN: Answer = Answer::Refusal(tonic::Code::ResourceExhausted, "slow down");
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_does_not_drop_a_start_that_may_be_on_the_journal() {
+    for (answers, tries) in [
+        (vec![Answer::Written], 1),
+        // No answer, and an answer that doesn't say, can both follow a write.
+        (vec![Answer::Silence], 2),
+        (vec![NO_LEADER], 2),
+        (vec![Answer::Silence, SLOW_DOWN], 3),
+    ] {
+        assert_eq!(
+            commit_while_stopping(answers).await,
+            (RunStart::Committed, tries)
+        );
+    }
+    let (start, tries) = commit_while_stopping(vec![Answer::Silence, Answer::NotWritten]).await;
+    assert_eq!((reason(&start), tries), ("run_already_ended", 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_drops_a_start_that_is_not_on_the_journal() {
+    for refusal in [
+        SLOW_DOWN,
+        Answer::Refusal(tonic::Code::Unauthenticated, "workload token has expired"),
+        EXPIRED_SESSION,
+    ] {
+        let (start, tries) = commit_while_stopping(vec![refusal]).await;
+        assert_eq!((reason(&start), tries), ("worker_stopping", 1));
+    }
+    let session = Sessions::new("session-1", None);
+    let stopping = std::sync::atomic::AtomicBool::new(true);
+    let mut start = Start::new(&session, vec![]);
+    start.stopping = &stopping;
+    let (start, sent) = start.commit().await;
+    assert_eq!((reason(&start), sent.len()), ("worker_stopping", 0));
 }
 
 /// How the fixture's handler writes its lifecycle, one per path a language
@@ -637,9 +657,7 @@ fn pull_from(
     worker.run_start_mode = mode;
     *fixture.runtime_capabilities.lock().unwrap() = vec![
         crate::client::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string(),
-        crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY
-            .unwrap()
-            .to_string(),
+        crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY.to_string(),
     ];
     fixture.completion_release.add_permits(100);
     set_up(&fixture);
@@ -878,7 +896,7 @@ async fn a_start_needs_the_runtimes_offer() {
     for (mode, offers, commits) in [
         (RunStartMode::Negotiated, true, true),
         (RunStartMode::Negotiated, false, false),
-        (RunStartMode::Enabled, false, false),
+        (RunStartMode::parse(Some("enabled")), false, false),
         (RunStartMode::Disabled, true, false),
     ] {
         let pull = pull(mode, Lifecycle::Queued, |fixture| {
@@ -1010,7 +1028,7 @@ async fn a_lease_is_renewed_while_its_start_waits() {
 }
 
 #[tokio::test]
-async fn stopping_the_worker_ends_a_waiting_start_without_running_it() {
+async fn a_stopping_worker_runs_a_job_whose_start_was_under_way() {
     let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, hold_appends).await;
     pull.fixture
         .append_entered
@@ -1019,10 +1037,75 @@ async fn stopping_the_worker_ends_a_waiting_start_without_running_it() {
         .unwrap()
         .forget();
     let (fixture, handled) = (pull.fixture.clone(), pull.handled.clone());
-    // Waits for the slot, which nothing else would free.
+    pull.stop.send(true).unwrap();
+    fixture.append_release.add_permits(1_000);
+    pull.stop().await;
+    assert_eq!(*handled.lock().unwrap(), [FIRST]);
+    let completions = fixture.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].success);
+}
+
+#[tokio::test]
+async fn a_stopping_worker_drops_a_job_whose_start_was_refused() {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        hold_appends(fixture);
+        fixture
+            .append_answers
+            .lock()
+            .unwrap()
+            .push_back(tonic::Status::resource_exhausted("slow down"));
+    })
+    .await;
+    pull.fixture
+        .append_entered
+        .acquire()
+        .await
+        .unwrap()
+        .forget();
+    let (fixture, handled) = (pull.fixture.clone(), pull.handled.clone());
+    pull.stop.send(true).unwrap();
+    fixture.append_release.add_permits(1_000);
     pull.stop().await;
     assert!(handled.lock().unwrap().is_empty());
+    assert_eq!(fixture.appended.lock().unwrap().len(), 1);
     assert!(fixture.completions.lock().unwrap().is_empty());
+}
+
+/// Without this the run would be handed out and dropped on every attempt, with
+/// its reason only in worker logs.
+#[tokio::test]
+async fn a_refused_start_fails_the_run_with_the_reason() {
+    let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        fixture
+            .append_answers
+            .lock()
+            .unwrap()
+            .push_back(tonic::Status::invalid_argument("the record is too large"));
+    })
+    .await;
+    pull.wait_for("the next poll", |fixture| {
+        fixture.polls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert!(pull.handled().is_empty());
+    {
+        let completions = pull.fixture.completions.lock().unwrap();
+        assert_eq!(completions.len(), 1);
+        let failure = &completions[0];
+        assert!(!failure.success);
+        assert_eq!(failure.lease_id, FIRST);
+        assert_eq!(failure.error_code, "RUN_START_REFUSED");
+        assert!(
+            failure.error_message.contains("the record is too large"),
+            "{}",
+            failure.error_message
+        );
+        assert_eq!(failure.metadata["workerless_retryable"], "false");
+        assert!(failure.lifecycle_records.is_empty());
+    }
+    assert_nothing_is_left(&pull).await;
+    pull.stop().await;
 }
 
 /// Two attempts of one run can share a worker, and the newer one can run under

@@ -693,8 +693,7 @@ pub const ACTIVATION_WRITES_V1_CAPABILITY: &str = "activation_writes_v1";
 /// so a runtime that negotiated it can expect the start soon after the grant.
 /// Optional: a runtime without it gets the start with the run's result, and
 /// `AGNT5_RUN_STARTED_ON_RECEIPT=disabled` stops advertising it.
-pub(crate) const RUN_STARTED_ON_RECEIPT_CAPABILITY: Option<&str> =
-    Some("run_started_on_receipt_v1");
+pub(crate) const RUN_STARTED_ON_RECEIPT_CAPABILITY: &str = "run_started_on_receipt_v1";
 /// Dispatch metadata key saying why this worker can't use the durable steps
 /// its runtime offers, and how to fix it. A language SDK refuses steps and
 /// pauses with this text: run without a record, they would run again after a

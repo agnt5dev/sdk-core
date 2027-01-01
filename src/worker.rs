@@ -387,8 +387,9 @@ use checkpoint_writer::{CheckpointWrite, RunFlushLocks};
 #[path = "run_start.rs"]
 mod run_start;
 use run_start::{
-    advance_run_time, commit_run_start, run_started_record, RunStart, RunStartMode, RunStartWait,
-    StartLease, StartLeaseRenewal, RUN_START_RETRY, RUN_START_SLOW_AFTER,
+    advance_run_time, commit_run_start, refused_start_failure, run_started_record, RunStart,
+    RunStartMode, RunStartWait, StartLease, StartLeaseRenewal, RUN_START_RETRY,
+    RUN_START_SLOW_AFTER,
 };
 
 async fn await_checkpoint_ack<F, T>(
@@ -3966,10 +3967,9 @@ where
                     slot_idx: slot_id,
                 });
                 let (renew_stop_tx, renew_handle) = tokio::sync::oneshot::channel::<()>();
-                let start_capability = crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY;
-                let commits_start = ctx.run_start_mode.commits(start_capability, |capability| {
-                    client.negotiated_protocol_capability(capability)
-                });
+                let commits_start = ctx
+                    .run_start_mode
+                    .commits(|capability| client.negotiated_protocol_capability(capability));
                 let start_lease = StartLease::new(lease_expires_at_ms, lease_timeout_ms);
                 if !commits_start {
                     start_lease.started();
@@ -4011,7 +4011,6 @@ where
                         granted_session: &current_session_id,
                         session: session.as_ref(),
                         lease: &start_lease,
-                        negotiated: start_capability.is_some(),
                         is_revoked: &is_revoked,
                         is_stopping: &is_stopping,
                         retry: &RUN_START_RETRY,
@@ -4032,16 +4031,50 @@ where
                             committed_start =
                                 Some(ctx.journal_queue.hold_committed_start(&run_id, &lease_id));
                         }
-                        RunStart::Unsupported => {}
-                        RunStart::Dropped { reason, last_error } => {
-                            warn!(
-                                agnt5.run.id = %run_id,
-                                lease_id = %lease_id,
-                                attempt = completion_attempt,
-                                reason,
-                                last_error = last_error.as_deref().unwrap_or(""),
-                                "Dropping an assignment without running it: its run.started was not committed"
-                            );
+                        not_started => {
+                            match not_started {
+                                RunStart::Refused { error } => {
+                                    warn!(
+                                        agnt5.run.id = %run_id,
+                                        lease_id = %lease_id,
+                                        attempt = completion_attempt,
+                                        error,
+                                        "Failing a run without running it: the runtime refused its run.started"
+                                    );
+                                    if let Some(failure) = refused_start_failure(
+                                        &ctx.worker_id,
+                                        &runtime_message,
+                                        &error,
+                                    ) {
+                                        complete_or_forward_parked_response(
+                                            &mut client,
+                                            failure,
+                                            &completion_run_id,
+                                            &completion_lease_id,
+                                            completion_attempt,
+                                            &completion_metadata,
+                                            &ctx.worker_id,
+                                            session.as_ref(),
+                                            &ctx.project_id,
+                                            slot_id,
+                                            &ctx.response_tx,
+                                            &ctx.journal_queue,
+                                            &ctx.journal_flush_locks,
+                                            &ctx.attempts,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                RunStart::Dropped { reason, last_error } => warn!(
+                                    agnt5.run.id = %run_id,
+                                    lease_id = %lease_id,
+                                    attempt = completion_attempt,
+                                    reason,
+                                    last_error = last_error.as_deref().unwrap_or(""),
+                                    "Dropping an assignment without running it: its run.started was not committed"
+                                ),
+                                RunStart::Committed => {}
+                            }
                             let _ = renew_stop_tx.send(());
                             if let Some(handle) = renewal {
                                 let _ = handle.await;
@@ -7990,11 +8023,7 @@ impl Worker {
         // Offered here and not with the shared list, since only pulled jobs
         // commit their start.
         let mut supported_protocol_capabilities = supported_protocol_capabilities;
-        supported_protocol_capabilities.extend(
-            run_start_mode
-                .advertised(crate::client::RUN_STARTED_ON_RECEIPT_CAPABILITY)
-                .map(str::to_string),
-        );
+        supported_protocol_capabilities.extend(run_start_mode.advertised().map(str::to_string));
         let step_state_recovery_notice = self.step_state_recovery_notice();
         let attempts = self.attempts.clone();
         let cancel_hook = self.cancel_hook.clone();
