@@ -4,13 +4,19 @@
 
 ### Fixed
 
-- A run no longer fails when the runtime can't record a step for a while, such as when the leader of its partition changes. With step writes on, a worker gave a step up after 20 sends, about 20 seconds, and the run failed although its finished steps were recorded. The worker now sends the step again until it is recorded, with at most about 2 seconds between sends, for as long as it holds the run. After 5 minutes it gives the attempt up instead of the run.
-  - `ActivationWriteQueue::submit` answers `ErrorCode::StaleAuthority` when it gives up, and when the queue stops before the step is recorded, instead of `ErrorCode::UnknownOutcome`. End the attempt on it without recording a failure: another attempt goes on from the recorded steps. A step that wasn't recorded may run again, as after a worker crash.
+- A run no longer fails when the runtime can't record a step for a while, such as when the leader of its partition changes. With step writes on, a worker gave a step up after 20 sends, about 20 seconds, and the run failed although its finished steps were recorded. The worker now sends the step again until it is recorded, with at most about 2 seconds between sends, for as long as it holds the run. After 5 minutes it ends the attempt without reporting a failure. The attempt still counts: its lease runs out, and the run goes on if it has an attempt left and fails if it was the last.
+  - `ActivationWriteQueue::submit` answers `ErrorCode::StaleAuthority` when it gives up, and when the queue stops before the step is recorded, instead of `ErrorCode::UnknownOutcome`. End the attempt on it without recording a failure. A step that wasn't recorded may run again in the next attempt.
 - A worker sends a write again when the leader of the run's partition refused it because too few replicas were reachable ("write quorum unavailable before local append"). Before, the refusal was final: a step's record could fail the run, and the events sent with it were dropped. As with the other temporary answers, an event can then be recorded twice: the leader may have written it on an earlier try of the same call. A step's record is never recorded twice.
+- The events a run emitted before a step are sent for as long as the step is, when a binding records the step with the new `Worker::write_step`. Sending them gave up after about 19 seconds and failed the run. Both share the 5 minutes, and an attempt that lost its run gets `StaleAuthority` where it got `InternalError`.
+  - Events that could not be sent go back to the run's queue in order, also when the worker had no connection or the caller stopped waiting. They were dropped.
+  - Live-only events no longer fail a step, and hold it up by at most 250 ms.
+  - The runtime can't tell a repeated event from a new one. Events it recorded just before it stopped answering are recorded twice, as before.
+- `Worker::keep_instance_state_reads` and the other calls about a run's agent instance answer `StaleAuthority` for an attempt that lost its run, not `InternalError`.
 
 ### Added
 
-- `ActivationWriteQueue::stop_attempt` stops the writes of an attempt that lost its run. A language SDK that can't drop a waiting `submit` calls it when the lease is lost or the run is cancelled.
+- `ActivationWriteQueue::for_engine` connects with its first write, so a runtime that is away then is waited for like any other.
+- `ActivationWriteQueue::stop_attempt` stops the writes of an attempt that lost its run. A language SDK that can't drop a waiting `submit` calls it when the lease is lost or the run is cancelled. A write of the attempt that reaches the queue later stops too.
 
 ## 0.8.0 - 2027-01-01
 

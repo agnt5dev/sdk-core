@@ -21,17 +21,22 @@
 //! [`ActivationWriteQueue::stop_attempt`], or drops the submit, when the lease
 //! is lost or the run is cancelled. After [`GIVE_UP_AFTER`] the queue gives the
 //! attempt up by itself. Both answer `STALE_AUTHORITY`, on which a binding ends
-//! the attempt without a failure. The runtime then hands the run out again,
-//! and the next attempt starts from the recorded steps. A step whose write
-//! hadn't settled may be one of them, or may run again, as after a worker
-//! crash.
+//! the attempt without reporting a failure. The attempt is used up all the
+//! same: its lease runs out, and the runtime hands the run out again if it has
+//! an attempt left and fails it if it hasn't. The next attempt starts from the
+//! recorded steps. A step whose write hadn't settled may be one of them, or may
+//! run again.
 //!
-//! When the runtime doesn't
-//! serve the RPC the queue answers [`ActivationWriteReply::Unsupported`] for
-//! the rest of the worker session, and the caller records the step with the
-//! classic calls instead.
+//! The events a run emitted before a step have to be recorded before it.
+//! [`crate::worker::Worker::write_step`] sends them first, under the same rule
+//! and inside the same time.
+//!
+//! When the runtime doesn't serve the RPC the queue answers
+//! [`ActivationWriteReply::Unsupported`] for the rest of the worker session,
+//! and the caller records the step with the classic calls instead.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -60,7 +65,8 @@ pub const ACTIVATION_WRITES_ENV: &str = "AGNT5_ACTIVATION_WRITES";
 pub const META_ACTIVATIONS_RECORDED: &str = "activations_recorded";
 pub const ACTIVATIONS_RECORDED_NONE: &str = "none";
 
-/// How long a write may go unsettled before the queue gives its attempt up.
+/// How long a step may take to be recorded, the run's events before it
+/// included, before the queue gives its attempt up.
 /// A lease the partition's owner can't renew runs out well before this. A
 /// lease can also keep renewing while the writes never settle, and that
 /// attempt would otherwise hold its slot for good. Longer than any leader
@@ -144,6 +150,33 @@ impl ActivationWriteTransport for tokio::sync::Mutex<EngineClient> {
     }
 }
 
+/// The real transport, connected by its first call. A runtime that can't be
+/// reached then is an unanswered call like any other, and the write goes again.
+struct LazyEngine {
+    endpoint: String,
+    client: tokio::sync::Mutex<Option<EngineClient>>,
+}
+
+#[async_trait]
+impl ActivationWriteTransport for LazyEngine {
+    async fn write_activations(
+        &self,
+        request: WriteActivationsRequest,
+    ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+        let caller = {
+            let mut client = self.client.lock().await;
+            if client.is_none() {
+                let connected = EngineClient::connect(&self.endpoint).await;
+                *client =
+                    Some(connected.map_err(|error| tonic::Status::unavailable(error.to_string()))?);
+            }
+            let client = client.as_mut().expect("connected above");
+            client.write_activations_caller().await?
+        };
+        caller.call(request).await
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ActivationWriteQueueConfig {
     /// The most writes one call carries.
@@ -183,6 +216,9 @@ impl Default for ActivationWriteQueueConfig {
 struct Submission {
     scope: RunWriteScope,
     write: ActivationWrite,
+    /// When the run's events before this step first failed to be recorded, if
+    /// they did. The write's time counts from then.
+    unsettled_since: Option<Instant>,
     reply: oneshot::Sender<Result<ActivationWriteReply>>,
 }
 
@@ -302,6 +338,7 @@ pub struct ActivationWriteQueue {
     sender: mpsc::UnboundedSender<Submission>,
     off: SessionsOff,
     waiters: Arc<Waiters>,
+    config: ActivationWriteQueueConfig,
     /// How many times the driver went round its loop, so a test can tell a
     /// driver that waits from one that spins.
     #[cfg(test)]
@@ -312,6 +349,16 @@ impl ActivationWriteQueue {
     /// Start a queue whose driver runs on the current Tokio runtime.
     pub fn new(transport: Arc<dyn ActivationWriteTransport>) -> Self {
         Self::with_config(transport, ActivationWriteQueueConfig::default())
+    }
+
+    /// [`new`](Self::new) for the engine at `endpoint`, which the first write
+    /// connects to. Connecting follows the write's rule, so a step finished
+    /// while the runtime is away waits for it.
+    pub fn for_engine(endpoint: impl Into<String>) -> Self {
+        Self::new(Arc::new(LazyEngine {
+            endpoint: endpoint.into(),
+            client: Default::default(),
+        }))
     }
 
     pub(crate) fn with_config(
@@ -325,7 +372,7 @@ impl ActivationWriteQueue {
         tokio::spawn(
             Driver {
                 transport,
-                config,
+                config: config.clone(),
                 receiver: Some(receiver),
                 off: off.clone(),
                 runs: Vec::new(),
@@ -339,6 +386,7 @@ impl ActivationWriteQueue {
             sender,
             off,
             waiters: Arc::default(),
+            config,
             #[cfg(test)]
             turns,
         }
@@ -368,13 +416,29 @@ impl ActivationWriteQueue {
     ///
     /// A write that hasn't settled goes again for as long as the attempt holds
     /// the run, up to [`GIVE_UP_AFTER`]. `STALE_AUTHORITY` means this attempt
-    /// is over and another one goes on with the run: end it without recording
-    /// a failure.
+    /// is over: end it without recording a failure.
     pub async fn submit(
         &self,
         scope: RunWriteScope,
         write: ActivationWrite,
     ) -> Result<ActivationWriteReply> {
+        self.submit_after(scope, write, || async { Ok(()) }).await
+    }
+
+    /// [`submit`](Self::submit) after `flush` recorded what has to be in the
+    /// run's journal before the step. A flush that failed for the moment is
+    /// called again under the write's rule, and its time counts towards the
+    /// write's. Any other error of it is returned.
+    pub(crate) async fn submit_after<Flush, Flushed>(
+        &self,
+        scope: RunWriteScope,
+        write: ActivationWrite,
+        flush: Flush,
+    ) -> Result<ActivationWriteReply>
+    where
+        Flush: FnMut() -> Flushed,
+        Flushed: Future<Output = Result<()>>,
+    {
         if let Some(message) = writes_off_for(&self.off, &scope.worker_session_id) {
             return Ok(ActivationWriteReply::Unsupported {
                 message,
@@ -384,14 +448,30 @@ impl ActivationWriteQueue {
         let run_id = scope.run_id.clone();
         let step = stable_key(&write).to_string();
         let attempt = write.attempt;
+        let stopped_waiting = |maybe_written: bool| {
+            attempt_over(
+                format!(
+                    "this worker no longer holds run `{run_id}`, so step `{step}` stopped \
+                     waiting to be recorded; it may have been written: {}",
+                    if maybe_written { "yes" } else { "no" },
+                ),
+                attempt,
+            )
+        };
+        let (_waiting, mut stopped) = self.waiters.enter(&scope);
+        let unsettled_since = tokio::select! {
+            biased;
+            Ok(()) = &mut stopped => return Err(stopped_waiting(false)),
+            flushed = flush_first(&self.config, &run_id, &step, attempt, flush) => flushed?,
+        };
         let (reply, answer) = oneshot::channel();
-        let (_waiting, stopped) = self.waiters.enter(&scope);
         // Not taken: nothing was sent. Taken and then dropped unanswered: the
         // driver stopped, possibly after a call carried the write.
         self.sender
             .send(Submission {
                 scope,
                 write,
+                unsettled_since,
                 reply,
             })
             .map_err(|_| closed(&run_id, &step, attempt, false))?;
@@ -400,19 +480,64 @@ impl ActivationWriteQueue {
         tokio::select! {
             biased;
             answer = answer => answer.map_err(|_| closed(&run_id, &step, attempt, true))?,
-            Ok(()) = stopped => Err(attempt_over(
-                format!(
-                    "this worker no longer holds run `{run_id}`, so step `{step}` stopped \
-                     waiting to be recorded; it may have been written: yes"
-                ),
-                attempt,
-            )),
+            Ok(()) = stopped => Err(stopped_waiting(true)),
         }
     }
 }
 
-/// The attempt can't go on, but the run can: `STALE_AUTHORITY` is what every
-/// binding already ends an attempt on without failing its run.
+/// Call `flush` until it succeeds. Returns when the time the write has left
+/// started to count, or `None` when the first call succeeded.
+async fn flush_first<Flush, Flushed>(
+    config: &ActivationWriteQueueConfig,
+    run_id: &str,
+    step: &str,
+    attempt: u32,
+    mut flush: Flush,
+) -> Result<Option<Instant>>
+where
+    Flush: FnMut() -> Flushed,
+    Flushed: Future<Output = Result<()>>,
+{
+    let started = Instant::now();
+    let give_up_at = started + config.give_up_after;
+    let mut calls = 0;
+    let mut last_cause = "no answer".to_string();
+    loop {
+        match tokio::time::timeout_at(give_up_at, flush()).await {
+            Ok(Ok(())) => return Ok((calls > 0).then_some(started)),
+            Ok(Err(error)) if crate::worker::journal_append_error_is_retryable(&error) => {
+                last_cause = error.to_string();
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {}
+        }
+        calls += 1;
+        let again_at = Instant::now() + resend_wait(config, calls);
+        if again_at >= give_up_at {
+            warn!(
+                run_id,
+                stable_key = step,
+                calls,
+                last_cause,
+                "the events before a step were never recorded; this attempt ends without reporting a failure"
+            );
+            return Err(attempt_over(
+                format!(
+                    "the events run `{run_id}` emitted before step `{step}` could not be \
+                     recorded within {} s (last cause: {last_cause}), so this attempt ends; \
+                     the step may have been written: no",
+                    config.give_up_after.as_secs(),
+                ),
+                attempt,
+            ));
+        }
+        tokio::time::sleep_until(again_at).await;
+    }
+}
+
+/// The attempt can't go on, and that says nothing about the run:
+/// `STALE_AUTHORITY` is what every binding already ends an attempt on without
+/// reporting a failure.
 fn attempt_over(message: String, attempt: u32) -> SdkError {
     SdkError::Activation {
         message,
@@ -427,7 +552,7 @@ fn gave_up(scope: &RunWriteScope, pending: &Pending, after: Duration) -> SdkErro
     attempt_over(
         format!(
             "WriteActivations did not settle step `{}` of run `{}` within {} s and {} sends \
-             (last cause: {}), so this attempt ends and another one goes on with the run; \
+             (last cause: {}), so this attempt ends; \
              it may have been written: {}",
             stable_key(&pending.write),
             scope.run_id,
@@ -462,7 +587,8 @@ struct Pending {
     reply: oneshot::Sender<Result<ActivationWriteReply>>,
     /// Calls this write has been in.
     sent: u32,
-    /// When the first of them ended without settling it.
+    /// When the first of them ended without settling it, or earlier, when the
+    /// events before it first failed to be recorded.
     unsettled_since: Option<Instant>,
     /// A call may have written it: the runtime answered `RETRY`, or the call
     /// got no answer. Its caller is told so if it has to fall back to the
@@ -607,7 +733,7 @@ impl Driver {
             write: submission.write,
             reply: submission.reply,
             sent: 0,
-            unsettled_since: None,
+            unsettled_since: submission.unsettled_since,
             maybe_written: false,
             last_cause: String::new(),
         };
@@ -796,7 +922,7 @@ impl Driver {
                     stable_key = stable_key(&pending.write),
                     sends = pending.sent,
                     last_cause = pending.last_cause,
-                    "a step write never settled; this attempt ends without failing the run"
+                    "a step write never settled; this attempt ends without reporting a failure"
                 );
                 let _ = pending.reply.send(Err(error));
             } else {
@@ -2010,6 +2136,13 @@ mod tests {
 
     /// Stopped while its write is in a call: the caller is told at once, and
     /// whatever the call answers, the write doesn't go again.
+    fn connection_lost() -> SdkError {
+        crate::client::engine_append_status_error(
+            "Engine AppendBatch",
+            tonic::Status::unavailable("no healthy upstream"),
+        )
+    }
+
     fn is_over(error: &SdkError) -> bool {
         matches!(
             error,
@@ -2036,6 +2169,120 @@ mod tests {
         };
         queue.submit(next, step("a")).await.unwrap();
         queue.submit(scope("run-b"), step("a")).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_goes_again_until_it_succeeds_and_then_the_step_is_sent() {
+        let transport = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let started = Instant::now();
+        let flushes = AtomicU64::new(0);
+        queue
+            .submit_after(scope("run-a"), step("a"), || {
+                flushes.fetch_add(1, Ordering::Relaxed);
+                assert!(transport.calls().is_empty(), "the events go first");
+                async {
+                    if started.elapsed() < Duration::from_secs(60) {
+                        return Err(connection_lost());
+                    }
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert!(flushes.load(Ordering::Relaxed) > 20);
+        assert_eq!(transport.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_and_its_write_share_one_limit() {
+        let transport = FakeTransport::new(|_, _| Err(tonic::Status::unavailable("away")));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let started = Instant::now();
+        let error = queue
+            .submit_after(scope("run-a"), step("a"), || async {
+                if started.elapsed() < Duration::from_secs(200) {
+                    return Err(connection_lost());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(!transport.calls().is_empty());
+        let took = started.elapsed();
+        assert!(
+            took >= GIVE_UP_AFTER && took < GIVE_UP_AFTER + Duration::from_secs(5),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_that_never_succeeds_or_never_answers_ends_the_attempt() {
+        for hangs in [false, true] {
+            let transport = FakeTransport::new(|_, request| Ok(written(request)));
+            let queue = ActivationWriteQueue::new(transport.clone());
+            let started = Instant::now();
+            let error = queue
+                .submit_after(scope("run-a"), step("a"), || async move {
+                    if hangs {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(connection_lost())
+                })
+                .await
+                .unwrap_err();
+            assert!(is_over(&error), "{error}");
+            assert!(error.to_string().contains("step `a`"), "{error}");
+            assert!(started.elapsed() <= GIVE_UP_AFTER);
+            assert!(transport.calls().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_an_attempt_stops_its_flush() {
+        let transport = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let waiting = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                queue
+                    .submit_after(scope("run-a"), step("a"), std::future::pending)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        queue.stop_attempt("run-a", b"lease-1");
+        let error = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the flush stops at once")
+            .unwrap()
+            .unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(error.to_string().contains("may have been written: no"));
+        assert!(transport.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flush_the_runtime_refused_is_not_called_again() {
+        let transport = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let flushes = AtomicU64::new(0);
+        let error = queue
+            .submit_after(scope("run-a"), step("a"), || {
+                flushes.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Err(crate::client::engine_append_status_error(
+                        "Engine AppendBatch",
+                        tonic::Status::invalid_argument("bad event"),
+                    ))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SdkError::Rejected { .. }), "{error}");
+        assert_eq!(flushes.load(Ordering::Relaxed), 1);
+        assert!(transport.calls().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,8 +1,10 @@
+use crate::activation_writes::{ActivationWriteQueue, ActivationWriteReply, RunWriteScope};
 use crate::client::{self, EngineClient, WorkerCoordinatorClient};
 use crate::error::{Result, SdkError};
 use crate::journal_queue::{
     FlushPacer, JournalEventMessage, JournalEventQueue, JournalQueueConfig,
 };
+use crate::pb::ActivationWrite;
 use crate::pb::{
     execution_engine_service_client::ExecutionEngineServiceClient, runtime_message,
     runtime_service_request, runtime_service_response, service_message, CompleteJobRequest,
@@ -479,7 +481,7 @@ fn retryable_uncommitted_records_in_reverse<T>(
     }
 }
 
-fn journal_append_error_is_retryable(error: &SdkError) -> bool {
+pub(crate) fn journal_append_error_is_retryable(error: &SdkError) -> bool {
     if let SdkError::Connection {
         source: Some(source),
         ..
@@ -1043,6 +1045,8 @@ pub struct Worker {
     /// Serializes queue flushes and checkpoints within each run. Unrelated
     /// runs can persist checkpoints concurrently.
     journal_flush_locks: RunFlushLocks,
+    /// Keeps a run's live-only events in order when a step didn't wait for them.
+    live_event_order: RunFlushLocks,
     /// Pull-slot phase state shared with language event emitters. Ramping is
     /// triggered only after `run.started`, preventing a blocked language event
     /// loop from claiming the worker's full concurrency budget.
@@ -2461,6 +2465,57 @@ fn lease_in(metadata: &HashMap<String, String>) -> &str {
 fn event_is_from_replaced_attempt(attempts: &RunAttempts, event: &JournalEventMessage) -> bool {
     let run_id = event.run_id.split(':').next().unwrap_or(&event.run_id);
     attempts.is_replaced(run_id, lease_in(&event.metadata))
+}
+
+/// How long a step waits for the live-only events before it. Long enough for a
+/// healthy runtime to take them first, so a viewer sees them in order.
+const LIVE_EVENTS_MAY_HOLD_A_STEP_FOR: Duration = Duration::from_millis(250);
+
+/// What a flush does about events that only someone watching the run sees.
+#[derive(Clone, Copy)]
+enum LiveEvents {
+    /// Wait until the runtime took them, and fail if it doesn't.
+    Acknowledged,
+    /// Never fail, and wait only for a moment.
+    BestEffort,
+}
+
+/// Events taken off the queue to be sent. Those still here when this is dropped
+/// go back to the front in order, so neither a failed send nor a caller that
+/// stopped waiting for it loses them.
+struct TakenEvents<'a> {
+    queue: &'a JournalEventQueue,
+    events: Vec<JournalEventMessage>,
+}
+
+impl Drop for TakenEvents<'_> {
+    fn drop(&mut self) {
+        for event in self.events.drain(..).rev() {
+            self.queue.push_front(event).ok();
+        }
+    }
+}
+
+/// The error for an attempt that no longer holds its run. Every language SDK
+/// ends the attempt on it without reporting a failure.
+fn lost_authority(message: String) -> SdkError {
+    SdkError::Activation {
+        message,
+        code: crate::error::ErrorCode::StaleAuthority,
+        activation_id: None,
+        attempt: None,
+    }
+}
+
+/// Whether the runtime refused a run's events because the attempt that sent
+/// them no longer holds the run, and not for what is in them.
+fn append_refused_for_lost_authority(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Rejected { status, .. }
+            if status.code() == tonic::Code::FailedPrecondition
+                && status.message().contains("worker lifecycle mutation rejected")
+    )
 }
 
 /// Drain a run's queued events, less those an attempt before the current one
@@ -4323,6 +4378,7 @@ impl Worker {
             dispatch_tx: Arc::new(std::sync::Mutex::new(None)),
             engine_client: Arc::new(TokioMutex::new(None)),
             journal_flush_locks: RunFlushLocks::default(),
+            live_event_order: RunFlushLocks::default(),
             slot_phases: WorkerSlotPhases::default(),
             step_state_recovery_told: Arc::default(),
         }
@@ -4362,15 +4418,57 @@ impl Worker {
     /// must drain and acknowledge the held prefix first while retaining the
     /// hold for any later lifecycle records.
     pub async fn flush_run_events_before_durable_write(&self, run_id: &str) -> Result<()> {
+        self.flush_run_events(run_id, "", LiveEvents::Acknowledged)
+            .await
+    }
+
+    /// Record one step with a step write, after the events its run emitted
+    /// before it.
+    ///
+    /// The events are sent again after a temporary failure as the write itself
+    /// is: for as long as the attempt holds the run, up to
+    /// [`GIVE_UP_AFTER`](crate::activation_writes::GIVE_UP_AFTER) for both
+    /// together, and [`ActivationWriteQueue::stop_attempt`] stops them too. An
+    /// attempt that lost the run gets `STALE_AUTHORITY`. Dropping the future
+    /// puts events that weren't recorded back in the run's queue.
+    ///
+    /// The runtime doesn't tell a repeated event from a new one. Events whose
+    /// batch was recorded but whose answer was lost, as when a leader stops
+    /// between the two, are recorded twice.
+    ///
+    /// Live-only events never fail the step, and hold it up only for a moment.
+    pub async fn write_step(
+        &self,
+        queue: &ActivationWriteQueue,
+        scope: RunWriteScope,
+        write: ActivationWrite,
+    ) -> Result<ActivationWriteReply> {
+        let run_id = scope.run_id.clone();
+        let lease = String::from_utf8_lossy(&scope.lease_authority).into_owned();
+        queue
+            .submit_after(scope, write, || {
+                self.flush_run_events(&run_id, &lease, LiveEvents::BestEffort)
+            })
+            .await
+    }
+
+    /// Send the queued events of `run_id` for the attempt holding `lease`, and
+    /// wait until the durable ones are recorded. Events that weren't go back to
+    /// the front of the queue in order, also when the caller stops waiting. A
+    /// batch the runtime refused for good is dropped.
+    async fn flush_run_events(&self, run_id: &str, lease: &str, live: LiveEvents) -> Result<()> {
         let _flush_guard = self.journal_flush_locks.lock_run(run_id).await;
         let authority_run_id = run_id.split(':').next().unwrap_or(run_id);
-        if self.attempts.is_revoked(authority_run_id, "") {
-            return Err(SdkError::Internal(format!(
+        if self.attempts.is_revoked(authority_run_id, lease) {
+            return Err(lost_authority(format!(
                 "execution authority was revoked for run_id={authority_run_id}"
             )));
         }
-        let pending = drain_current_run_events(&self.journal_queue, &self.attempts, run_id);
-        if pending.is_empty() {
+        let mut taken = TakenEvents {
+            queue: &self.journal_queue,
+            events: drain_current_run_events(&self.journal_queue, &self.attempts, run_id),
+        };
+        if taken.events.is_empty() {
             return Ok(());
         }
 
@@ -4380,12 +4478,14 @@ impl Worker {
             ));
         };
         let worker_metadata = self.effective_metadata();
-        let project_id = pending
+        let project_id = taken
+            .events
             .iter()
             .find_map(|event| self.routing_value_for_metadata("project_id", &event.metadata))
             .or_else(|| canonical_project_id_from_metadata(&worker_metadata))
             .unwrap_or_default();
-        let transient: Vec<EventStreamMessage> = pending
+        let transient: Vec<EventStreamMessage> = taken
+            .events
             .iter()
             .filter(|event| event.is_sse_only)
             .map(|event| EventStreamMessage {
@@ -4401,7 +4501,8 @@ impl Worker {
                 worker_id: self.config.worker_id.clone(),
             })
             .collect();
-        let durable_records = pending
+        let durable_records = taken
+            .events
             .iter()
             .filter(|event| !event.is_sse_only)
             .map(|event| {
@@ -4420,33 +4521,69 @@ impl Worker {
             .collect::<Vec<_>>();
 
         if !transient.is_empty() {
-            if let Err(error) = engine.stream_events(transient).await {
-                for event in pending.into_iter().rev() {
-                    self.journal_queue.push_front(event).ok();
-                }
-                self.journal_queue.record_error();
-                *self.engine_client.lock().await = None;
-                return Err(error);
-            }
-        }
-        if !durable_records.is_empty() {
-            if let Err(error) = engine.append_batch(durable_records).await {
-                if journal_append_error_is_retryable(&error) {
-                    for event in pending.into_iter().rev().filter(|event| !event.is_sse_only) {
-                        self.journal_queue.push_front(event).ok();
+            match live {
+                LiveEvents::Acknowledged => {
+                    if let Err(error) = engine.stream_events(transient).await {
+                        self.journal_queue.record_error();
+                        *self.engine_client.lock().await = None;
+                        return Err(error);
                     }
                 }
+                LiveEvents::BestEffort => {
+                    self.send_live_events_beside_a_step(engine.clone(), run_id, transient)
+                        .await;
+                }
+            }
+            taken.events.retain(|event| !event.is_sse_only);
+        }
+        let flushed = durable_records.len();
+        if !durable_records.is_empty() {
+            if let Err(error) = engine.append_batch(durable_records).await {
                 self.journal_queue.record_error();
                 *self.engine_client.lock().await = None;
-                return Err(error);
+                if journal_append_error_is_retryable(&error) {
+                    return Err(error);
+                }
+                taken.events.clear();
+                return Err(if append_refused_for_lost_authority(&error) {
+                    lost_authority(error.to_string())
+                } else {
+                    error
+                });
             }
         }
+        taken.events.clear();
         debug!(
             "Flushed {} queued events before durable write for run_id={}",
-            pending.len(),
-            run_id
+            flushed, run_id
         );
         Ok(())
+    }
+
+    /// Send live-only events ahead of a step, and wait only a moment for them.
+    /// What takes longer goes on by itself, in order with the run's next ones,
+    /// and is dropped if the runtime doesn't take it.
+    async fn send_live_events_beside_a_step(
+        &self,
+        mut engine: EngineClient,
+        run_id: &str,
+        events: Vec<EventStreamMessage>,
+    ) {
+        let order = self.live_event_order.clone();
+        let queue = self.journal_queue.clone();
+        let run_id = run_id.to_string();
+        let sending = tokio::spawn(async move {
+            let _order = order.lock_run(&run_id).await;
+            let count = events.len();
+            if let Err(error) = engine.stream_events(events).await {
+                queue.record_error();
+                warn!(
+                    run_id,
+                    count, "live events before a step were not delivered: {error}"
+                );
+            }
+        });
+        let _ = tokio::time::timeout(LIVE_EVENTS_MAY_HOLD_A_STEP_FOR, sending).await;
     }
 
     /// Set components for the worker.
@@ -4741,7 +4878,7 @@ impl Worker {
             .attempts
             .is_revoked(authority_run_id, lease_in(&metadata))
         {
-            return Err(SdkError::Internal(format!(
+            return Err(lost_authority(format!(
                 "execution authority was revoked for run_id={authority_run_id}"
             )));
         }
@@ -4991,8 +5128,8 @@ impl Worker {
     ///   unavailable after the worker's own retries.
     ///
     /// Before anything is sent, [`SdkError::Unavailable`] when the worker has
-    /// no Engine client, and [`SdkError::Internal`] when the run's execution
-    /// authority was revoked on this worker.
+    /// no Engine client, and [`SdkError::Activation`] with `StaleAuthority`
+    /// when the run's execution authority was revoked on this worker.
     pub async fn change_instance_state(
         &self,
         run_id: String,
@@ -5025,8 +5162,8 @@ impl Worker {
     ///   unavailable after the worker's own retries.
     ///
     /// Before anything is sent, [`SdkError::Unavailable`] when the worker has
-    /// no Engine client, and [`SdkError::Internal`] when the run's execution
-    /// authority was revoked on this worker.
+    /// no Engine client, and [`SdkError::Activation`] with `StaleAuthority`
+    /// when the run's execution authority was revoked on this worker.
     pub async fn read_instance_state(
         &self,
         run_id: String,
@@ -5060,8 +5197,8 @@ impl Worker {
     ///   unavailable after the worker's own retries.
     ///
     /// Before anything is sent, [`SdkError::Unavailable`] when the worker has
-    /// no Engine client, and [`SdkError::Internal`] when the run's execution
-    /// authority was revoked on this worker.
+    /// no Engine client, and [`SdkError::Activation`] with `StaleAuthority`
+    /// when the run's execution authority was revoked on this worker.
     pub async fn keep_instance_state_reads(
         &self,
         run_id: String,
@@ -5093,8 +5230,8 @@ impl Worker {
     ///   unavailable after the worker's own retries.
     ///
     /// Before anything is sent, [`SdkError::Unavailable`] when the worker has
-    /// no Engine client, and [`SdkError::Internal`] when the run's execution
-    /// authority was revoked on this worker.
+    /// no Engine client, and [`SdkError::Activation`] with `StaleAuthority`
+    /// when the run's execution authority was revoked on this worker.
     pub async fn instance_state_history(
         &self,
         run_id: String,

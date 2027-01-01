@@ -125,6 +125,18 @@ async fn gated_worker() -> (
     Arc<std::sync::Mutex<Vec<Record>>>,
     tokio::task::JoinHandle<()>,
 ) {
+    gated_worker_from(None).await
+}
+
+/// With `away`, nothing listens at the worker's endpoint until then.
+async fn gated_worker_from(
+    away: Option<Duration>,
+) -> (
+    Worker,
+    tokio::sync::mpsc::UnboundedReceiver<PendingAppend>,
+    Arc<std::sync::Mutex<Vec<Record>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (calls, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -133,10 +145,19 @@ async fn gated_worker() -> (
         calls,
         persisted: persisted.clone(),
     };
-    let incoming = async_stream::stream! {
-        loop { yield listener.accept().await.map(|(socket, _)| socket); }
-    };
+    let address = listener.local_addr().unwrap();
+    let listener = away.is_none().then_some(listener);
     let server = tokio::spawn(async move {
+        let listener = match listener {
+            Some(listener) => listener,
+            None => {
+                tokio::time::sleep(away.unwrap_or_default()).await;
+                tokio::net::TcpListener::bind(address).await.unwrap()
+            }
+        };
+        let incoming = async_stream::stream! {
+            loop { yield listener.accept().await.map(|(socket, _)| socket); }
+        };
         tonic::transport::Server::builder()
             .add_service(engine)
             .serve_with_incoming(incoming)
@@ -1199,4 +1220,235 @@ async fn lifecycle_checkpoints_use_current_engine_when_endpoint_is_derived() {
     assert!(records
         .iter()
         .all(|record| record.run_id == "run" && record.project_id == "project"));
+}
+
+/// Takes every step write, and keeps how many events were recorded before it.
+struct StepWrites {
+    persisted: Arc<std::sync::Mutex<Vec<Record>>>,
+    events_before: std::sync::Mutex<Vec<usize>>,
+}
+
+#[async_trait::async_trait]
+impl crate::activation_writes::ActivationWriteTransport for StepWrites {
+    async fn write_activations(
+        &self,
+        request: crate::pb::WriteActivationsRequest,
+    ) -> std::result::Result<crate::pb::WriteActivationsResponse, tonic::Status> {
+        let recorded = self.persisted.lock().unwrap().len();
+        self.events_before.lock().unwrap().push(recorded);
+        let written = crate::pb::ActivationWriteResult {
+            outcome: crate::pb::ActivationWriteOutcome::Written as i32,
+            ..Default::default()
+        };
+        Ok(crate::pb::WriteActivationsResponse {
+            runs: request
+                .runs
+                .iter()
+                .map(|run| crate::pb::RunActivationWriteResults {
+                    run_id: run.run_id.clone(),
+                    writes: vec![written.clone(); run.writes.len()],
+                })
+                .collect(),
+        })
+    }
+}
+
+struct StepRun {
+    worker: Worker,
+    queue: ActivationWriteQueue,
+    writes: Arc<StepWrites>,
+}
+
+impl StepRun {
+    fn new(worker: &Worker, persisted: &Arc<std::sync::Mutex<Vec<Record>>>) -> Self {
+        worker.attempts.grant("run", "lease");
+        let writes = Arc::new(StepWrites {
+            persisted: persisted.clone(),
+            events_before: Default::default(),
+        });
+        Self {
+            worker: worker.clone(),
+            queue: ActivationWriteQueue::new(writes.clone()),
+            writes,
+        }
+    }
+
+    fn emit(&self, event_type: &str, id: &str) {
+        let mut event = JournalEventMessage::new("run".into(), event_type.into(), b"{}".to_vec());
+        event.correlation_id = id.into();
+        event.metadata = HashMap::from([("lease_id".into(), "lease".into())]);
+        self.worker.journal_queue.push(event).unwrap();
+    }
+
+    fn write_step(&self) -> tokio::task::JoinHandle<Result<ActivationWriteReply>> {
+        let (worker, queue) = (self.worker.clone(), self.queue.clone());
+        tokio::spawn(async move {
+            let scope = RunWriteScope {
+                worker_session_id: "session".into(),
+                project_id: "project".into(),
+                run_id: "run".into(),
+                run_authority: b"authority".to_vec(),
+                lease_authority: b"lease".to_vec(),
+            };
+            let write = ActivationWrite {
+                attempt: 1,
+                ..Default::default()
+            };
+            worker.write_step(&queue, scope, write).await
+        })
+    }
+
+    fn sent(&self) -> Vec<usize> {
+        self.writes.events_before.lock().unwrap().clone()
+    }
+
+    fn queued(&self) -> Vec<String> {
+        self.worker
+            .journal_queue
+            .drain_run_events("run")
+            .into_iter()
+            .map(|event| event.correlation_id)
+            .collect()
+    }
+}
+
+fn assert_attempt_over(error: SdkError) {
+    assert!(
+        matches!(
+            error,
+            SdkError::Activation {
+                code: crate::error::ErrorCode::StaleAuthority,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+fn ids(records: &[Record]) -> Vec<&str> {
+    records.iter().map(|r| r.correlation_id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_step_waits_for_a_runtime_that_is_away_and_keeps_its_events() {
+    let (worker, mut calls, persisted, server) =
+        gated_worker_from(Some(Duration::from_millis(1_500))).await;
+    let run = StepRun::new(&worker, &persisted);
+    for id in ["1", "2", "3"] {
+        run.emit("workflow.note", id);
+    }
+    let step = run.write_step();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!step.is_finished(), "the step says nothing yet");
+    assert!(run.sent().is_empty());
+
+    let append = next_append(&mut calls).await;
+    append.ack.send(Ok(())).unwrap();
+    step.await.unwrap().unwrap();
+    assert_eq!(ids(&persisted.lock().unwrap()), ["1", "2", "3"]);
+    assert_eq!(run.sent(), [3], "the events are recorded before the step");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_stopped_attempt_puts_its_events_back_in_order() {
+    let (worker, mut calls, persisted, server) = gated_worker().await;
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("workflow.note", "1");
+    run.emit("workflow.note", "2");
+    let step = run.write_step();
+    let _unanswered = next_append(&mut calls).await;
+    run.emit("workflow.note", "3");
+    run.queue.stop_attempt("run", b"lease");
+
+    let error = tokio::time::timeout(Duration::from_secs(1), step)
+        .await
+        .expect("the step stops at once")
+        .unwrap()
+        .unwrap_err();
+    assert_attempt_over(error);
+    assert_eq!(run.queued(), ["1", "2", "3"]);
+    assert!(run.sent().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_step_of_a_lost_run_ends_its_attempt() {
+    let (worker, mut calls, persisted, server) = gated_worker().await;
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("workflow.note", "1");
+    worker.attempts.revoke("run", "lease");
+    assert_attempt_over(run.write_step().await.unwrap().unwrap_err());
+    assert!(calls.try_recv().is_err());
+
+    // The runtime can know first.
+    worker.attempts.grant("run", "lease");
+    let step = run.write_step();
+    let refusal = "worker lifecycle mutation rejected: lease_expired";
+    let append = next_append(&mut calls).await;
+    append
+        .ack
+        .send(Err(tonic::Status::failed_precondition(refusal)))
+        .unwrap();
+    assert_attempt_over(step.await.unwrap().unwrap_err());
+    assert!(run.sent().is_empty());
+    server.abort();
+}
+
+/// The runtime has no identity to recognise a repeated event by, so one whose
+/// answer was lost after it was recorded is recorded again. Losing it instead
+/// would be worse.
+#[tokio::test]
+async fn events_whose_answer_was_lost_are_recorded_twice() {
+    let (worker, mut calls, persisted, server) = gated_worker().await;
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("workflow.note", "1");
+    let step = run.write_step();
+    let first = next_append(&mut calls).await;
+    let lost = tonic::Status::unavailable("lost acknowledgment after commit");
+    first.ack.send(Err(lost)).unwrap();
+    next_append(&mut calls).await.ack.send(Ok(())).unwrap();
+    step.await.unwrap().unwrap();
+    assert_eq!(ids(&persisted.lock().unwrap()), ["1", "1"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn live_events_neither_fail_nor_hold_up_a_step() {
+    // This engine doesn't serve EventStream.
+    let (worker, mut calls, persisted, server) = gated_worker().await;
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("output.delta", "live");
+    run.emit("workflow.note", "1");
+    assert_eq!(
+        worker.journal_queue.peek_batch_run_ids(10).len(),
+        1,
+        "both are queued for the run"
+    );
+    let step = run.write_step();
+    let append = next_append(&mut calls).await;
+    assert_eq!(ids(&append.records), ["1"]);
+    append.ack.send(Ok(())).unwrap();
+    step.await.unwrap().unwrap();
+    assert!(run.queued().is_empty());
+
+    // One that never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", silent.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            open.push(socket);
+        }
+    });
+    *worker.engine_client.lock().await = Some(EngineClient::connect(&endpoint).await.unwrap());
+    run.emit("output.delta", "live");
+    let started = Instant::now();
+    run.write_step().await.unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    server.abort();
 }
