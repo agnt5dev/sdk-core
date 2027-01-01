@@ -1312,6 +1312,61 @@ async fn result_survives_another_slot_refreshing_the_worker_session() {
     );
 }
 
+/// A viewer's stream ends with the run, so the last step's output goes first.
+#[tokio::test]
+async fn a_result_does_not_overtake_the_live_events_of_the_last_step() {
+    let (fixture, worker, server) = fixture_worker().await;
+    let mut client = WorkerCoordinatorClient::connect(worker.config.coordinator_endpoint.clone())
+        .await
+        .unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let sending = {
+        let taken = taken.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            taken.store(1, Ordering::SeqCst);
+        }
+    };
+    let locks = worker.journal_flush_locks.clone();
+    locks.live.send("run", Duration::ZERO, sending).await;
+    let completing = tokio::spawn(async move {
+        complete_or_forward_parked_response(
+            &mut client,
+            ServiceMessage {
+                message_type: Some(service_message::MessageType::FunctionResponse(
+                    DispatchComponentResponse {
+                        success: true,
+                        event_type: "run.completed".into(),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            },
+            "run",
+            "lease",
+            0,
+            &HashMap::new(),
+            "worker",
+            &SharedSession(TokioMutex::new("session-1".to_string())),
+            "project",
+            0,
+            &flume::unbounded().0,
+            &worker.journal_queue,
+            &locks,
+            &Default::default(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), fixture.completion_entered.acquire())
+        .await
+        .expect("no CompleteJob was sent")
+        .unwrap()
+        .forget();
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the result went first");
+    completing.abort();
+    server.abort();
+}
+
 /// A run the runtime hands out again while its first attempt still runs here.
 struct Overlap {
     fixture: Arc<RuntimeFixture>,

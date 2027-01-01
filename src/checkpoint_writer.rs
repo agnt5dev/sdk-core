@@ -1,4 +1,5 @@
 //! One ordered writer per run, shared by flush barriers and acknowledged writes.
+use super::live_sends::LiveSends;
 use super::{JournalQueueConfig, Result, SdkError, Worker};
 use prost::Message;
 use std::collections::{HashMap, VecDeque};
@@ -147,6 +148,8 @@ pub(super) struct RunFlushGuard {
 pub(super) struct RunFlushLocks {
     runs: Arc<Mutex<HashMap<String, Weak<RunQueue>>>>,
     capacity: Arc<Semaphore>,
+    /// What the holder of a run's barrier settles before it sends anything.
+    pub live: LiveSends,
 }
 
 impl Default for RunFlushLocks {
@@ -156,6 +159,7 @@ impl Default for RunFlushLocks {
             capacity: Arc::new(Semaphore::new(
                 JournalQueueConfig::from_env().max_size.max(1),
             )),
+            live: LiveSends::default(),
         }
     }
 }
@@ -166,6 +170,7 @@ impl RunFlushLocks {
         Self {
             runs: Default::default(),
             capacity: Arc::new(Semaphore::new(capacity)),
+            live: LiveSends::default(),
         }
     }
 

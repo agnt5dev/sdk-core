@@ -335,6 +335,9 @@ use run_attempts::RunAttempts;
 mod checkpoint_writer;
 use checkpoint_writer::{CheckpointWrite, RunFlushLocks};
 
+#[path = "live_sends.rs"]
+mod live_sends;
+
 async fn await_checkpoint_ack<F, T>(
     future: F,
     timeout_ms: u64,
@@ -1053,8 +1056,6 @@ pub struct Worker {
     /// Serializes queue flushes and checkpoints within each run. Unrelated
     /// runs can persist checkpoints concurrently.
     journal_flush_locks: RunFlushLocks,
-    /// Keeps a run's live-only events in order when a step didn't wait for them.
-    live_event_order: RunFlushLocks,
     /// Pull-slot phase state shared with language event emitters. Ramping is
     /// triggered only after `run.started`, preventing a blocked language event
     /// loop from claiming the worker's full concurrency budget.
@@ -2483,6 +2484,21 @@ fn event_is_from_replaced_attempt(attempts: &RunAttempts, event: &JournalEventMe
 /// healthy runtime to take them first, so a viewer sees them in order.
 const LIVE_EVENTS_MAY_HOLD_A_STEP_FOR: Duration = Duration::from_millis(250);
 
+/// How long the end of a run waits for live-only events its steps went on
+/// without. Longer than a step: nothing waits behind it, and whoever watches
+/// the run would otherwise miss the end of its output.
+const LIVE_EVENTS_MAY_HOLD_A_RUNS_END_FOR: Duration = Duration::from_secs(10);
+
+/// How long `event_type` waits for live-only events that steps went on without.
+/// The run's next step can be behind it, unless it ends the run.
+fn wait_for_live_events_before(event_type: &str) -> Duration {
+    if event_type == "run.completed" || event_type == "run.failed" {
+        LIVE_EVENTS_MAY_HOLD_A_RUNS_END_FOR
+    } else {
+        LIVE_EVENTS_MAY_HOLD_A_STEP_FOR
+    }
+}
+
 /// What a flush does about events that only someone watching the run sees.
 #[derive(Clone, Copy)]
 enum LiveEvents {
@@ -2807,6 +2823,14 @@ async fn complete_or_forward_parked_response(
             journal_queue.release_run(assigned_job_id);
         }
         return true;
+    }
+
+    // The attempt is over: what follows pauses the run or ends it.
+    if !attempts.is_replaced(assigned_job_id, assigned_lease_id) {
+        journal_flush_locks
+            .live
+            .settle(assigned_job_id, LIVE_EVENTS_MAY_HOLD_A_RUNS_END_FOR)
+            .await;
     }
 
     if is_committed_approval_wait_response(&service_message) {
@@ -4390,7 +4414,6 @@ impl Worker {
             dispatch_tx: Arc::new(std::sync::Mutex::new(None)),
             engine_client: Arc::new(TokioMutex::new(None)),
             journal_flush_locks: RunFlushLocks::default(),
-            live_event_order: RunFlushLocks::default(),
             slot_phases: WorkerSlotPhases::default(),
             step_state_recovery_told: Arc::default(),
         }
@@ -4448,7 +4471,8 @@ impl Worker {
     /// batch was recorded but whose answer was lost, as when a leader stops
     /// between the two, are recorded twice.
     ///
-    /// Live-only events never fail the step, and hold it up only for a moment.
+    /// Live-only events that go with the step never fail it, and hold it up only
+    /// for a moment.
     pub async fn write_step(
         &self,
         queue: &ActivationWriteQueue,
@@ -4475,6 +4499,12 @@ impl Worker {
             return Err(lost_authority(format!(
                 "execution authority was revoked for run_id={authority_run_id}"
             )));
+        }
+        if matches!(live, LiveEvents::Acknowledged) {
+            self.journal_flush_locks
+                .live
+                .settle(run_id, LIVE_EVENTS_MAY_HOLD_A_STEP_FOR)
+                .await;
         }
         let mut taken = TakenEvents {
             queue: &self.journal_queue,
@@ -4573,29 +4603,31 @@ impl Worker {
     }
 
     /// Send live-only events ahead of a step, and wait only a moment for them.
-    /// What takes longer goes on by itself, in order with the run's next ones,
-    /// and is dropped if the runtime doesn't take it.
+    /// What takes longer goes on by itself, in order with the run's next ones.
+    /// It is dropped if the runtime doesn't take it, or if it isn't done soon
+    /// after the run has something else to send.
     async fn send_live_events_beside_a_step(
         &self,
         mut engine: EngineClient,
         run_id: &str,
         events: Vec<EventStreamMessage>,
     ) {
-        let order = self.live_event_order.clone();
         let queue = self.journal_queue.clone();
-        let run_id = run_id.to_string();
-        let sending = tokio::spawn(async move {
-            let _order = order.lock_run(&run_id).await;
+        let sent_for = run_id.to_string();
+        let sending = async move {
             let count = events.len();
             if let Err(error) = engine.stream_events(events).await {
                 queue.record_error();
                 warn!(
-                    run_id,
+                    run_id = sent_for,
                     count, "live events before a step were not delivered: {error}"
                 );
             }
-        });
-        let _ = tokio::time::timeout(LIVE_EVENTS_MAY_HOLD_A_STEP_FOR, sending).await;
+        };
+        self.journal_flush_locks
+            .live
+            .send(run_id, LIVE_EVENTS_MAY_HOLD_A_STEP_FOR, sending)
+            .await;
     }
 
     /// Set components for the worker.
@@ -5643,6 +5675,10 @@ impl Worker {
         event_type: &str,
         metadata: &HashMap<String, String>,
     ) -> Result<()> {
+        self.journal_flush_locks
+            .live
+            .settle(run_id, wait_for_live_events_before(event_type))
+            .await;
         let pending = drain_current_run_events(&self.journal_queue, &self.attempts, &run_id);
         if !pending.is_empty() {
             let tenant_id = self
@@ -6140,6 +6176,13 @@ impl Worker {
             }
         }
         if let Some(mut engine) = self.ensure_engine_client().await? {
+            // Together, so many runs wait no longer than one.
+            futures::future::join_all(run_ids.iter().map(|run_id| {
+                self.journal_flush_locks
+                    .live
+                    .settle(run_id, LIVE_EVENTS_MAY_HOLD_A_STEP_FOR)
+            }))
+            .await;
             let worker_metadata = self.effective_metadata();
             // The batch is an ordering boundary just like a single acknowledged
             // checkpoint. Flush anything already queued for these runs before
@@ -7392,7 +7435,13 @@ impl Worker {
                         };
                         let run_ids = journal_queue.peek_batch_run_ids(drain_limit);
                         let _flush_guards = journal_flush_locks.lock_runs(run_ids.clone()).await;
-                        let protected_runs: HashSet<_> = run_ids.into_iter().collect();
+                        // A run whose live events are still on their way keeps
+                        // its next ones queued. Waiting for them here would hold
+                        // up every run in the batch.
+                        let protected_runs: HashSet<_> = run_ids
+                            .into_iter()
+                            .filter(|run_id| !journal_flush_locks.live.is_sending(run_id))
+                            .collect();
                         let batch: Vec<_> = journal_queue
                             .drain_batch_for_runs(drain_limit, &protected_runs)
                             .into_iter()

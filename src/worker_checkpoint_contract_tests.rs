@@ -14,6 +14,86 @@ struct PendingAppend {
 struct GatedEngine {
     calls: tokio::sync::mpsc::UnboundedSender<PendingAppend>,
     persisted: Arc<std::sync::Mutex<Vec<Record>>>,
+    /// Without one, the engine doesn't serve EventStream.
+    live: Option<Arc<LiveGate>>,
+}
+
+/// Takes each batch of live events once it has a permit for it.
+struct LiveGate {
+    permits: tokio::sync::Semaphore,
+    /// The IDs of the events taken, in order.
+    taken: std::sync::Mutex<Vec<String>>,
+    /// Batches read but not yet taken or given up, and the most there were.
+    open: std::sync::Mutex<(usize, usize)>,
+}
+
+impl LiveGate {
+    fn closed() -> Arc<Self> {
+        Arc::new(Self {
+            permits: tokio::sync::Semaphore::new(0),
+            taken: Default::default(),
+            open: Default::default(),
+        })
+    }
+
+    fn open_after(self: &Arc<Self>, wait: Duration) {
+        let gate = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            gate.permits.add_permits(1_000);
+        });
+    }
+
+    fn taken(&self) -> Vec<String> {
+        self.taken.lock().unwrap().clone()
+    }
+
+    fn most_open(&self) -> usize {
+        self.open.lock().unwrap().1
+    }
+}
+
+struct OpenBatch(Arc<LiveGate>);
+
+impl OpenBatch {
+    fn new(gate: &Arc<LiveGate>) -> Self {
+        let mut open = gate.open.lock().unwrap();
+        open.0 += 1;
+        open.1 = open.1.max(open.0);
+        Self(gate.clone())
+    }
+}
+
+impl Drop for OpenBatch {
+    fn drop(&mut self) {
+        self.0.open.lock().unwrap().0 -= 1;
+    }
+}
+
+impl tonic::server::ClientStreamingService<EventStreamMessage> for GatedEngine {
+    type Response = crate::pb::EventStreamAck;
+    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+    fn call(
+        &mut self,
+        request: tonic::Request<tonic::Streaming<EventStreamMessage>>,
+    ) -> Self::Future {
+        let gate = self.live.clone().unwrap();
+        Box::pin(async move {
+            let _open = OpenBatch::new(&gate);
+            let mut events = request.into_inner();
+            let mut ids = Vec::new();
+            while let Some(event) = events.message().await? {
+                ids.push(event.trace_id);
+            }
+            gate.permits.acquire().await.unwrap().forget();
+            let events_received = ids.len() as i64;
+            gate.taken.lock().unwrap().extend(ids);
+            Ok(tonic::Response::new(crate::pb::EventStreamAck {
+                success: true,
+                events_received,
+            }))
+        })
+    }
 }
 
 impl GatedEngine {
@@ -113,6 +193,13 @@ impl Service<http::Request<tonic::body::Body>> for GatedEngine {
                     >::default());
                     Ok(grpc.unary(service, request).await)
                 }
+                "/api.v1.EngineService/EventStream" if service.live.is_some() => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                        crate::pb::EventStreamAck,
+                        EventStreamMessage,
+                    >::default());
+                    Ok(grpc.client_streaming(service, request).await)
+                }
                 _ => Ok(tonic::Status::unimplemented("test RPC").into_http()),
             }
         })
@@ -125,12 +212,13 @@ async fn gated_worker() -> (
     Arc<std::sync::Mutex<Vec<Record>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    gated_worker_from(None).await
+    gated_worker_from(None, None).await
 }
 
 /// With `away`, nothing listens at the worker's endpoint until then.
 async fn gated_worker_from(
     away: Option<Duration>,
+    live: Option<Arc<LiveGate>>,
 ) -> (
     Worker,
     tokio::sync::mpsc::UnboundedReceiver<PendingAppend>,
@@ -144,6 +232,7 @@ async fn gated_worker_from(
     let engine = GatedEngine {
         calls,
         persisted: persisted.clone(),
+        live,
     };
     let address = listener.local_addr().unwrap();
     let listener = away.is_none().then_some(listener);
@@ -1334,7 +1423,7 @@ fn ids(records: &[Record]) -> Vec<&str> {
 #[tokio::test]
 async fn a_step_waits_for_a_runtime_that_is_away_and_keeps_its_events() {
     let (worker, mut calls, persisted, server) =
-        gated_worker_from(Some(Duration::from_millis(1_500))).await;
+        gated_worker_from(Some(Duration::from_millis(1_500)), None).await;
     let run = StepRun::new(&worker, &persisted);
     for id in ["1", "2", "3"] {
         run.emit("workflow.note", id);
@@ -1452,5 +1541,158 @@ async fn live_events_neither_fail_nor_hold_up_a_step() {
         "{:?}",
         started.elapsed()
     );
+    server.abort();
+}
+
+/// What sends or records something after a step went on without its slow live
+/// events.
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Checkpoint(&'static str),
+    Batch,
+    Acknowledged,
+}
+
+/// Records one step whose live event the runtime doesn't take yet, and then
+/// starts `after` with a newer live event queued.
+async fn step_with_a_slow_live_event(
+    gate: &Arc<LiveGate>,
+    after: After,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<PendingAppend>,
+    tokio::task::JoinHandle<Result<()>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (worker, calls, persisted, server) = gated_worker_from(None, Some(gate.clone())).await;
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("output.delta", "live-1");
+    let started = Instant::now();
+    run.write_step().await.unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the step waited {:?}",
+        started.elapsed()
+    );
+    assert!(gate.taken().is_empty());
+
+    run.emit("output.delta", "live-2");
+    if matches!(after, After::Acknowledged) {
+        run.emit("workflow.note", "1");
+    }
+    let metadata = HashMap::from([("lease_id".to_string(), "lease".to_string())]);
+    let boundary = tokio::spawn(async move {
+        match after {
+            After::Checkpoint(event_type) => {
+                worker
+                    .emit_checkpoint_sync(
+                        "run".into(),
+                        event_type.into(),
+                        b"{}".to_vec(),
+                        1,
+                        metadata,
+                        1,
+                        5_000,
+                    )
+                    .await
+            }
+            After::Batch => {
+                worker
+                    .emit_checkpoint_batch(vec![(
+                        "run".into(),
+                        "function.started".into(),
+                        b"{}".to_vec(),
+                        1,
+                        metadata,
+                        1,
+                    )])
+                    .await
+            }
+            After::Acknowledged => worker.flush_run_events_before_durable_write("run").await,
+        }
+    });
+    (calls, boundary, server)
+}
+
+#[tokio::test]
+async fn nothing_overtakes_the_live_events_a_step_went_on_without() {
+    for (after, slow_for) in [
+        (After::Checkpoint("function.completed"), 100),
+        (After::Batch, 100),
+        (After::Acknowledged, 100),
+        // Nothing can follow a run's end, so it gives its live events longer.
+        (After::Checkpoint("run.completed"), 1_000),
+        (After::Checkpoint("run.failed"), 1_000),
+    ] {
+        let gate = LiveGate::closed();
+        let (mut calls, boundary, server) = step_with_a_slow_live_event(&gate, after).await;
+        gate.open_after(Duration::from_millis(slow_for));
+        let append = next_append(&mut calls).await;
+        assert_eq!(gate.taken(), ["live-1", "live-2"], "{after:?}");
+        assert_eq!(gate.most_open(), 1, "{after:?}: sent side by side");
+        append.ack.send(Ok(())).unwrap();
+        boundary.await.unwrap().unwrap();
+        server.abort();
+    }
+}
+
+/// The live events a step went on without are given up rather than let hold up
+/// the next step behind what comes between, and they don't turn up late.
+#[tokio::test]
+async fn live_events_nobody_takes_are_given_up_before_the_next_ones() {
+    for after in [
+        After::Checkpoint("function.completed"),
+        After::Batch,
+        After::Acknowledged,
+    ] {
+        let gate = LiveGate::closed();
+        let (mut calls, boundary, server) = step_with_a_slow_live_event(&gate, after).await;
+        gate.open_after(Duration::from_millis(1_000));
+        let append = next_append(&mut calls).await;
+        append.ack.send(Ok(())).unwrap();
+        boundary.await.unwrap().unwrap();
+        assert_eq!(gate.taken(), ["live-2"], "{after:?}");
+        assert_eq!(gate.most_open(), 1, "{after:?}: sent side by side");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn the_background_flusher_leaves_a_run_alone_while_its_live_events_are_on_their_way() {
+    let gate = LiveGate::closed();
+    let (worker, mut calls, persisted, server) = gated_worker_from(None, Some(gate.clone())).await;
+    worker
+        .streaming_runs
+        .lock()
+        .unwrap()
+        .insert("run".into(), true);
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("output.delta", "live-1");
+    run.write_step().await.unwrap().unwrap();
+
+    run.emit("output.delta", "live-2");
+    run.emit("workflow.note", "1");
+    let mut other = JournalEventMessage::new("other".into(), "workflow.note".into(), vec![]);
+    other.correlation_id = "other-1".into();
+    worker.journal_queue.push(other).unwrap();
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+
+    // Another run's events don't wait for it.
+    let append = next_append(&mut calls).await;
+    assert_eq!(ids(&append.records), ["other-1"]);
+    append.ack.send(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), next_append(&mut calls))
+            .await
+            .is_err()
+    );
+    assert!(gate.taken().is_empty());
+
+    gate.open_after(Duration::ZERO);
+    let append = next_append(&mut calls).await;
+    assert_eq!(gate.taken(), ["live-1", "live-2"]);
+    assert_eq!(gate.most_open(), 1);
+    assert_eq!(ids(&append.records), ["1"]);
+    append.ack.send(Ok(())).unwrap();
+    flusher.abort();
     server.abort();
 }

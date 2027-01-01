@@ -1,0 +1,159 @@
+//! The live-only events that steps went on without, still being sent.
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
+use tracing::warn;
+
+/// Ends when its send is over: taken, failed or given up.
+type Over = watch::Receiver<()>;
+
+async fn is_over(mut send: Over) {
+    while send.changed().await.is_ok() {}
+}
+
+/// Sends of live-only events that go on by themselves. A run's sends go one
+/// after the other. Whatever else the worker sends for the run calls
+/// [`settle`](Self::settle) first, so it can't overtake them.
+#[derive(Clone, Default)]
+pub(super) struct LiveSends {
+    runs: Arc<Mutex<HashMap<String, Vec<(AbortHandle, Over)>>>>,
+}
+
+impl LiveSends {
+    fn runs(&self) -> MutexGuard<'_, HashMap<String, Vec<(AbortHandle, Over)>>> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Start `send` once the run's earlier sends are over, and wait for it up
+    /// to `wait`. It goes on after that, also when the caller stops waiting.
+    pub(super) async fn send(
+        &self,
+        run_id: &str,
+        wait: Duration,
+        send: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let (ends, over) = watch::channel(());
+        {
+            let mut runs = self.runs();
+            let sends = runs.entry(run_id.to_string()).or_default();
+            let earlier = sends.last().map(|(_, over)| over.clone());
+            let (all, run_id, this) = (self.clone(), run_id.to_string(), over.clone());
+            let task = tokio::spawn(async move {
+                let _ends = ends;
+                if let Some(earlier) = earlier {
+                    is_over(earlier).await;
+                }
+                send.await;
+                all.forget(&run_id, &this);
+            });
+            sends.push((task.abort_handle(), over.clone()));
+        }
+        let _ = tokio::time::timeout(wait, is_over(over)).await;
+    }
+
+    fn forget(&self, run_id: &str, send: &Over) {
+        let mut runs = self.runs();
+        if let Some(sends) = runs.get_mut(run_id) {
+            sends.retain(|(_, over)| !over.same_channel(send));
+            if sends.is_empty() {
+                runs.remove(run_id);
+            }
+        }
+    }
+
+    /// Whether the run has a send that isn't over.
+    pub(super) fn is_sending(&self, run_id: &str) -> bool {
+        self.runs().contains_key(run_id)
+    }
+
+    /// Wait up to `wait` for the run's sends, and give up those that aren't
+    /// over by then: a live event must not turn up after what came later.
+    pub(super) async fn settle(&self, run_id: &str, wait: Duration) {
+        let last = self
+            .runs()
+            .get(run_id)
+            .and_then(|sends| sends.last())
+            .map(|(_, over)| over.clone());
+        let Some(last) = last else {
+            return;
+        };
+        if tokio::time::timeout(wait, is_over(last)).await.is_ok() {
+            return;
+        }
+        let late = self.runs().remove(run_id).unwrap_or_default();
+        if late.is_empty() {
+            return;
+        }
+        warn!(
+            run_id,
+            batches = late.len(),
+            "the runtime didn't take a run's live events in time; they are dropped"
+        );
+        for (send, _) in &late {
+            send.abort();
+        }
+        for (_, over) in late {
+            is_over(over).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    const MOMENT: Duration = Duration::from_millis(250);
+
+    fn sends_into(
+        taken: &Arc<Mutex<Vec<u32>>>,
+        number: u32,
+        after: Duration,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let taken = taken.clone();
+        async move {
+            tokio::time::sleep(after).await;
+            taken.lock().unwrap().push(number);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runs_sends_go_in_order_and_hold_their_senders_up_for_a_moment_each() {
+        let (live, taken) = (LiveSends::default(), Arc::default());
+        let started = Instant::now();
+        for number in 1..=3 {
+            live.send("run", MOMENT, sends_into(&taken, number, MOMENT * 2))
+                .await;
+            assert_eq!(started.elapsed(), MOMENT * number);
+        }
+        assert!(live.is_sending("run") && !live.is_sending("other"));
+        live.settle("other", MOMENT).await;
+        assert_eq!(started.elapsed(), MOMENT * 3, "another run doesn't wait");
+
+        live.settle("run", Duration::from_secs(10)).await;
+        assert_eq!(*taken.lock().unwrap(), [1, 2, 3]);
+        assert_eq!(started.elapsed(), MOMENT * 6);
+        assert!(live.runs().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_that_are_late_are_given_up() {
+        let (live, taken) = (LiveSends::default(), Arc::default());
+        live.send("run", MOMENT, sends_into(&taken, 1, MOMENT * 3))
+            .await;
+        live.send("run", MOMENT, sends_into(&taken, 2, MOMENT * 3))
+            .await;
+        let started = Instant::now();
+        live.settle("run", MOMENT * 2).await;
+        assert_eq!(started.elapsed(), MOMENT * 2);
+        assert!(!live.is_sending("run"));
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(*taken.lock().unwrap(), [1], "the late one turned up");
+    }
+}
