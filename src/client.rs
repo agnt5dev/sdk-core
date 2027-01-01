@@ -1737,6 +1737,18 @@ pub(crate) fn is_retryable_engine_status(status: &tonic::Status) -> bool {
     ) || is_retryable_engine_message(&message)
 }
 
+/// Whether the runtime couldn't take a step's result yet, because the run's
+/// latest lease renewal still waits for its replicas, as just after a partition
+/// changed leader. The runtime reads the lease before it writes the result, and
+/// a repeat is harmless anyway. It sends this as an internal error, which is
+/// otherwise final, so the code and the whole text have to match.
+pub(crate) fn lease_record_is_settling(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Internal
+        && status.details().is_empty()
+        && status.message()
+            == "storage error: lease authority has an uncommitted journal transition"
+}
+
 /// The error for a failed Append or AppendBatch. A status the engine retries
 /// (the runtime unreachable, overloaded or mid-handoff) is a connection
 /// error; any other status is the runtime refusing the records, which a

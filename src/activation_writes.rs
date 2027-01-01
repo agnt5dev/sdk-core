@@ -1078,7 +1078,8 @@ fn call_answers(
             // client's other activation calls treat it.
             Ok(Err(status))
                 if status.details().is_empty()
-                    && crate::client::is_retryable_engine_status(&status) =>
+                    && (crate::client::is_retryable_engine_status(&status)
+                        || crate::client::lease_record_is_settling(&status)) =>
             {
                 every(Answer::Lost(status.to_string()))
             }
@@ -2055,6 +2056,31 @@ mod tests {
         let calls = transport.calls();
         assert!(calls.len() > 20, "only {} sends", calls.len());
         assert!(calls.iter().all(|call| *call == calls[0]), "same bytes");
+    }
+
+    /// The run's latest lease renewal still waits for its replicas.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_goes_again_while_the_lease_record_settles() {
+        const SETTLING: &str =
+            "storage error: lease authority has an uncommitted journal transition";
+        let transport = FakeTransport::new(|call, request| match call {
+            0 => Err(tonic::Status::internal(SETTLING)),
+            _ => Ok(written(request)),
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let reply = queue.submit(scope("run-a"), step("a/1")).await.unwrap();
+        assert_eq!(outcome_of(&reply), ActivationWriteOutcome::Written);
+        assert_eq!(transport.calls().len(), 2);
+
+        for other in ["storage error: disk full", ""] {
+            let transport = FakeTransport::new(move |_, _| Err(tonic::Status::internal(other)));
+            let queue = ActivationWriteQueue::new(transport.clone());
+            queue
+                .submit(scope("run-a"), step("a/1"))
+                .await
+                .expect_err("every other internal error is final");
+            assert_eq!(transport.calls().len(), 1, "{other:?} was sent again");
+        }
     }
 
     /// A write that never settles ends the attempt, not the run: the error is
