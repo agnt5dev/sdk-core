@@ -10,6 +10,16 @@
   - This is for `EngineClient::begin_activation`, `complete_activation`, `fail_activation`, `suspend_activation` and `commit_approval_wait`, and for the requests about a run's agent instance: its timers, crons, messages and state.
 - A worker sends a write again when the leader of the run's partition refused it because too few replicas were reachable ("write quorum unavailable before local append"). Before, the refusal was final: a step's record could fail the run, and the events sent with it were dropped. As with the other temporary answers, an event can then be recorded twice: the leader may have written it on an earlier try of the same call. A step's record is never recorded twice.
 
+## 0.8.1 - 2027-01-01
+
+### Added
+
+- The runtime can answer a begin with `ActivationDecision::InjectedFault`: the attempt has started, and the SDK must raise the error in `fault` where it would have run the call's code, or for the kind `timeout` take the call's own timeout and raise that timeout's error, then report that failure like any other. `WorkerConfig::injected_faults_v1` tells the runtime that the language SDK does this. It is off by default and sent only with durable steps, and a runtime without it changes nothing.
+
+### Upgrade
+
+- Code that builds `WorkerConfig` without `WorkerConfig::new` has to set `injected_faults_v1`. Code that matches every `ActivationDecision` has to handle `InjectedFault`; it must not run the call's code for it.
+
 ## 0.8.0 - 2027-01-01
 
 ### Changed

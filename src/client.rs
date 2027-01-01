@@ -672,6 +672,15 @@ pub const STEP_SCOPED_QUESTIONS_V1_CAPABILITY: &str = "step_scoped_questions_v1"
 /// It must also ignore evidence it gets back without that: a decision carries
 /// whatever the runtime sent, also when this wasn't negotiated or is off.
 pub const ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY: &str = "activation_replay_evidence_v1";
+/// The worker can fail an attempt on the runtime's word: it raises the error of
+/// [`ActivationDecision::InjectedFault`] in place of running the call's code.
+/// To a worker without it the runtime never answers so, and ends such a call
+/// as an unknown outcome. A language binding opts in with
+/// `WorkerConfig::injected_faults_v1`; it is advertised only with durable
+/// activation, since the answer arrives only through BeginActivation.
+///
+/// [`ActivationDecision::InjectedFault`]: crate::runtime_adapter::ActivationDecision::InjectedFault
+pub const INJECTED_FAULTS_V1_CAPABILITY: &str = "injected_faults_v1";
 /// Lets a non-streaming pull job carry its lifecycle records inside
 /// `CompleteJob` instead of appending them one RPC at a time. Always optional;
 /// `AGNT5_PULL_COMPLETION_LIFECYCLE=disabled` stops advertising it.
@@ -1845,7 +1854,8 @@ async fn sleep_engine_retry(attempt: usize) {
 }
 
 /// The begin outcome as a metric label. Outcomes 7 and 8 come from the
-/// runtime's tool policy: a call held for approval, or refused.
+/// runtime's tool policy: a call held for approval, or refused. Outcome 9 is an
+/// attempt that a fault takes.
 pub fn begin_outcome_label(outcome: i32) -> &'static str {
     use crate::pb::BeginActivationOutcome as Outcome;
     match Outcome::try_from(outcome) {
@@ -1857,6 +1867,7 @@ pub fn begin_outcome_label(outcome: i32) -> &'static str {
         Ok(Outcome::UnknownOutcome) => "unknown_outcome",
         Ok(Outcome::ApprovalRequired) => "approval_required",
         Ok(Outcome::Denied) => "denied",
+        Ok(Outcome::InjectedFault) => "injected_fault",
         _ => "unknown",
     }
 }

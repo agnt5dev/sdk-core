@@ -2,10 +2,10 @@ use crate::client::EngineClient;
 use crate::error::{ErrorCode, Result, SdkError};
 use crate::pb::{
     ActivationConflictReceipt, ActivationErrorCode, ActivationErrorDetail, ActivationEvidence,
-    ActivationPayload, ActivationSpendReceipt, ActivationStatus, ActivationUnknownOutcomeReceipt,
-    ActivationWaitReceipt, BeginActivationOutcome, BeginActivationRequest, BeginActivationResponse,
-    CommitApprovalWaitRequest, CompleteActivationRequest, FailActivationRequest,
-    SuspendActivationRequest,
+    ActivationInjectedFaultReceipt, ActivationPayload, ActivationSpendReceipt, ActivationStatus,
+    ActivationUnknownOutcomeReceipt, ActivationWaitReceipt, BeginActivationOutcome,
+    BeginActivationRequest, BeginActivationResponse, CommitApprovalWaitRequest,
+    CompleteActivationRequest, FailActivationRequest, SuspendActivationRequest,
 };
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::Context;
@@ -85,6 +85,14 @@ pub enum ActivationDecision {
         activation_id: String,
         result: Vec<u8>,
         reason: String,
+    },
+    /// A fault takes this attempt. The worker must not run the call's code: it
+    /// raises an error with the fault's `message` in its place, and reports
+    /// that as it reports the code's own error, under `execution`'s authority.
+    /// Only a worker with `WorkerConfig::injected_faults_v1` is answered so.
+    InjectedFault {
+        execution: ActivationExecutionReceipt,
+        fault: ActivationInjectedFaultReceipt,
     },
 }
 
@@ -259,24 +267,22 @@ pub fn activation_decision(response: BeginActivationResponse) -> Result<Activati
     })?;
     match outcome {
         BeginActivationOutcome::Execute => {
-            if response.activation_id.is_empty()
-                || response.attempt == 0
-                || response.fence_token.is_empty()
-            {
-                return Err(activation_error(
+            Ok(ActivationDecision::Execute(execution_receipt(response)?))
+        }
+        BeginActivationOutcome::InjectedFault => {
+            let mut response = response;
+            let fault = response.injected_fault.take().ok_or_else(|| {
+                activation_error(
                     ErrorCode::InvalidState,
-                    "EXECUTE receipt is missing activation authority",
+                    "INJECTED_FAULT decision is missing its receipt",
                     &response.activation_id,
                     response.attempt,
-                ));
-            }
-            Ok(ActivationDecision::Execute(ActivationExecutionReceipt {
-                activation_id: response.activation_id,
-                attempt: response.attempt,
-                fence_token: response.fence_token,
-                accepted_journal_offset: response.accepted_journal_offset,
-                spend: response.spend,
-            }))
+                )
+            })?;
+            Ok(ActivationDecision::InjectedFault {
+                execution: execution_receipt(response)?,
+                fault,
+            })
         }
         BeginActivationOutcome::Replay => {
             let result = response.replay_result.ok_or_else(|| {
@@ -374,6 +380,26 @@ pub fn activation_decision(response: BeginActivationResponse) -> Result<Activati
             response.attempt,
         )),
     }
+}
+
+/// The authority under which an attempt's outcome is reported.
+fn execution_receipt(response: BeginActivationResponse) -> Result<ActivationExecutionReceipt> {
+    if response.activation_id.is_empty() || response.attempt == 0 || response.fence_token.is_empty()
+    {
+        return Err(activation_error(
+            ErrorCode::InvalidState,
+            "the begin receipt is missing activation authority",
+            &response.activation_id,
+            response.attempt,
+        ));
+    }
+    Ok(ActivationExecutionReceipt {
+        activation_id: response.activation_id,
+        attempt: response.attempt,
+        fence_token: response.fence_token,
+        accepted_journal_offset: response.accepted_journal_offset,
+        spend: response.spend,
+    })
 }
 
 fn activation_error(
@@ -790,6 +816,51 @@ mod activation_tests {
         })
         .unwrap_err();
         assert_eq!(missing.code(), ErrorCode::InvalidState);
+    }
+
+    #[test]
+    fn an_injected_fault_carries_its_error_and_the_attempts_authority() {
+        let fault = crate::pb::ActivationInjectedFaultReceipt {
+            fault_id: "fault-1".into(),
+            kind: "error".into(),
+            message: "429: rate limited".into(),
+            retryable: true,
+        };
+        let response = BeginActivationResponse {
+            outcome: BeginActivationOutcome::InjectedFault as i32,
+            activation_id: "actv1_step".into(),
+            attempt: 2,
+            fence_token: b"fence".to_vec(),
+            accepted_journal_offset: 7,
+            injected_fault: Some(fault.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            activation_decision(response.clone()).unwrap(),
+            ActivationDecision::InjectedFault {
+                execution: ActivationExecutionReceipt {
+                    activation_id: "actv1_step".into(),
+                    attempt: 2,
+                    fence_token: b"fence".to_vec(),
+                    accepted_journal_offset: 7,
+                    spend: None,
+                },
+                fault,
+            }
+        );
+        for broken in [
+            BeginActivationResponse {
+                injected_fault: None,
+                ..response.clone()
+            },
+            BeginActivationResponse {
+                fence_token: Vec::new(),
+                ..response
+            },
+        ] {
+            let error = activation_decision(broken).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidState);
+        }
     }
 
     #[test]

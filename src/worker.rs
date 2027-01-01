@@ -774,6 +774,12 @@ pub struct WorkerConfig {
     /// it advertise `activation_replay_evidence_v1`, so it is off unless the
     /// binding sets it.
     pub activation_replay_evidence_v1: bool,
+
+    /// Whether this worker's language binding raises the error of an
+    /// `ActivationDecision::InjectedFault` in place of running the call's
+    /// code. Only such a binding may advertise `injected_faults_v1`, so it is
+    /// off unless the binding sets it.
+    pub injected_faults_v1: bool,
 }
 
 impl WorkerConfig {
@@ -825,6 +831,7 @@ impl WorkerConfig {
             resume_state_by_reference_v1: false,
             step_scoped_questions_v1: false,
             activation_replay_evidence_v1: false,
+            injected_faults_v1: false,
         }
     }
 
@@ -1407,6 +1414,10 @@ fn with_binding_protocol_capabilities(
     // A step's evidence comes back in the answer to BeginActivation.
     if durable && config.activation_replay_evidence_v1 && !step_state_recovery_off {
         supported.push(crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY.to_string());
+    }
+    // A fault's error arrives only through BeginActivation.
+    if durable && config.injected_faults_v1 {
+        supported.push(crate::client::INJECTED_FAULTS_V1_CAPABILITY.to_string());
     }
     (supported, required)
 }
@@ -9758,6 +9769,28 @@ mod tests {
             .iter()
             .any(|capability| capability == crate::client::TOOL_POLICY_V1_CAPABILITY));
         assert!(!WorkerConfig::new("svc".into(), "v1".into(), "function".into()).tool_policy_v1);
+    }
+
+    #[test]
+    fn only_a_binding_that_opts_in_advertises_injected_faults() {
+        let name = crate::client::INJECTED_FAULTS_V1_CAPABILITY;
+        let durable = || {
+            (
+                vec![crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string()],
+                Vec::new(),
+            )
+        };
+        let mut config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+        let (supported, _) = with_binding_protocol_capabilities(durable(), &config, false);
+        assert!(!advertises(&supported, name), "off unless it opts in");
+        config.injected_faults_v1 = true;
+        let (supported, required) = with_binding_protocol_capabilities(durable(), &config, false);
+        assert!(advertises(&supported, name));
+        // A runtime that doesn't know it must still take the worker.
+        assert!(!advertises(&required, name));
+        let without_durable = (Vec::new(), Vec::new());
+        let (supported, _) = with_binding_protocol_capabilities(without_durable, &config, false);
+        assert!(!advertises(&supported, name));
     }
 
     #[test]
