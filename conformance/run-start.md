@@ -27,7 +27,10 @@ the lease a paused run is resumed under, and ignores a repeat.
   may pass are tried again with the same record.
 - The wait ends with the lease. The lease is renewed for the first minute, then
   runs out, so a dropped job doesn't leave a held lease behind.
-- An answer with `written_count` 0 means the run already has its outcome.
+- An answer with `written_count` 0 means the run already has its outcome, and
+  nothing else. A runtime that offers the capability must write a repeat to the
+  run's history again and count it, not answer it as a duplicate with 0: a worker
+  whose first answer was lost would take that for an ended run and drop the job.
 - The job is dropped, with no user code, no CompleteJob and one warning, when the
   lease is refused or ends, the run is cancelled or has its outcome, the worker
   isn't permitted to write, or the runtime answers `UNIMPLEMENTED`.
