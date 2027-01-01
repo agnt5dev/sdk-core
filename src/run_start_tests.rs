@@ -1105,20 +1105,70 @@ impl std::io::Write for Warnings {
     }
 }
 
+impl Warnings {
+    /// Keeps this thread's warnings until the guard goes.
+    fn capture() -> (Self, impl Sized) {
+        let warnings = Self::default();
+        let output = warnings.clone();
+        // With one subscriber, a log line first reached on a thread without it,
+        // as another test's is, stays off everywhere. With two, both are asked.
+        let second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || output.clone())
+                .finish(),
+        );
+        (warnings, (second, guard))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// After the first minute the worker lets the lease end on purpose. The job's
+/// own line says so, and its renewals add none.
+#[tokio::test(start_paused = true)]
+async fn letting_a_lease_end_logs_nothing_of_its_own() {
+    let (warnings, _guard) = Warnings::capture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let lease = StartLease::new(0, LEASE.as_millis() as i64);
+    tokio::time::sleep(RUN_START_EXTENDS_LEASE_FOR).await;
+    let attempts = RunAttempts::default();
+    let (_stop, stopped) = tokio::sync::oneshot::channel();
+    spawn_active_lease_renewal(
+        StartLeaseRenewal {
+            client: Renewals(calls.clone()),
+            lease,
+        },
+        ActiveLeaseAuthority {
+            worker_id: "worker-1".into(),
+            project_id: "project-1".into(),
+            deployment_id: "deployment-1".into(),
+            run_id: RUN.into(),
+            lease_id: FIRST.into(),
+            attempt: 0,
+            lease_timeout_ms: 300,
+            lease_expires_at_ms: current_time_ms() + 300,
+            session: ActiveLeaseSession::Pull(Arc::new(Sessions::new("session-1", None))),
+        },
+        attempts.clone(),
+        Default::default(),
+        stopped,
+    )
+    .unwrap()
+    .await
+    .unwrap();
+    assert!(attempts.is_revoked(RUN, FIRST), "the lease ended");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(warnings.text(), "");
+}
+
 #[tokio::test]
 async fn a_dropped_job_says_why_once() {
-    let warnings = Warnings::default();
-    let output = warnings.clone();
-    // With one subscriber, a log line first reached on a thread without it, as
-    // another test's is, stays off everywhere. With two, both are asked.
-    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || output.clone())
-            .finish(),
-    );
+    let (warnings, _guard) = Warnings::capture();
     let pull = pull(RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
         fixture.append_answers.lock().unwrap().extend([
             tonic::Status::unavailable("no leader"),
@@ -1133,7 +1183,7 @@ async fn a_dropped_job_says_why_once() {
     })
     .await;
     pull.stop().await;
-    let lines = String::from_utf8(warnings.0.lock().unwrap().clone()).unwrap();
+    let lines = warnings.text();
     let about = |text: &str| lines.lines().filter(|line| line.contains(text)).count();
     assert_eq!(about("run.started was not committed for"), 1, "{lines}");
     assert_eq!(about("Dropping an assignment"), 1, "{lines}");

@@ -2053,6 +2053,12 @@ impl WorkerSessionSource for ParkedWorkerSession {
 
 #[async_trait::async_trait]
 trait LeaseRenewalSender: Send {
+    /// Whether the lease is meant to run out. What follows from that is then
+    /// no fault, and whoever decided it says so once.
+    fn lets_lease_end(&self) -> bool {
+        false
+    }
+
     async fn send_lease_renewal(
         &mut self,
         request: RenewJobLeaseRequest,
@@ -4273,10 +4279,12 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
             let now_ms = current_time_ms();
             if now_ms >= lease_expires_at_ms {
                 crate::telemetry::record_lease_renewal(authority.mode_label(), "expired");
-                warn!(
-                    "Execution lease expired before renewal was confirmed: run_id={} lease_id={}",
-                    authority.run_id, authority.lease_id
-                );
+                if !client.lets_lease_end() {
+                    warn!(
+                        "Execution lease expired before renewal was confirmed: run_id={} lease_id={}",
+                        authority.run_id, authority.lease_id
+                    );
+                }
                 revoke_execution_authority(
                     &authority.run_id,
                     &authority.lease_id,
@@ -4296,10 +4304,12 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
 
             if current_time_ms() >= lease_expires_at_ms {
                 crate::telemetry::record_lease_renewal(authority.mode_label(), "danger_expired");
-                warn!(
-                    "Execution entered the lease danger boundary without a confirmed renewal: run_id={} lease_id={}",
-                    authority.run_id, authority.lease_id
-                );
+                if !client.lets_lease_end() {
+                    warn!(
+                        "Execution entered the lease danger boundary without a confirmed renewal: run_id={} lease_id={}",
+                        authority.run_id, authority.lease_id
+                    );
+                }
                 revoke_execution_authority(
                     &authority.run_id,
                     &authority.lease_id,
@@ -4408,6 +4418,9 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
                         &cancel_hook,
                     );
                     return;
+                }
+                Err(_) if client.lets_lease_end() => {
+                    delay_ms = active_lease_danger_retry_ms(authority.lease_timeout_ms);
                 }
                 Err(e) => {
                     crate::telemetry::record_lease_renewal(authority.mode_label(), "indeterminate");

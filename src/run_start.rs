@@ -151,11 +151,15 @@ pub(super) struct StartLeaseRenewal<C> {
 
 #[async_trait::async_trait]
 impl<C: LeaseRenewalSender> LeaseRenewalSender for StartLeaseRenewal<C> {
+    fn lets_lease_end(&self) -> bool {
+        !self.lease.may_renew()
+    }
+
     async fn send_lease_renewal(
         &mut self,
         request: RenewJobLeaseRequest,
     ) -> Result<RenewJobLeaseResponse> {
-        if !self.lease.may_renew() {
+        if self.lets_lease_end() {
             // The renewal loop asks again, and gives up when the lease ends.
             return Err(SdkError::Timeout {
                 message: "run.started is still not committed; letting the lease end".to_string(),
