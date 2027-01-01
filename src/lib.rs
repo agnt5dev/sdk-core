@@ -27,6 +27,7 @@ pub mod sandbox;
 mod slot_limit;
 pub mod span_filter;
 pub mod telemetry;
+mod telemetry_auth;
 pub mod webhook;
 pub mod worker;
 

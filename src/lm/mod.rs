@@ -11,6 +11,9 @@ mod groq;
 pub(crate) mod http;
 mod huggingface;
 mod interface;
+mod kept_reasoning;
+#[cfg(test)]
+mod kept_reasoning_tests;
 pub(crate) mod key_source;
 mod lepton;
 mod media;
@@ -63,5 +66,6 @@ pub use ollama::{OllamaConfig, OllamaProvider};
 pub use openai::{OpenAiConfig, OpenAiProvider};
 pub use openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 pub use openrouter::{OpenRouterConfig, OpenRouterProvider};
+pub use telemetry::SpanContentRedactor;
 pub use together::{TogetherConfig, TogetherProvider};
 pub use xai::{XaiConfig, XaiProvider};

@@ -15,16 +15,15 @@ fn bare_model(model: &str) -> &str {
     if let Some((_, rest)) = name.rsplit_once('/') {
         name = rest;
     }
-    if let Some(idx) = name.find("anthropic.") {
-        name = &name[idx + "anthropic.".len()..];
+    if let Some((_, rest)) = name.split_once("anthropic.") {
+        name = rest;
     }
     if let Some((head, _)) = name.split_once('@') {
         name = head;
     }
-    if let Some(idx) = name.rfind("-v") {
-        let suffix = &name[idx + 2..];
+    if let Some((head, suffix)) = name.rsplit_once("-v") {
         if suffix.starts_with(|c: char| c.is_ascii_digit()) && suffix.contains(':') {
-            name = &name[..idx];
+            name = head;
         }
     }
     name
@@ -41,8 +40,8 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
         return major.parse::<u32>().is_ok_and(|major| major >= 5);
     }
     if let Some(rest) = name.strip_prefix('o') {
-        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-        return digits > 0 && matches!(rest[digits..].chars().next(), None | Some('-'));
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        return after.len() < rest.len() && matches!(after.chars().next(), None | Some('-'));
     }
     false
 }
@@ -54,6 +53,24 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
 /// degradation, sending one to a model that rejects it fails the call. The
 /// cutoff is per family: Opus and Sonnet accept up to 4.6, Haiku up to 4.5.
 pub(crate) fn claude_rejects_sampling_params(model: &str) -> bool {
+    claude_is_newer_than(model, |family| match family {
+        Some("haiku") => (4, 5),
+        _ => (4, 6),
+    })
+}
+
+/// Claude models that take `output_config.effort`: Opus from 4.5, Sonnet from
+/// 4.6, Haiku from 5, and every later family. Older ones fail the call.
+pub(crate) fn claude_accepts_effort(model: &str) -> bool {
+    claude_is_newer_than(model, |family| match family {
+        Some("opus") => (4, 4),
+        _ => (4, 5),
+    })
+}
+
+/// Whether a Claude model is newer than its family's `cutoff` version. A new
+/// or unrecognised Claude model counts as newer; any other model doesn't.
+fn claude_is_newer_than(model: &str, cutoff: impl Fn(Option<&str>) -> (u32, u32)) -> bool {
     let name = bare_model(model);
     let Some(rest) = name.strip_prefix("claude-") else {
         return false;
@@ -80,16 +97,13 @@ pub(crate) fn claude_rejects_sampling_params(model: &str) -> bool {
         family = Some(token);
     }
 
-    // Newest version in each family that still accepts sampling parameters.
-    // Version-first ids (claude-3-5-haiku) are all 3.x or older.
-    let last_accepting = match family {
-        Some("haiku") => (4, 5),
-        _ => (4, 6),
-    };
+    // Version-first ids (claude-3-5-haiku) are all 3.x or older, so they
+    // fall under any family's cutoff.
+    let cutoff = cutoff(family);
     match version.as_slice() {
         [] => true,
-        [major] => (*major, 0) > last_accepting,
-        [major, minor, ..] => (*major, *minor) > last_accepting,
+        [major] => (*major, 0) > cutoff,
+        [major, minor, ..] => (*major, *minor) > cutoff,
     }
 }
 

@@ -171,6 +171,10 @@ fn parse_llm_judge_response(content: &str) -> ScorerResult {
 }
 
 /// Extract JSON object from response text (handles markdown code blocks)
+#[expect(
+    clippy::string_slice,
+    reason = "every index is next to an ASCII fence, newline or brace"
+)]
 fn extract_json(s: &str) -> String {
     let s = s.trim();
 

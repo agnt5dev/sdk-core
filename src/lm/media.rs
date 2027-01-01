@@ -88,10 +88,9 @@ fn parse_string_data(value: &str) -> SdkResult<(FileData, Option<String>)> {
     if lower_prefix.starts_with("http://") || lower_prefix.starts_with("https://") {
         return Ok((FileData::Url(trimmed.to_string()), None));
     }
-    if let Some(rest) = trimmed
-        .get(..5)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
-        .map(|_| &trimmed[5..])
+    if let Some((_, rest)) = trimmed
+        .split_at_checked(5)
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("data:"))
     {
         let Some((header, payload)) = rest.split_once(',') else {
             return Err(invalid_data("a data URL has no comma before its data"));

@@ -1,0 +1,84 @@
+{
+  "description": "The artifact identity a worker derives from its deployment ID when none is configured: SHA-256 of the domain and the ID. A UUID in any common form is hashed in its lowercase hyphenated form; any other ID is hashed as given, without the spaces around it. Every SDK that derives the identity runs these cases, and a copy of this file must stay byte-identical to the others.",
+  "domain": "agnt5.deployment-artifact.v1\u0000",
+  "cases": [
+    {
+      "name": "uuid",
+      "deployment_id": "01234567-89ab-cdef-0123-456789abcdef",
+      "artifact_sha256": "c51344c186e74ccb1ce5b5f6122362285d9dd3a4b125d442280de1dcacae8c9f",
+      "is_uuid": true
+    },
+    {
+      "name": "uppercase uuid",
+      "deployment_id": "01234567-89AB-CDEF-0123-456789ABCDEF",
+      "artifact_sha256": "c51344c186e74ccb1ce5b5f6122362285d9dd3a4b125d442280de1dcacae8c9f",
+      "is_uuid": true
+    },
+    {
+      "name": "uuid without hyphens",
+      "deployment_id": "0123456789abcdef0123456789abcdef",
+      "artifact_sha256": "c51344c186e74ccb1ce5b5f6122362285d9dd3a4b125d442280de1dcacae8c9f",
+      "is_uuid": true
+    },
+    {
+      "name": "braced uuid",
+      "deployment_id": "{01234567-89ab-cdef-0123-456789abcdef}",
+      "artifact_sha256": "c51344c186e74ccb1ce5b5f6122362285d9dd3a4b125d442280de1dcacae8c9f",
+      "is_uuid": true
+    },
+    {
+      "name": "urn uuid",
+      "deployment_id": "urn:uuid:01234567-89ab-cdef-0123-456789abcdef",
+      "artifact_sha256": "c51344c186e74ccb1ce5b5f6122362285d9dd3a4b125d442280de1dcacae8c9f",
+      "is_uuid": true
+    },
+    {
+      "name": "uuid with spaces around it",
+      "deployment_id": "  01234567-89ab-cdef-0123-456789abcdef\n",
+      "artifact_sha256": "c51344c186e74ccb1ce5b5f6122362285d9dd3a4b125d442280de1dcacae8c9f",
+      "is_uuid": true
+    },
+    {
+      "name": "self-hosted runtime default",
+      "deployment_id": "local",
+      "artifact_sha256": "c60db6c68968a4122d6a5b494189b082ec376b4baf5eda146d42ed06e94e8107",
+      "is_uuid": false
+    },
+    {
+      "name": "custom id, case kept",
+      "deployment_id": "Prod-EU-1",
+      "artifact_sha256": "35b935c0365f8bc8e34b72d3f47c76450cc11bbd406e9f10cb5a8d5749ecd1cd",
+      "is_uuid": false
+    },
+    {
+      "name": "custom id with spaces around it",
+      "deployment_id": " local ",
+      "artifact_sha256": "c60db6c68968a4122d6a5b494189b082ec376b4baf5eda146d42ed06e94e8107",
+      "is_uuid": false
+    },
+    {
+      "name": "almost a uuid",
+      "deployment_id": "01234567-89ab-cdef-0123-456789abcde",
+      "artifact_sha256": "df7fbfe0bb65d794b79da0370eeccdf240d64b099075473e7680d1d961e8ab61",
+      "is_uuid": false
+    },
+    {
+      "name": "not ascii",
+      "deployment_id": "déploiement-1",
+      "artifact_sha256": "acbacb0fadc0a23537588441c4693fc216b1ac1496c342391bf86a40c24f3485",
+      "is_uuid": false
+    },
+    {
+      "name": "empty",
+      "deployment_id": "",
+      "artifact_sha256": null,
+      "is_uuid": false
+    },
+    {
+      "name": "only spaces",
+      "deployment_id": "   ",
+      "artifact_sha256": null,
+      "is_uuid": false
+    }
+  ]
+}

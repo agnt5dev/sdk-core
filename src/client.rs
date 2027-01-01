@@ -17,6 +17,7 @@ use crate::pb::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tonic::metadata::MetadataValue;
@@ -270,7 +271,20 @@ struct ConnectionAuth {
     workload_identity: bool,
 }
 
+/// Whether this worker has a way to get a runtime token.
+pub(crate) fn worker_has_credential() -> bool {
+    WorkerAuth::from_env() != WorkerAuth::Unauthenticated
+}
+
 async fn connection_auth(endpoint: String) -> Result<ConnectionAuth> {
+    let auth = resolve_connection_auth(endpoint).await?;
+    if worker_has_credential() {
+        crate::telemetry_auth::use_runtime_token(&auth.endpoint, &auth.interceptor.token);
+    }
+    Ok(auth)
+}
+
+async fn resolve_connection_auth(endpoint: String) -> Result<ConnectionAuth> {
     match WorkerAuth::from_env() {
         WorkerAuth::ServiceKey(source) => {
             let (endpoint, interceptor, tls, worker_id, authority) =
@@ -639,6 +653,23 @@ pub const TOOL_POLICY_V1_CAPABILITY: &str = "tool_policy_v1";
 /// with durable activation, since recorded steps replay only through
 /// BeginActivation.
 pub const RESUME_STATE_BY_REFERENCE_V1_CAPABILITY: &str = "resume_state_by_reference_v1";
+/// A step that asks a person a question, or waits for a signal, can run again
+/// after the pause and still get the answer to its own question. The runtime
+/// then lets the step go on after the pause, where it otherwise refuses it. A
+/// language binding opts in with `WorkerConfig::step_scoped_questions_v1`; it
+/// is advertised only with durable activation, since the runtime knows about a
+/// step only through its recorded start.
+pub const STEP_SCOPED_QUESTIONS_V1_CAPABILITY: &str = "step_scoped_questions_v1";
+/// The runtime returns the evidence recorded with a step's outcome when it
+/// answers a later begin for that step, and keeps that evidence out of run
+/// events. A language binding opts in with
+/// `WorkerConfig::activation_replay_evidence_v1`; it is advertised only with
+/// durable activation, and not when `AGNT5_STEP_STATE_RECOVERY=off`. A binding
+/// may record evidence it wants back only when the dispatch carries this name
+/// as `"true"`: other runtimes store the evidence but show it in run events.
+/// It must also ignore evidence it gets back without that: a decision carries
+/// whatever the runtime sent, also when this wasn't negotiated or is off.
+pub const ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY: &str = "activation_replay_evidence_v1";
 /// Lets a non-streaming pull job carry its lifecycle records inside
 /// `CompleteJob` instead of appending them one RPC at a time. Always optional;
 /// `AGNT5_PULL_COMPLETION_LIFECYCLE=disabled` stops advertising it.
@@ -664,6 +695,13 @@ pub const ACTIVATION_WRITES_V1_CAPABILITY: &str = "activation_writes_v1";
 /// `AGNT5_RUN_STARTED_ON_RECEIPT=disabled` stops advertising it.
 pub(crate) const RUN_STARTED_ON_RECEIPT_CAPABILITY: Option<&str> =
     Some("run_started_on_receipt_v1");
+/// Dispatch metadata key saying why this worker can't use the durable steps
+/// its runtime offers, and how to fix it. A language SDK refuses steps and
+/// pauses with this text: run without a record, they would run again after a
+/// restart. Absent when durable steps are in use, and when the runtime offers
+/// none, where an SDK keeps its older checkpoints. The worker sets it; a value
+/// from the run's own metadata is removed.
+pub const DURABLE_ACTIVATION_UNAVAILABLE_METADATA: &str = "durable_activation_unavailable";
 
 fn pull_completion_lifecycle_enabled() -> bool {
     !std::env::var("AGNT5_PULL_COMPLETION_LIFECYCLE")
@@ -804,6 +842,8 @@ pub struct WorkerCoordinatorClient {
     client: WorkerCoordinatorServiceClient<AuthenticatedChannel>,
     engine_client: EngineServiceClient<AuthenticatedChannel>,
     negotiated_protocol_capabilities: Arc<RwLock<Vec<String>>>,
+    /// The runtime offers durable steps and this worker didn't accept them.
+    durable_activation_withheld: Arc<AtomicBool>,
     authoritative_worker_id: Option<String>,
     external_worker_authority: Option<ExternalWorkerAuthority>,
     identity_authorization: Option<Arc<RwLock<Option<MetadataValue<tonic::metadata::Ascii>>>>>,
@@ -924,6 +964,7 @@ impl WorkerCoordinatorClient {
             client,
             engine_client,
             negotiated_protocol_capabilities: Arc::new(RwLock::new(Vec::new())),
+            durable_activation_withheld: Arc::new(AtomicBool::new(false)),
             authoritative_worker_id,
             external_worker_authority,
             identity_authorization,
@@ -981,6 +1022,21 @@ impl WorkerCoordinatorClient {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *capabilities = negotiated;
+        let durable = |capabilities: &[String]| {
+            capabilities
+                .iter()
+                .any(|capability| capability == DURABLE_ACTIVATION_V1_CAPABILITY)
+        };
+        self.durable_activation_withheld.store(
+            durable(runtime_supported) && !durable(worker_supported),
+            Ordering::Release,
+        );
+    }
+
+    /// Whether the runtime offers durable steps that this worker's own
+    /// settings keep it from using. Clones share the same session state.
+    pub(crate) fn durable_activation_withheld(&self) -> bool {
+        self.durable_activation_withheld.load(Ordering::Acquire)
     }
 
     /// Return whether this worker session actually negotiated a protocol
@@ -1587,6 +1643,12 @@ const ENGINE_POOL_SIZE: usize = 8;
 const ENGINE_RPC_RETRY_ATTEMPTS: usize = 20;
 const ENGINE_ACTIVATION_RPC_ATTEMPTS: usize = 6;
 const ENGINE_RPC_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long publishing one batch of live events is retried, tries and pauses
+/// together. A step waits on this before it is recorded, so it has to end well
+/// inside the step's lease: 60 seconds by default, of which half can be used up
+/// when the lease is next renewed. The first try keeps the connection's own
+/// limit, so a slow runtime is given as long as before.
+const ENGINE_EVENT_STREAM_RETRY_FOR: Duration = Duration::from_secs(10);
 
 pub(crate) fn is_retryable_engine_status(status: &tonic::Status) -> bool {
     let message = status.message().to_ascii_lowercase();
@@ -1673,9 +1735,12 @@ fn validate_append_batch_response(response: &AppendBatchResponse, expected: usiz
     Ok(response.written_count)
 }
 
+fn engine_retry_delay(attempt: usize) -> Duration {
+    ENGINE_RPC_RETRY_DELAY * (attempt + 1) as u32
+}
+
 async fn sleep_engine_retry(attempt: usize) {
-    let multiplier = (attempt + 1) as u32;
-    tokio::time::sleep(ENGINE_RPC_RETRY_DELAY * multiplier).await;
+    tokio::time::sleep(engine_retry_delay(attempt)).await;
 }
 
 /// The begin outcome as a metric label. Outcomes 7 and 8 come from the
@@ -2355,6 +2420,10 @@ impl EngineClient {
     /// Publish a bounded batch of ephemeral events and wait until the runtime
     /// acknowledges every frame. Closing each batch supplies the ordering
     /// barrier needed before a durable terminal event is appended.
+    ///
+    /// A temporary failure is retried for up to ten seconds with the whole
+    /// batch, because the runtime doesn't say how much of it arrived. A viewer
+    /// can then see a line twice. A refusal is returned at once.
     pub async fn stream_events(&mut self, mut events: Vec<EventStreamMessage>) -> Result<i64> {
         if events.is_empty() {
             return Ok(0);
@@ -2365,17 +2434,45 @@ impl EngineClient {
             }
         }
         let expected = events.len() as i64;
-        let response = self
-            .next_client()
-            .await?
-            .event_stream(tokio_stream::iter(events))
-            .await
-            .map_err(|status| SdkError::Connection {
-                message: format!("Engine EventStream failed: {status}"),
-                code: crate::error::ErrorCode::ConnectionFailed,
-                source: None,
-            })?
-            .into_inner();
+        let retry_until = tokio::time::Instant::now() + ENGINE_EVENT_STREAM_RETRY_FOR;
+        let mut attempt = 0;
+        let response = loop {
+            let client = self.next_client().await?;
+            let publish = client.event_stream(tokio_stream::iter(events.clone()));
+            let outcome = if attempt == 0 {
+                publish.await
+            } else {
+                tokio::time::timeout_at(retry_until, publish)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(tonic::Status::deadline_exceeded(
+                            "the runtime did not acknowledge the events in time",
+                        ))
+                    })
+            };
+            match outcome {
+                Ok(response) => break response.into_inner(),
+                Err(status)
+                    if is_retryable_engine_status(&status)
+                        && tokio::time::Instant::now() + engine_retry_delay(attempt)
+                            < retry_until =>
+                {
+                    debug!(
+                        attempt = attempt + 1,
+                        "Engine EventStream hit retryable gRPC status: {}", status
+                    );
+                    sleep_engine_retry(attempt).await;
+                    attempt += 1;
+                }
+                Err(status) => {
+                    return Err(SdkError::Connection {
+                        message: format!("Engine EventStream failed: {status}"),
+                        code: crate::error::ErrorCode::ConnectionFailed,
+                        source: None,
+                    })
+                }
+            }
+        };
         if !response.success || response.events_received != expected {
             return Err(SdkError::Connection {
                 message: format!(
@@ -2586,10 +2683,32 @@ mod tests {
             ),
             engine_client: EngineServiceClient::with_interceptor(channel, interceptor),
             negotiated_protocol_capabilities: Arc::new(RwLock::new(Vec::new())),
+            durable_activation_withheld: Arc::new(AtomicBool::new(false)),
             authoritative_worker_id: None,
             external_worker_authority: None,
             identity_authorization: None,
             workload_authorization,
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_steps_are_withheld_only_when_the_runtime_offers_them() {
+        let durable = vec![DURABLE_ACTIVATION_V1_CAPABILITY.to_string()];
+        let client = coordinator_client(None);
+        assert!(!client.durable_activation_withheld(), "not registered yet");
+        for (worker, runtime, withheld) in [
+            (vec![], durable.clone(), true),
+            (vec![], vec![], false),
+            (durable.clone(), vec![], false),
+            (vec![], durable.clone(), true),
+            (durable.clone(), durable.clone(), false),
+        ] {
+            client.retain_negotiated_protocol_capabilities(&worker, &runtime);
+            assert_eq!(
+                client.clone().durable_activation_withheld(),
+                withheld,
+                "worker {worker:?}, runtime {runtime:?}"
+            );
         }
     }
 
@@ -2654,6 +2773,65 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), rotated)
             .await
             .unwrap();
+    }
+
+    /// Runs only as the child of the test below, which sets the environment of
+    /// a hosted worker.
+    #[tokio::test]
+    async fn telemetry_token_child_connects_and_exports() {
+        use otlp_tonic::service::Interceptor as _;
+
+        if std::env::var_os("AGNT5_TEST_TELEMETRY_TOKEN_CHILD").is_none() {
+            return;
+        }
+        let mut telemetry =
+            crate::telemetry_auth::TelemetryAuth::new("https://grpc.example.com:443");
+        connection_auth("https://grpc.example.com".to_string())
+            .await
+            .unwrap();
+        let request = telemetry.call(otlp_tonic::Request::new(())).unwrap();
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer from-the-broker"
+        );
+    }
+
+    #[tokio::test]
+    async fn connecting_gives_telemetry_the_runtime_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker = format!("http://{}", listener.local_addr().unwrap());
+        let answer = serde_json::json!({
+            "token": "from-the-broker",
+            "expires_at": chrono::Utc::now() + chrono::Duration::minutes(10),
+        })
+        .to_string();
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let answer = answer.clone();
+                async move { ([("content-type", "application/json")], answer) }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let token_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token_file.path(), "pod-token").unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "client::tests::telemetry_token_child_connects_and_exports",
+            ])
+            .env_remove("AGNT5_API_KEY_FILE")
+            .env("AGNT5_TEST_TELEMETRY_TOKEN_CHILD", "1")
+            .env("AGNT5_WORKLOAD_BROKER_URL", broker)
+            .env("AGNT5_WORKLOAD_TOKEN_FILE", token_file.path())
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed or ran no test:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]
@@ -3326,3 +3504,7 @@ pub struct CheckpointResult {
     /// Cached output if memoized
     pub cached_output: Option<Vec<u8>>,
 }
+
+#[cfg(test)]
+#[path = "client_event_stream_tests.rs"]
+mod event_stream_tests;

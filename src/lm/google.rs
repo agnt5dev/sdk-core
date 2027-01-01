@@ -261,24 +261,9 @@ impl LanguageModel for GoogleProvider {
             telemetry::create_gen_ai_span("google", &request.model, request.otel_context.clone());
         telemetry::set_request_attributes(&mut span, &request);
 
-        let capture_content = telemetry::should_capture_content();
-        telemetry::set_tool_request_attributes(&mut span, &request, capture_content);
-
-        if capture_content {
-            if let Some(system_prompt) = &request.system_prompt {
-                let system_instructions = telemetry::serialize_system_instructions(system_prompt);
-                span.set_attribute(opentelemetry::KeyValue::new(
-                    telemetry::attributes::SYSTEM_INSTRUCTIONS,
-                    system_instructions.to_string(),
-                ));
-            }
-
-            let input_messages = telemetry::serialize_input_messages(&request);
-            span.set_attribute(opentelemetry::KeyValue::new(
-                telemetry::attributes::INPUT_MESSAGES,
-                input_messages.to_string(),
-            ));
-        }
+        let capture = telemetry::ContentCapture::for_request(&request);
+        telemetry::set_tool_request_attributes(&mut span, &request, &capture);
+        telemetry::set_request_content(&mut span, &request, &capture);
 
         let start = std::time::Instant::now();
 
@@ -315,7 +300,7 @@ impl LanguageModel for GoogleProvider {
 
         match result {
             Ok(response) => {
-                telemetry::set_response_attributes(&mut span, &response, capture_content);
+                telemetry::set_response_attributes(&mut span, &response, &capture);
 
                 if let Some(usage) = &response.usage {
                     if let (Some(input_tokens), Some(output_tokens)) =
@@ -350,24 +335,9 @@ impl LanguageModel for GoogleProvider {
         telemetry::set_request_attributes(&mut span, &request);
         span.set_attribute(opentelemetry::KeyValue::new("llm.streaming", true));
 
-        let capture_content = telemetry::should_capture_content();
-        telemetry::set_tool_request_attributes(&mut span, &request, capture_content);
-
-        if capture_content {
-            if let Some(system_prompt) = &request.system_prompt {
-                let system_instructions = telemetry::serialize_system_instructions(system_prompt);
-                span.set_attribute(opentelemetry::KeyValue::new(
-                    telemetry::attributes::SYSTEM_INSTRUCTIONS,
-                    system_instructions.to_string(),
-                ));
-            }
-
-            let input_messages = telemetry::serialize_input_messages(&request);
-            span.set_attribute(opentelemetry::KeyValue::new(
-                telemetry::attributes::INPUT_MESSAGES,
-                input_messages.to_string(),
-            ));
-        }
+        let capture = telemetry::ContentCapture::for_request(&request);
+        telemetry::set_tool_request_attributes(&mut span, &request, &capture);
+        telemetry::set_request_content(&mut span, &request, &capture);
 
         let start = std::time::Instant::now();
 
@@ -1377,11 +1347,9 @@ impl SseDecoder {
 
         let mut events = Vec::new();
         loop {
-            if let Some(idx) = find_event_delimiter(&self.buffer) {
-                let (event, remaining) = self.buffer.split_at(idx);
-                let delimiter_len = delimiter_length(remaining);
+            if let Some((event, remaining)) = super::sse::split_event(&self.buffer) {
                 let event = event.to_string();
-                self.buffer = remaining[delimiter_len..].to_string();
+                self.buffer = remaining.to_string();
 
                 let mut data = String::new();
                 for line in event.lines() {
@@ -1402,18 +1370,6 @@ impl SseDecoder {
         }
 
         Ok(events)
-    }
-}
-
-fn find_event_delimiter(buffer: &str) -> Option<usize> {
-    buffer.find("\n\n").or_else(|| buffer.find("\r\n\r\n"))
-}
-
-fn delimiter_length(remaining: &str) -> usize {
-    if remaining.starts_with("\r\n\r\n") {
-        4
-    } else {
-        2
     }
 }
 
