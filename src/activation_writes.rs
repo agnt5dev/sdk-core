@@ -203,8 +203,20 @@ fn writes_off_for(off: &SessionsOff, session: &str) -> Option<String> {
 #[derive(Default)]
 struct Waiters {
     next: AtomicU64,
-    waiting: StdMutex<HashMap<u64, Waiter>>,
+    state: StdMutex<WaitersState>,
 }
+
+#[derive(Default)]
+struct WaitersState {
+    waiting: HashMap<u64, Waiter>,
+    /// The attempts stopped last, oldest first. A binding can stop an attempt
+    /// just before one of its writes gets here, and that write must not wait.
+    stopped: VecDeque<(String, Vec<u8>)>,
+}
+
+/// Only a write already on its way when its attempt was stopped needs this, so
+/// it has to outlast a moment and not the worker.
+const STOPPED_ATTEMPTS_KEPT: usize = 1_024;
 
 struct Waiter {
     run_id: String,
@@ -219,44 +231,68 @@ struct Waiting<'a> {
 }
 
 impl Waiters {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Waiter>> {
-        self.waiting
+    fn lock(&self) -> std::sync::MutexGuard<'_, WaitersState> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The receiver resolves when the attempt is stopped, at once if it
+    /// already was.
     fn enter(&self, scope: &RunWriteScope) -> (Waiting<'_>, oneshot::Receiver<()>) {
         let (stop, stopped) = oneshot::channel();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.lock().insert(
-            id,
-            Waiter {
-                run_id: scope.run_id.clone(),
-                lease_authority: scope.lease_authority.clone(),
-                stop,
-            },
-        );
+        let mut state = self.lock();
+        let over = state.stopped.iter().any(|(run_id, lease_authority)| {
+            *run_id == scope.run_id && *lease_authority == scope.lease_authority
+        });
+        if over {
+            let _ = stop.send(());
+        } else {
+            state.waiting.insert(
+                id,
+                Waiter {
+                    run_id: scope.run_id.clone(),
+                    lease_authority: scope.lease_authority.clone(),
+                    stop,
+                },
+            );
+        }
         (Waiting { waiters: self, id }, stopped)
     }
 
     fn stop(&self, run_id: &str, lease_authority: &[u8]) {
-        let mut waiting = self.lock();
-        let ids: Vec<u64> = waiting
+        let mut state = self.lock();
+        let ids: Vec<u64> = state
+            .waiting
             .iter()
             .filter(|(_, waiter)| {
                 waiter.run_id == run_id && waiter.lease_authority == lease_authority
             })
             .map(|(id, _)| *id)
             .collect();
-        for waiter in ids.into_iter().filter_map(|id| waiting.remove(&id)) {
+        for waiter in ids
+            .into_iter()
+            .filter_map(|id| state.waiting.remove(&id))
+            .collect::<Vec<_>>()
+        {
             let _ = waiter.stop.send(());
         }
+        // Without a lease the attempt can't be told from the run's next one.
+        let attempt = (run_id.to_string(), lease_authority.to_vec());
+        if lease_authority.is_empty() || state.stopped.contains(&attempt) {
+            return;
+        }
+        if state.stopped.len() >= STOPPED_ATTEMPTS_KEPT {
+            state.stopped.pop_front();
+        }
+        state.stopped.push_back(attempt);
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.waiters.lock().remove(&self.id);
+        self.waiters.lock().waiting.remove(&self.id);
     }
 }
 
@@ -317,8 +353,9 @@ impl ActivationWriteQueue {
 
     /// Stop the writes of an attempt that no longer holds its run: its lease
     /// was lost, the run was cancelled, or the worker is shutting down. Their
-    /// submits answer `STALE_AUTHORITY` at once and they don't go again. A
-    /// write already in a call may still be recorded.
+    /// submits answer `STALE_AUTHORITY` at once and they don't go again, and so
+    /// does one that gets here later. A write already in a call may still be
+    /// recorded.
     ///
     /// A binding that can drop a waiting [`submit`](Self::submit) needn't call
     /// this.
@@ -1973,6 +2010,34 @@ mod tests {
 
     /// Stopped while its write is in a call: the caller is told at once, and
     /// whatever the call answers, the write doesn't go again.
+    fn is_over(error: &SdkError) -> bool {
+        matches!(
+            error,
+            SdkError::Activation {
+                code: ErrorCode::StaleAuthority,
+                ..
+            }
+        )
+    }
+
+    #[tokio::test]
+    async fn a_write_that_gets_here_after_its_attempt_stopped_is_not_sent() {
+        let transport = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        queue.stop_attempt("run-a", b"lease-1");
+
+        let error = queue.submit(scope("run-a"), step("a")).await.unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(transport.calls().is_empty());
+
+        let next = RunWriteScope {
+            lease_authority: b"lease-2".to_vec(),
+            ..scope("run-a")
+        };
+        queue.submit(next, step("a")).await.unwrap();
+        queue.submit(scope("run-b"), step("a")).await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_attempt_stopped_during_a_call_does_not_wait_for_its_answer() {
         let inner = FakeTransport::new(|_, request| {
