@@ -4471,8 +4471,7 @@ impl Worker {
     /// batch was recorded but whose answer was lost, as when a leader stops
     /// between the two, are recorded twice.
     ///
-    /// Live-only events that go with the step never fail it, and hold it up only
-    /// for a moment.
+    /// Live-only events never fail the step, and hold it up only for a moment.
     pub async fn write_step(
         &self,
         queue: &ActivationWriteQueue,
@@ -4493,7 +4492,23 @@ impl Worker {
     /// the front of the queue in order, also when the caller stops waiting. A
     /// batch the runtime refused for good is dropped.
     async fn flush_run_events(&self, run_id: &str, lease: &str, live: LiveEvents) -> Result<()> {
-        let _flush_guard = self.journal_flush_locks.lock_run(run_id).await;
+        // One moment for the whole flush: the background flusher can hold the
+        // run's barrier for a live stream of its own.
+        let live_until = tokio::time::Instant::now() + LIVE_EVENTS_MAY_HOLD_A_STEP_FOR;
+        let _flush_guard = match live {
+            LiveEvents::Acknowledged => self.journal_flush_locks.lock_run(run_id).await,
+            LiveEvents::BestEffort => {
+                let barrier = self.journal_flush_locks.lock_run(run_id);
+                tokio::pin!(barrier);
+                match tokio::time::timeout_at(live_until, &mut barrier).await {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let _waiting = self.journal_flush_locks.live.step_waits(run_id);
+                        barrier.await
+                    }
+                }
+            }
+        };
         let authority_run_id = run_id.split(':').next().unwrap_or(run_id);
         if self.attempts.is_revoked(authority_run_id, lease) {
             return Err(lost_authority(format!(
@@ -4572,8 +4587,13 @@ impl Worker {
                     }
                 }
                 LiveEvents::BestEffort => {
-                    self.send_live_events_beside_a_step(engine.clone(), run_id, transient)
-                        .await;
+                    self.send_live_events_beside_a_step(
+                        engine.clone(),
+                        run_id,
+                        transient,
+                        live_until,
+                    )
+                    .await;
                 }
             }
             taken.events.retain(|event| !event.is_sse_only);
@@ -4602,7 +4622,8 @@ impl Worker {
         Ok(())
     }
 
-    /// Send live-only events ahead of a step, and wait only a moment for them.
+    /// Send live-only events ahead of a step, and wait for them only until
+    /// `live_until`.
     /// What takes longer goes on by itself, in order with the run's next ones.
     /// It is dropped if the runtime doesn't take it, or if it isn't done soon
     /// after the run has something else to send.
@@ -4611,6 +4632,7 @@ impl Worker {
         mut engine: EngineClient,
         run_id: &str,
         events: Vec<EventStreamMessage>,
+        live_until: tokio::time::Instant,
     ) {
         let queue = self.journal_queue.clone();
         let sent_for = run_id.to_string();
@@ -4626,7 +4648,11 @@ impl Worker {
         };
         self.journal_flush_locks
             .live
-            .send(run_id, LIVE_EVENTS_MAY_HOLD_A_STEP_FOR, sending)
+            .send(
+                vec![run_id.to_string()],
+                tokio::time::sleep_until(live_until),
+                sending,
+            )
             .await;
     }
 
@@ -7435,12 +7461,14 @@ impl Worker {
                         };
                         let run_ids = journal_queue.peek_batch_run_ids(drain_limit);
                         let _flush_guards = journal_flush_locks.lock_runs(run_ids.clone()).await;
+                        let locked_runs: HashSet<_> = run_ids.into_iter().collect();
                         // A run whose live events are still on their way keeps
                         // its next ones queued. Waiting for them here would hold
                         // up every run in the batch.
-                        let protected_runs: HashSet<_> = run_ids
-                            .into_iter()
+                        let protected_runs: HashSet<_> = locked_runs
+                            .iter()
                             .filter(|run_id| !journal_flush_locks.live.is_sending(run_id))
+                            .cloned()
                             .collect();
                         let batch: Vec<_> = journal_queue
                             .drain_batch_for_runs(drain_limit, &protected_runs)
@@ -7545,14 +7573,45 @@ impl Worker {
                                 .collect();
 
                             if let Some(ref mut eng) = engine {
-                                let streamed = match eng.stream_events(transient_events).await {
-                                    Ok(count) => count as usize,
-                                    Err(e) => {
-                                        warn!("Flush task: Engine EventStream failed: {}", e);
-                                        journal_queue.record_error();
-                                        0
+                                let mut live_runs: Vec<_> = transient_events
+                                    .iter()
+                                    .map(|event| event.run_id.clone())
+                                    .collect();
+                                live_runs.sort_unstable();
+                                live_runs.dedup();
+                                let streamed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                                let sending = {
+                                    let mut engine = eng.clone();
+                                    let queue = journal_queue.clone();
+                                    let streamed = streamed.clone();
+                                    async move {
+                                        match engine.stream_events(transient_events).await {
+                                            Ok(count) => streamed.store(
+                                                count as usize,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            ),
+                                            Err(e) => {
+                                                warn!(
+                                                    "Flush task: Engine EventStream failed: {}",
+                                                    e
+                                                );
+                                                queue.record_error();
+                                            }
+                                        }
                                     }
                                 };
+                                // A step behind this batch stops the wait, not
+                                // the send.
+                                if !live_runs.is_empty() {
+                                    let live = &journal_flush_locks.live;
+                                    live.send(
+                                        live_runs,
+                                        live.until_a_step_waits(&locked_runs),
+                                        sending,
+                                    )
+                                    .await;
+                                }
+                                let streamed = streamed.load(std::sync::atomic::Ordering::Relaxed);
                                 if records.is_empty() {
                                     if streamed > 0 {
                                         journal_queue.record_sent_batch(streamed, streamed);

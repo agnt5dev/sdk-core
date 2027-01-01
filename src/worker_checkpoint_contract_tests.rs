@@ -1696,3 +1696,37 @@ async fn the_background_flusher_leaves_a_run_alone_while_its_live_events_are_on_
     flusher.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn a_step_does_not_wait_for_the_live_events_the_background_flusher_is_sending() {
+    let gate = LiveGate::closed();
+    let (worker, mut calls, persisted, server) = gated_worker_from(None, Some(gate.clone())).await;
+    worker
+        .streaming_runs
+        .lock()
+        .unwrap()
+        .insert("run".into(), true);
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("output.delta", "live-1");
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+    while gate.most_open() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    run.emit("output.delta", "live-2");
+    let started = Instant::now();
+    run.write_step().await.unwrap().unwrap();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(1), "the step waited {took:?}");
+
+    // Nothing is lost or out of order once the runtime takes them.
+    run.emit("output.delta", "live-3");
+    run.emit("workflow.note", "1");
+    gate.open_after(Duration::from_millis(300));
+    let append = next_append(&mut calls).await;
+    assert_eq!(gate.taken(), ["live-1", "live-2", "live-3"]);
+    assert_eq!(gate.most_open(), 1);
+    append.ack.send(Ok(())).unwrap();
+    flusher.abort();
+    server.abort();
+}
