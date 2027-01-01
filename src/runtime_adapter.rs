@@ -428,6 +428,17 @@ struct GoogleRpcStatus {
 
 const ACTIVATION_ERROR_DETAIL_TYPE_URL: &str = "type.googleapis.com/api.v1.ActivationErrorDetail";
 
+/// Whether the runtime said it can't tell if a write was recorded. It says so
+/// when the append's answer was lost inside the runtime, or when a new leader
+/// can't read the record yet, so nothing was decided about the activation.
+pub(crate) fn write_outcome_is_unknown(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unavailable
+        && decode_activation_error_detail(status.details()).is_some_and(|detail| {
+            ActivationErrorCode::try_from(detail.code)
+                == Ok(ActivationErrorCode::UnknownWriteOutcome)
+        })
+}
+
 fn decode_activation_error_detail(bytes: &[u8]) -> Option<ActivationErrorDetail> {
     if let Ok(envelope) = GoogleRpcStatus::decode(bytes) {
         if let Some(detail) = envelope
