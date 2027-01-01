@@ -1859,15 +1859,19 @@ fn activation_retry_delay(attempt: usize) -> Duration {
         .mul_f64(rand::rng().random_range(0.5..=1.5))
 }
 
-/// Whether an activation command goes again after `delay`. The first few sends
-/// don't count against the time, because one that hangs can use it all up.
+/// Whether an activation command goes again after `delay`. Besides a runtime
+/// that can't be reached, that is for one that can't tell whether the command
+/// was recorded: a repeat gets the recorded answer, or records it. The first
+/// few sends don't count against the time, because one that hangs can use it
+/// all up.
 fn should_retry_activation_status(
     status: &tonic::Status,
     attempt: usize,
     give_up_at: tokio::time::Instant,
     delay: Duration,
 ) -> bool {
-    activation_status_is_temporary(status)
+    (activation_status_is_temporary(status)
+        || crate::runtime_adapter::write_outcome_is_unknown(status))
         && (attempt + 1 < ENGINE_ACTIVATION_RPC_ATTEMPTS
             || tokio::time::Instant::now() + delay < give_up_at)
 }

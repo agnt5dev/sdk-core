@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tonic::codegen::{BoxFuture, Service};
 
-/// Refuses every call until `back_at`, then answers each with the default
-/// response. Keeps the path of every call.
+/// Refuses every call with `away` until `back_at`, then answers each with the
+/// default response. Keeps the path of every call.
 #[derive(Clone)]
 struct Runtime {
     back_at: tokio::time::Instant,
+    away: tonic::Status,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -23,7 +24,11 @@ impl tonic::server::NamedService for Runtime {
     const NAME: &'static str = "api.v1.EngineService";
 }
 
-struct Answer<Req, Resp>(tokio::time::Instant, std::marker::PhantomData<(Req, Resp)>);
+struct Answer<Req, Resp>(
+    tokio::time::Instant,
+    tonic::Status,
+    std::marker::PhantomData<(Req, Resp)>,
+);
 
 impl<Req, Resp: Default + Send + 'static> tonic::server::UnaryService<Req> for Answer<Req, Resp> {
     type Response = Resp;
@@ -31,11 +36,12 @@ impl<Req, Resp: Default + Send + 'static> tonic::server::UnaryService<Req> for A
 
     fn call(&mut self, _request: tonic::Request<Req>) -> Self::Future {
         let back = tokio::time::Instant::now() >= self.0;
+        let away = self.1.clone();
         Box::pin(async move {
             if back {
                 Ok(tonic::Response::new(Resp::default()))
             } else {
-                Err(tonic::Status::unavailable("no healthy upstream"))
+                Err(away)
             }
         })
     }
@@ -53,11 +59,11 @@ impl Service<http::Request<tonic::body::Body>> for Runtime {
     fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
         let path = request.uri().path().to_string();
         self.calls.lock().unwrap().push(path.clone());
-        let back_at = self.back_at;
+        let (back_at, away) = (self.back_at, self.away.clone());
         macro_rules! answer {
             ($request:ty, $response:ty) => {{
                 let codec = tonic_prost::ProstCodec::<$response, $request>::default();
-                let service = Answer::<$request, $response>(back_at, Default::default());
+                let service = Answer::<$request, $response>(back_at, away, Default::default());
                 Ok(tonic::server::Grpc::new(codec)
                     .unary(service, request)
                     .await)
@@ -78,10 +84,15 @@ impl Service<http::Request<tonic::body::Body>> for Runtime {
 }
 
 async fn runtime_back_after(outage: Duration) -> (EngineClient, Runtime) {
+    runtime_answering(tonic::Status::unavailable("no healthy upstream"), outage).await
+}
+
+async fn runtime_answering(away: tonic::Status, outage: Duration) -> (EngineClient, Runtime) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let runtime = Runtime {
         back_at: tokio::time::Instant::now() + outage,
+        away,
         calls: Arc::default(),
     };
     let service = runtime.clone();
@@ -163,4 +174,44 @@ async fn a_run_handed_to_another_worker_of_the_process_is_not_lost() {
         })
         .await
         .unwrap();
+}
+
+fn typed(code: crate::pb::ActivationErrorCode) -> tonic::Status {
+    use prost::Message;
+    let detail = crate::pb::ActivationErrorDetail {
+        code: code as i32,
+        ..Default::default()
+    };
+    let details = detail.encode_to_vec().into();
+    tonic::Status::with_details(tonic::Code::Unavailable, "typed answer", details)
+}
+
+/// A new leader answers this while it can't read a record the last one wrote.
+#[tokio::test]
+async fn an_activation_command_goes_again_when_its_outcome_is_unknown() {
+    let away = typed(crate::pb::ActivationErrorCode::UnknownWriteOutcome);
+    let (client, _) = runtime_answering(away, Duration::from_millis(700)).await;
+    let (mut begin, mut complete, mut fail, mut suspend) =
+        (client.clone(), client.clone(), client.clone(), client);
+    let (begin, complete, fail, suspend) = tokio::join!(
+        begin.begin_activation(BeginActivationRequest::default()),
+        complete.complete_activation(CompleteActivationRequest::default()),
+        fail.fail_activation(FailActivationRequest::default()),
+        suspend.suspend_activation(SuspendActivationRequest::default()),
+    );
+    begin.expect("begin");
+    complete.expect("complete");
+    fail.expect("fail");
+    suspend.expect("suspend");
+}
+
+#[tokio::test]
+async fn a_decided_answer_is_final() {
+    let away = typed(crate::pb::ActivationErrorCode::PayloadConflict);
+    let (mut client, runtime) = runtime_answering(away, Duration::from_secs(600)).await;
+    client
+        .complete_activation(CompleteActivationRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(runtime.calls(), 1);
 }
