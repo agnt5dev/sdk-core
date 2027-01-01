@@ -15,6 +15,7 @@ use crate::pb::{
     RuntimeMessage, ServiceMessage, SuspendActivationRequest, SuspendActivationResponse,
     WriteActivationsRequest, WriteActivationsResponse,
 };
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1718,6 +1719,14 @@ pub async fn create_ee_event_stream(
 const ENGINE_POOL_SIZE: usize = 8;
 const ENGINE_RPC_RETRY_ATTEMPTS: usize = 20;
 const ENGINE_ACTIVATION_RPC_ATTEMPTS: usize = 6;
+/// How long an activation command is sent again while the runtime can't be
+/// reached. Long enough for a coordinator restart and most leader changes. A
+/// lease lasts 60 seconds by default and half of it can be used up when it is
+/// next renewed, so this ends before a lease that can't be renewed does.
+const ENGINE_ACTIVATION_RETRY_FOR: Duration = Duration::from_secs(25);
+/// The longest wait between two sends, before up to half more or less, so the
+/// runs of a worker that failed together don't come back together.
+const ENGINE_ACTIVATION_MAX_RETRY_DELAY: Duration = Duration::from_millis(1_500);
 const ENGINE_RPC_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// How long publishing one batch of live events is retried, tries and pauses
 /// together. A step waits on this before it is recorded, so it has to end well
@@ -1839,10 +1848,43 @@ pub fn begin_outcome_label(outcome: i32) -> &'static str {
     }
 }
 
-fn should_retry_activation_status(status: &tonic::Status, attempt: usize) -> bool {
-    attempt + 1 < ENGINE_ACTIVATION_RPC_ATTEMPTS
-        && status.details().is_empty()
-        && is_retryable_engine_status(status)
+fn activation_status_is_temporary(status: &tonic::Status) -> bool {
+    // A status with typed details is the runtime's own answer.
+    status.details().is_empty() && is_retryable_engine_status(status)
+}
+
+fn activation_retry_delay(attempt: usize) -> Duration {
+    engine_retry_delay(attempt)
+        .min(ENGINE_ACTIVATION_MAX_RETRY_DELAY)
+        .mul_f64(rand::rng().random_range(0.5..=1.5))
+}
+
+/// Whether an activation command goes again after `delay`. The first few sends
+/// don't count against the time, because one that hangs can use it all up.
+fn should_retry_activation_status(
+    status: &tonic::Status,
+    attempt: usize,
+    give_up_at: tokio::time::Instant,
+    delay: Duration,
+) -> bool {
+    activation_status_is_temporary(status)
+        && (attempt + 1 < ENGINE_ACTIVATION_RPC_ATTEMPTS
+            || tokio::time::Instant::now() + delay < give_up_at)
+}
+
+/// The error for an activation command whose attempt lost its run while the
+/// runtime couldn't be reached. `STALE_AUTHORITY` is what the runtime would
+/// answer, and what a language SDK ends an attempt on without failing its run.
+fn attempt_lost_its_run(operation: &str, run_id: &str) -> SdkError {
+    SdkError::Activation {
+        message: format!(
+            "{operation} stopped: this worker no longer holds run `{run_id}`; \
+             the command may have been recorded"
+        ),
+        code: crate::error::ErrorCode::StaleAuthority,
+        activation_id: None,
+        attempt: None,
+    }
 }
 
 /// Client for communicating with the AGNT5 Engine.
@@ -1979,39 +2021,92 @@ impl EngineClient {
         Ok(&mut self.clients[idx])
     }
 
+    /// Send one activation command until the runtime answers it.
+    ///
+    /// The exact command goes again after a temporary failure, for
+    /// [`ENGINE_ACTIVATION_RETRY_FOR`] and at least
+    /// [`ENGINE_ACTIVATION_RPC_ATTEMPTS`] times, and only while this worker
+    /// holds the run. That is safe for each of them, also when the first answer
+    /// was lost after the runtime recorded the command:
+    ///
+    /// - A begin finds the step active under the same session and lease, and
+    ///   answers the attempt and fence it gave out first.
+    /// - A completion or failure finds the same settlement and answers its
+    ///   first receipt.
+    /// - A suspension finds the same timer and keeps its first deadline.
+    ///
+    /// When another attempt has gone on with the step since, each of them is
+    /// refused and writes nothing.
+    async fn activation_call<Req, Resp, Call>(
+        &mut self,
+        operation: &'static str,
+        run_id: &str,
+        request: Req,
+        call: Call,
+    ) -> Result<Resp>
+    where
+        Req: Clone,
+        Call: for<'a> Fn(
+            &'a mut EngineServiceClient<AuthenticatedChannel>,
+            Req,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<tonic::Response<Resp>, tonic::Status>,
+                    > + Send
+                    + 'a,
+            >,
+        >,
+    {
+        let give_up_at = tokio::time::Instant::now() + ENGINE_ACTIVATION_RETRY_FOR;
+        let lost = crate::worker::run_is_lost(run_id);
+        tokio::pin!(lost);
+        let mut attempt = 0;
+        loop {
+            let client = self.next_client().await?;
+            let status = tokio::select! {
+                biased;
+                answer = call(client, request.clone()) => match answer {
+                    Ok(response) => return Ok(response.into_inner()),
+                    Err(status) => status,
+                },
+                () = &mut lost => return Err(attempt_lost_its_run(operation, run_id)),
+            };
+            let delay = activation_retry_delay(attempt);
+            if !should_retry_activation_status(&status, attempt, give_up_at, delay) {
+                return Err(activation_status(operation, status));
+            }
+            debug!(
+                attempt = attempt + 1,
+                status = %status,
+                operation,
+                "activation command hit a transient gRPC status; retrying the exact command"
+            );
+            attempt += 1;
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = &mut lost => return Err(attempt_lost_its_run(operation, run_id)),
+            }
+        }
+    }
+
     /// Admit one logical activation and return the journal-authoritative decision.
     pub async fn begin_activation(
         &mut self,
         request: BeginActivationRequest,
     ) -> Result<BeginActivationResponse> {
-        let mut timer = crate::core_metrics::RpcTimer::new(&request.run_id, "begin");
-        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
-            match self
-                .next_client()
-                .await?
-                .begin_activation(request.clone())
-                .await
-            {
-                Ok(response) => {
-                    let response = response.into_inner();
-                    timer.outcome(begin_outcome_label(response.outcome));
-                    return Ok(response);
-                }
-                Err(status) if should_retry_activation_status(&status, attempt) => {
-                    debug!(
-                        attempt = attempt + 1,
-                        status = %status,
-                        "BeginActivation hit a transient gRPC status; retrying the exact command"
-                    );
-                    sleep_engine_retry(attempt).await;
-                }
-                Err(status) => {
-                    timer.outcome("error");
-                    return Err(activation_status("BeginActivation", status));
-                }
-            }
-        }
-        unreachable!("activation retry loop always returns")
+        let run_id = request.run_id.clone();
+        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "begin");
+        let result = self
+            .activation_call("BeginActivation", &run_id, request, |client, request| {
+                Box::pin(async move { client.begin_activation(request).await })
+            })
+            .await;
+        timer.outcome(match &result {
+            Ok(response) => begin_outcome_label(response.outcome),
+            Err(_) => "error",
+        });
+        result
     }
 
     /// Commit one fenced activation completion and wait for its durability acknowledgement.
@@ -2019,42 +2114,20 @@ impl EngineClient {
         &mut self,
         request: CompleteActivationRequest,
     ) -> Result<CompleteActivationResponse> {
-        let mut timer = crate::core_metrics::RpcTimer::new(&request.run_id, "complete");
-        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
-            match self
-                .next_client()
-                .await?
-                .complete_activation(request.clone())
-                .await
-            {
-                Ok(response) => {
-                    let response = response.into_inner();
-                    timer.outcome(if response.accepted {
-                        if response.replayed {
-                            "replay"
-                        } else {
-                            "success"
-                        }
-                    } else {
-                        "unknown"
-                    });
-                    return Ok(response);
-                }
-                Err(status) if should_retry_activation_status(&status, attempt) => {
-                    debug!(
-                        attempt = attempt + 1,
-                        status = %status,
-                        "CompleteActivation hit a transient gRPC status; retrying the exact command"
-                    );
-                    sleep_engine_retry(attempt).await;
-                }
-                Err(status) => {
-                    timer.outcome("error");
-                    return Err(activation_status("CompleteActivation", status));
-                }
-            }
-        }
-        unreachable!("activation retry loop always returns")
+        let run_id = request.run_id.clone();
+        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "complete");
+        let result = self
+            .activation_call("CompleteActivation", &run_id, request, |client, request| {
+                Box::pin(async move { client.complete_activation(request).await })
+            })
+            .await;
+        timer.outcome(match &result {
+            Ok(response) if !response.accepted => "unknown",
+            Ok(response) if response.replayed => "replay",
+            Ok(_) => "success",
+            Err(_) => "error",
+        });
+        result
     }
 
     /// Commit one fenced activation failure and wait for its durability acknowledgement.
@@ -2062,38 +2135,19 @@ impl EngineClient {
         &mut self,
         request: FailActivationRequest,
     ) -> Result<FailActivationResponse> {
-        let mut timer = crate::core_metrics::RpcTimer::new(&request.run_id, "fail");
-        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
-            match self
-                .next_client()
-                .await?
-                .fail_activation(request.clone())
-                .await
-            {
-                Ok(response) => {
-                    let response = response.into_inner();
-                    timer.outcome(if response.accepted {
-                        "success"
-                    } else {
-                        "unknown"
-                    });
-                    return Ok(response);
-                }
-                Err(status) if should_retry_activation_status(&status, attempt) => {
-                    debug!(
-                        attempt = attempt + 1,
-                        status = %status,
-                        "FailActivation hit a transient gRPC status; retrying the exact command"
-                    );
-                    sleep_engine_retry(attempt).await;
-                }
-                Err(status) => {
-                    timer.outcome("error");
-                    return Err(activation_status("FailActivation", status));
-                }
-            }
-        }
-        unreachable!("activation retry loop always returns")
+        let run_id = request.run_id.clone();
+        let mut timer = crate::core_metrics::RpcTimer::new(&run_id, "fail");
+        let result = self
+            .activation_call("FailActivation", &run_id, request, |client, request| {
+                Box::pin(async move { client.fail_activation(request).await })
+            })
+            .await;
+        timer.outcome(match &result {
+            Ok(response) if !response.accepted => "unknown",
+            Ok(_) => "success",
+            Err(_) => "error",
+        });
+        result
     }
 
     /// One `WriteActivations` attempt, with no retry. The step write queue
@@ -2127,26 +2181,11 @@ impl EngineClient {
         &mut self,
         request: SuspendActivationRequest,
     ) -> Result<SuspendActivationResponse> {
-        for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
-            match self
-                .next_client()
-                .await?
-                .suspend_activation(request.clone())
-                .await
-            {
-                Ok(response) => return Ok(response.into_inner()),
-                Err(status) if should_retry_activation_status(&status, attempt) => {
-                    debug!(
-                        attempt = attempt + 1,
-                        status = %status,
-                        "SuspendActivation hit a transient gRPC status; retrying the exact command"
-                    );
-                    sleep_engine_retry(attempt).await;
-                }
-                Err(status) => return Err(activation_status("SuspendActivation", status)),
-            }
-        }
-        unreachable!("activation retry loop always returns")
+        let run_id = request.run_id.clone();
+        self.activation_call("SuspendActivation", &run_id, request, |client, request| {
+            Box::pin(async move { client.suspend_activation(request).await })
+        })
+        .await
     }
 
     /// Set a timer on the agent instance that owns `request.run_id`.
@@ -2362,7 +2401,10 @@ impl EngineClient {
         for attempt in 0..ENGINE_ACTIVATION_RPC_ATTEMPTS {
             match call(self.next_client().await?, request.clone()).await {
                 Ok(response) => return Ok(response.into_inner()),
-                Err(status) if should_retry_activation_status(&status, attempt) => {
+                Err(status)
+                    if attempt + 1 < ENGINE_ACTIVATION_RPC_ATTEMPTS
+                        && activation_status_is_temporary(&status) =>
+                {
                     debug!(
                         attempt = attempt + 1,
                         status = %status,
@@ -2403,7 +2445,10 @@ impl EngineClient {
                     });
                     return Ok(response);
                 }
-                Err(status) if should_retry_activation_status(&status, attempt) => {
+                Err(status)
+                    if attempt + 1 < ENGINE_ACTIVATION_RPC_ATTEMPTS
+                        && activation_status_is_temporary(&status) =>
+                {
                     debug!(
                         attempt = attempt + 1,
                         status = %status,
@@ -3653,23 +3698,31 @@ mod tests {
 
     #[test]
     fn activation_rpc_retry_is_bounded_to_transient_statuses() {
+        let now = tokio::time::Instant::now();
+        let soon = now + Duration::from_secs(10);
+        let retries = |status: &tonic::Status, attempt, give_up_at| {
+            should_retry_activation_status(status, attempt, give_up_at, Duration::from_millis(1))
+        };
         let lagging_replica =
             tonic::Status::unavailable("activation actv1_test is not yet visible on this replica");
-        assert!(should_retry_activation_status(&lagging_replica, 0));
-        assert!(!should_retry_activation_status(
+        assert!(retries(&lagging_replica, 0, soon));
+        assert!(retries(&lagging_replica, 100, soon));
+        assert!(retries(&lagging_replica, 0, now));
+        assert!(!retries(
             &lagging_replica,
-            ENGINE_ACTIVATION_RPC_ATTEMPTS - 1
+            ENGINE_ACTIVATION_RPC_ATTEMPTS - 1,
+            now
         ));
 
         let conflict = tonic::Status::already_exists("payload conflict");
-        assert!(!should_retry_activation_status(&conflict, 0));
+        assert!(!retries(&conflict, 0, soon));
 
         let typed_conflict = tonic::Status::with_details(
             tonic::Code::Unavailable,
             "typed activation outcome",
             bytes::Bytes::from_static(b"activation-error-detail"),
         );
-        assert!(!should_retry_activation_status(&typed_conflict, 0));
+        assert!(!retries(&typed_conflict, 0, soon));
     }
 
     #[tokio::test]
@@ -3955,6 +4008,10 @@ pub struct CheckpointResult {
     /// Cached output if memoized
     pub cached_output: Option<Vec<u8>>,
 }
+
+#[cfg(test)]
+#[path = "client_activation_retry_tests.rs"]
+mod activation_retry_tests;
 
 #[cfg(test)]
 #[path = "client_event_stream_tests.rs"]

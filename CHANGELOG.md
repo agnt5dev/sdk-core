@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- A run no longer fails when the coordinator is away for a few seconds while the worker records the start or the result of a step. The worker stopped after 6 tries, about 1.5 seconds. It now tries again for about 25 seconds, and stops at once when it loses the run, the run is cancelled or the worker shuts down; the call then ends with `STALE_AUTHORITY`. Sending one of these calls again is safe: the runtime answers a repeat with what it recorded first.
+  - This is for `EngineClient::begin_activation`, `complete_activation`, `fail_activation` and `suspend_activation`.
 - A worker sends a write again when the leader of the run's partition refused it because too few replicas were reachable ("write quorum unavailable before local append"). Before, the refusal was final: a step's record could fail the run, and the events sent with it were dropped. As with the other temporary answers, an event can then be recorded twice: the leader may have written it on an earlier try of the same call. A step's record is never recorded twice.
 
 ## 0.8.0 - 2027-01-01

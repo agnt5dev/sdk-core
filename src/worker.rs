@@ -326,6 +326,7 @@ impl Drop for WorkerSlotPhaseGuard {
 
 #[path = "run_attempts.rs"]
 mod run_attempts;
+pub(crate) use run_attempts::run_is_lost;
 use run_attempts::RunAttempts;
 
 #[path = "checkpoint_writer.rs"]
@@ -4316,7 +4317,7 @@ impl Worker {
             tokio_handle: Arc::new(std::sync::Mutex::new(None)),
             streaming_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pending_lease_ids: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            attempts: RunAttempts::default(),
+            attempts: RunAttempts::of_worker(),
             lease_renewal_stops: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cancel_hook: Arc::new(std::sync::Mutex::new(None)),
             event_stream_tx: Arc::new(std::sync::Mutex::new(None)),
@@ -12030,6 +12031,24 @@ mod tests {
         assert_eq!(parent_correlation_id, "short-parent");
         assert!(metadata.contains_key("correlation_id"));
         assert!(metadata.contains_key("parent_correlation_id"));
+    }
+}
+
+/// A worker that was granted one run, for tests outside this module.
+#[cfg(test)]
+pub(crate) struct WorkerHoldingRun(RunAttempts);
+
+#[cfg(test)]
+pub(crate) fn worker_holding(run_id: &str, lease: &str) -> WorkerHoldingRun {
+    let attempts = RunAttempts::of_worker();
+    attempts.grant(run_id, lease);
+    WorkerHoldingRun(attempts)
+}
+
+#[cfg(test)]
+impl WorkerHoldingRun {
+    pub(crate) fn lose_run(&self, run_id: &str, lease: &str) {
+        self.0.revoke(run_id, lease);
     }
 }
 

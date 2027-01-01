@@ -8,11 +8,45 @@
 //! A lease argument may be empty when the caller only knows the run. It then
 //! means the lease the run was last granted under.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 #[derive(Clone, Default)]
 pub(super) struct RunAttempts(Arc<Mutex<State>>);
+
+/// The attempts of every worker in this process. A language SDK connects its
+/// own engine client, which knows the run a call is for but not its worker.
+static WORKERS: Mutex<Vec<Weak<Mutex<State>>>> = Mutex::new(Vec::new());
+/// How soon a call that waits for the runtime notices that its run was lost.
+const LOST_RUN_CHECK_EVERY: Duration = Duration::from_millis(100);
+
+/// Returns once this process no longer holds `run_id`: its lease was lost, or
+/// the run was cancelled. Never returns for a run no worker here was given.
+pub(crate) async fn run_is_lost(run_id: &str) {
+    let run_id = run_id.split(':').next().unwrap_or(run_id);
+    loop {
+        tokio::time::sleep(LOST_RUN_CHECK_EVERY).await;
+        let workers: Vec<_> = {
+            let workers = WORKERS.lock().unwrap_or_else(|error| error.into_inner());
+            workers.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut lost = false;
+        let mut held = false;
+        for worker in workers {
+            let state = worker.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(run) = state.runs.get(run_id) {
+                // A worker keeps the runs it lost, so another worker of this
+                // process that got the run after it has the last word.
+                lost |= run.revoked;
+                held |= !run.revoked;
+            }
+        }
+        if lost && !held {
+            return;
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -68,6 +102,15 @@ pub(super) struct DispatchGuard {
 }
 
 impl RunAttempts {
+    /// The attempts of a worker, which [`run_is_lost`] then looks at too.
+    pub(super) fn of_worker() -> Self {
+        let attempts = Self::default();
+        let mut workers = WORKERS.lock().unwrap_or_else(|error| error.into_inner());
+        workers.retain(|worker| worker.strong_count() > 0);
+        workers.push(Arc::downgrade(&attempts.0));
+        attempts
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
