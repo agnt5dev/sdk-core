@@ -8,11 +8,50 @@
 //! A lease argument may be empty when the caller only knows the run. It then
 //! means the lease the run was last granted under.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 #[derive(Clone, Default)]
 pub(super) struct RunAttempts(Arc<Mutex<State>>);
+
+/// The attempts of every worker in this process. A language SDK connects its
+/// own engine client, which knows the run a call is for but not its worker.
+static WORKERS: Mutex<Vec<Weak<Mutex<State>>>> = Mutex::new(Vec::new());
+/// How soon a call that waits for the runtime notices that its run was lost.
+const LOST_RUN_CHECK_EVERY: Duration = Duration::from_millis(100);
+/// How long after its cancellation a run that ended here is remembered, for a
+/// call of its handler that still waits. Longer than a call is sent again for.
+const CANCELLED_RUN_KEPT_FOR: Duration = Duration::from_secs(60);
+
+/// Returns once this process no longer holds `run_id`: its lease was lost, or
+/// the run was cancelled. Never returns for a run no worker here was given.
+pub(crate) async fn run_is_lost(run_id: &str) {
+    let run_id = run_id.split(':').next().unwrap_or(run_id);
+    loop {
+        tokio::time::sleep(LOST_RUN_CHECK_EVERY).await;
+        let workers: Vec<_> = {
+            let workers = WORKERS.lock().unwrap_or_else(|error| error.into_inner());
+            workers.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut lost = false;
+        let mut held = false;
+        for worker in workers {
+            let state = worker.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(run) = state.runs.get(run_id) {
+                // A worker keeps the runs it lost, so another worker of this
+                // process that got the run after it has the last word.
+                let given_up = run.revoked || run.cancelled.is_some();
+                lost |= given_up;
+                held |= !given_up;
+            }
+        }
+        if lost && !held {
+            return;
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -28,9 +67,12 @@ struct Run {
     /// dispatch waits in a queue before it runs, and its result waits in
     /// another after, so having no dispatch in flight doesn't mean it is over.
     granted: bool,
-    /// The newest lease was lost, or the run was cancelled. Kept after its
-    /// dispatches end, so what the handler still sends is refused.
+    /// The newest lease was lost, or a poll said the run was cancelled. Kept
+    /// after its dispatches end, so what the handler still sends is refused.
     revoked: bool,
+    /// When the runtime cancelled the run. Apart from `revoked`, because a
+    /// cancelled handler may still report how it ended.
+    cancelled: Option<Instant>,
     dispatches: Vec<Dispatch>,
 }
 
@@ -42,12 +84,13 @@ struct Dispatch {
 
 impl State {
     /// A lost lease is kept, because what its handler still sends has to be
-    /// refused.
+    /// refused. A cancelled run is kept for a while, so that `run_is_lost` can
+    /// tell it from one this worker never held.
     fn forget_if_over(&mut self, run_id: &str) {
         if self
             .runs
             .get(run_id)
-            .is_some_and(|run| run.dispatches.is_empty() && !run.granted && !run.revoked)
+            .is_some_and(|run| run.is_over() && !run.revoked && run.cancelled.is_none())
         {
             self.runs.remove(run_id);
         }
@@ -55,6 +98,10 @@ impl State {
 }
 
 impl Run {
+    fn is_over(&self) -> bool {
+        self.dispatches.is_empty() && !self.granted
+    }
+
     fn replaced(&self, lease: &str) -> bool {
         !lease.is_empty() && !self.lease.is_empty() && self.lease != lease
     }
@@ -68,6 +115,15 @@ pub(super) struct DispatchGuard {
 }
 
 impl RunAttempts {
+    /// The attempts of a worker, which [`run_is_lost`] then looks at too.
+    pub(super) fn of_worker() -> Self {
+        let attempts = Self::default();
+        let mut workers = WORKERS.lock().unwrap_or_else(|error| error.into_inner());
+        workers.retain(|worker| worker.strong_count() > 0);
+        workers.push(Arc::downgrade(&attempts.0));
+        attempts
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -80,6 +136,7 @@ impl RunAttempts {
         run.lease = lease.to_string();
         run.granted = true;
         run.revoked = false;
+        run.cancelled = None;
         for dispatch in &mut run.dispatches {
             if dispatch.lease != lease {
                 if let Some(stop) = dispatch.stop.take() {
@@ -103,6 +160,10 @@ impl RunAttempts {
             lease: lease.to_string(),
             ..Run::default()
         });
+        // A dispatch without a lease was not granted, so it starts the run anew.
+        if lease.is_empty() && run.is_over() {
+            run.cancelled = None;
+        }
         run.dispatches.push(Dispatch {
             id,
             lease: lease.to_string(),
@@ -155,6 +216,22 @@ impl RunAttempts {
         }
         run.revoked = true;
         true
+    }
+
+    /// Record that the runtime cancelled the run, so a call that waits for the
+    /// runtime stops. Does nothing for a run this worker doesn't hold.
+    pub(super) fn cancel(&self, run_id: &str) {
+        let mut state = self.state();
+        state.runs.retain(|_, run| {
+            !run.is_over()
+                || run.revoked
+                || run
+                    .cancelled
+                    .is_none_or(|at| at.elapsed() < CANCELLED_RUN_KEPT_FOR)
+        });
+        if let Some(run) = state.runs.get_mut(run_id) {
+            run.cancelled = Some(Instant::now());
+        }
     }
 
     /// Stop every dispatch of the run. Returns whether there was one.
@@ -278,6 +355,59 @@ mod tests {
         assert!(second_stopped.try_recv().is_err());
         assert!(!attempts.is_revoked("run", "lease"));
         drop(second);
+    }
+
+    async fn is_lost(run_id: &str) -> bool {
+        tokio::time::timeout(LOST_RUN_CHECK_EVERY * 3, run_is_lost(run_id))
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_run_is_lost_also_after_its_dispatch_ends() {
+        let attempts = RunAttempts::of_worker();
+        attempts.cancel("never-held");
+        assert!(!is_lost("never-held").await);
+
+        attempts.grant("cancel-1", "lease-0");
+        let (guard, _stopped) = attempts.enter("cancel-1", "lease-0");
+        assert!(!is_lost("cancel-1").await);
+        attempts.cancel("cancel-1");
+        attempts.finish("cancel-1", "");
+        assert!(is_lost("cancel-1").await);
+        drop(guard);
+        assert!(is_lost("cancel-1").await);
+        // What the handler still sends isn't refused.
+        assert!(!attempts.is_revoked("cancel-1", "lease-0"));
+
+        attempts.grant("cancel-1", "lease-1");
+        assert!(!is_lost("cancel-1").await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_run_dispatched_again_without_a_lease_is_held() {
+        let attempts = RunAttempts::of_worker();
+        let (first, _) = attempts.enter("cancel-2", "");
+        attempts.cancel("cancel-2");
+        attempts.finish("cancel-2", "");
+        drop(first);
+        assert!(is_lost("cancel-2").await);
+        let (_second, _) = attempts.enter("cancel-2", "");
+        assert!(!is_lost("cancel-2").await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_runs_are_forgotten_in_the_end() {
+        let attempts = RunAttempts::default();
+        for run_id in ["old", "running"] {
+            attempts.grant(run_id, "lease");
+            attempts.cancel(run_id);
+        }
+        attempts.finish("old", "");
+        tokio::time::advance(CANCELLED_RUN_KEPT_FOR).await;
+        attempts.cancel("another");
+        let state = attempts.state();
+        assert_eq!(state.runs.keys().collect::<Vec<_>>(), ["running"]);
     }
 
     #[test]

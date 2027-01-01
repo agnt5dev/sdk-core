@@ -328,6 +328,7 @@ impl Drop for WorkerSlotPhaseGuard {
 
 #[path = "run_attempts.rs"]
 mod run_attempts;
+pub(crate) use run_attempts::run_is_lost;
 use run_attempts::RunAttempts;
 
 #[path = "checkpoint_writer.rs"]
@@ -775,6 +776,12 @@ pub struct WorkerConfig {
     /// it advertise `activation_replay_evidence_v1`, so it is off unless the
     /// binding sets it.
     pub activation_replay_evidence_v1: bool,
+
+    /// Whether this worker's language binding raises the error of an
+    /// `ActivationDecision::InjectedFault` in place of running the call's
+    /// code. Only such a binding may advertise `injected_faults_v1`, so it is
+    /// off unless the binding sets it.
+    pub injected_faults_v1: bool,
 }
 
 impl WorkerConfig {
@@ -826,6 +833,7 @@ impl WorkerConfig {
             resume_state_by_reference_v1: false,
             step_scoped_questions_v1: false,
             activation_replay_evidence_v1: false,
+            injected_faults_v1: false,
         }
     }
 
@@ -1410,6 +1418,10 @@ fn with_binding_protocol_capabilities(
     // A step's evidence comes back in the answer to BeginActivation.
     if durable && config.activation_replay_evidence_v1 && !step_state_recovery_off {
         supported.push(crate::client::ACTIVATION_REPLAY_EVIDENCE_V1_CAPABILITY.to_string());
+    }
+    // A fault's error arrives only through BeginActivation.
+    if durable && config.injected_faults_v1 {
+        supported.push(crate::client::INJECTED_FAULTS_V1_CAPABILITY.to_string());
     }
     (supported, required)
 }
@@ -4371,7 +4383,7 @@ impl Worker {
             tokio_handle: Arc::new(std::sync::Mutex::new(None)),
             streaming_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pending_lease_ids: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            attempts: RunAttempts::default(),
+            attempts: RunAttempts::of_worker(),
             lease_renewal_stops: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cancel_hook: Arc::new(std::sync::Mutex::new(None)),
             event_stream_tx: Arc::new(std::sync::Mutex::new(None)),
@@ -5362,6 +5374,50 @@ impl Worker {
         }
         self.journal_queue.release_run(run_id);
         self.attempts.finish(run_id, "");
+    }
+
+    /// The runtime cancelled the run of `invocation_id`: stop it here.
+    fn cancel_execution(&self, invocation_id: &str) {
+        let run_key = invocation_id
+            .split(':')
+            .next()
+            .unwrap_or(invocation_id)
+            .to_string();
+        // First, so a call of the handler that waits for the runtime ends even
+        // when what is tracked about the run is gone.
+        self.attempts.cancel(&run_key);
+        // Prefer cooperative cancellation via the language hook: it cancels
+        // the language task so the handler unwinds and runs cleanup, then the
+        // handler future resolves naturally and frees the slot. Without a
+        // hook, fall back to the soft oneshot drop.
+        let hooked = self
+            .cancel_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h(run_key.clone())))
+            .is_some();
+        if hooked {
+            info!(
+                "Worker {} cancel hook invoked for {}",
+                self.config.worker_id, run_key
+            );
+        } else {
+            if self.attempts.stop(&run_key) {
+                info!(
+                    "Worker {} soft-cancelling invocation {}",
+                    self.config.worker_id, run_key
+                );
+            } else {
+                debug!(
+                    "Worker {} CancelExecution for {} — no in-flight invocation",
+                    self.config.worker_id, run_key
+                );
+            }
+        }
+        // A cancelled run never emits run.completed/run.failed from this
+        // worker (the gateway authors run.cancelled), so drop its tracking
+        // entries here.
+        self.cleanup_run_tracking(invocation_id);
     }
 
     /// `cleanup_run_tracking` for an attempt that ended, unless the run has a
@@ -6868,47 +6924,7 @@ impl Worker {
                                 if let Some(crate::pb::runtime_message::MessageData::CancelExecution(ref req)) =
                                     runtime_message.message_data
                                 {
-                                    let run_key = req
-                                        .invocation_id
-                                        .split(':')
-                                        .next()
-                                        .unwrap_or(&req.invocation_id)
-                                        .to_string();
-                                    // Prefer cooperative cancellation via the
-                                    // language hook: it cancels the language
-                                    // task so the handler unwinds and runs
-                                    // cleanup, then the handler future resolves
-                                    // naturally and frees the slot. Without a
-                                    // hook, fall back to the soft oneshot drop.
-                                    let hooked = self
-                                        .cancel_hook
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.as_ref().map(|h| h(run_key.clone())))
-                                        .is_some();
-                                    if hooked {
-                                        info!(
-                                            "Worker {} cancel hook invoked for {}",
-                                            self.config.worker_id, run_key
-                                        );
-                                    } else {
-                                        if self.attempts.stop(&run_key) {
-                                            info!(
-                                                "Worker {} soft-cancelling invocation {}",
-                                                self.config.worker_id, run_key
-                                            );
-                                        } else {
-                                            debug!(
-                                                "Worker {} CancelExecution for {} — no in-flight invocation",
-                                                self.config.worker_id, run_key
-                                            );
-                                        }
-                                    }
-                                    // A cancelled run never emits run.completed/
-                                    // run.failed from this worker (the gateway
-                                    // authors run.cancelled), so drop its
-                                    // tracking entries here.
-                                    self.cleanup_run_tracking(&req.invocation_id);
+                                    self.cancel_execution(&req.invocation_id);
                                 }
                                 continue;
                             }
@@ -9897,6 +9913,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_binding_that_opts_in_advertises_injected_faults() {
+        let name = crate::client::INJECTED_FAULTS_V1_CAPABILITY;
+        let durable = || {
+            (
+                vec![crate::client::DURABLE_ACTIVATION_V1_CAPABILITY.to_string()],
+                Vec::new(),
+            )
+        };
+        let mut config = WorkerConfig::new("svc".into(), "v1".into(), "function".into());
+        let (supported, _) = with_binding_protocol_capabilities(durable(), &config, false);
+        assert!(!advertises(&supported, name), "off unless it opts in");
+        config.injected_faults_v1 = true;
+        let (supported, required) = with_binding_protocol_capabilities(durable(), &config, false);
+        assert!(advertises(&supported, name));
+        // A runtime that doesn't know it must still take the worker.
+        assert!(!advertises(&required, name));
+        let without_durable = (Vec::new(), Vec::new());
+        let (supported, _) = with_binding_protocol_capabilities(without_durable, &config, false);
+        assert!(!advertises(&supported, name));
+    }
+
+    #[test]
     fn negotiated_tool_policy_capability_is_visible_to_language_handlers() {
         let mut message = crate::pb::RuntimeMessage {
             message_data: Some(runtime_message::MessageData::DispatchComponent(
@@ -12167,6 +12205,45 @@ mod tests {
         assert_eq!(parent_correlation_id, "short-parent");
         assert!(metadata.contains_key("correlation_id"));
         assert!(metadata.contains_key("parent_correlation_id"));
+    }
+}
+
+/// A worker that was granted one run, for tests outside this module.
+#[cfg(test)]
+pub(crate) struct WorkerHoldingRun(RunAttempts);
+
+#[cfg(test)]
+pub(crate) fn worker_holding(run_id: &str, lease: &str) -> WorkerHoldingRun {
+    let attempts = RunAttempts::of_worker();
+    attempts.grant(run_id, lease);
+    WorkerHoldingRun(attempts)
+}
+
+#[cfg(test)]
+impl WorkerHoldingRun {
+    pub(crate) fn lose_run(&self, run_id: &str, lease: &str) {
+        self.0.revoke(run_id, lease);
+    }
+}
+
+/// A worker that was pushed `run_id`, and is told by the runtime to cancel it.
+#[cfg(test)]
+pub(crate) struct PushWorker(Worker);
+
+#[cfg(test)]
+impl PushWorker {
+    pub(crate) fn holding(run_id: &str, with_cancel_hook: bool) -> Self {
+        let config = WorkerConfig::new("svc".into(), "1.0.0".into(), "standalone".into());
+        let worker = Worker::new(config, Vec::new(), HashMap::new());
+        if with_cancel_hook {
+            worker.set_cancel_hook(|_| {});
+        }
+        worker.attempts.grant(run_id, "lease-1");
+        Self(worker)
+    }
+
+    pub(crate) fn cancel(&self, invocation_id: &str) {
+        self.0.cancel_execution(invocation_id);
     }
 }
 

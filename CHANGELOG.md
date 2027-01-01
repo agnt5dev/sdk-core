@@ -13,11 +13,25 @@
   - Live-only events no longer fail a step, and hold it up by at most 250 ms.
   - The runtime can't tell a repeated event from a new one. Events it recorded just before it stopped answering are recorded twice, as before.
 - `Worker::keep_instance_state_reads` and the other calls about a run's agent instance answer `StaleAuthority` for an attempt that lost its run, not `InternalError`.
+- A run no longer fails when the coordinator is away for a few seconds while the worker records the start or the result of a step. The worker stopped after 6 tries, about 1.5 seconds. It now tries again for about 45 seconds, and stops at once when it loses the run or the run is cancelled; the call then ends with `STALE_AUTHORITY`. A pull worker that shuts down also stops it, once its time to finish runs is over. Sending one of these calls again is safe: the runtime answers a repeat with what it recorded first.
+  - It also tries again when the runtime can't tell whether the call was recorded, as just after a partition's leader changed, and when it answers `segment sealed`, as during the change. Both failed the run at once. Neither answer says that nothing was written, but a repeat of one of these calls is harmless. Events the run emitted are not sent again on `segment sealed`, because they could be recorded twice.
+  - It also tries again when the runtime can't take a model call's result yet because the run's lease renewal is still being copied to its replicas (`storage error: lease authority has an uncommitted journal transition`), as just after a leader change. Other internal errors still fail the run at once.
+  - This is for `EngineClient::begin_activation`, `complete_activation`, `fail_activation`, `suspend_activation` and `commit_approval_wait`, and for the requests about a run's agent instance: its timers, crons, messages and state.
 
 ### Added
 
 - `ActivationWriteQueue::for_engine` connects with its first write, so a runtime that is away then is waited for like any other.
 - `ActivationWriteQueue::stop_attempt` stops the writes of an attempt that lost its run. A language SDK that can't drop a waiting `submit` calls it when the lease is lost or the run is cancelled. A write of the attempt that reaches the queue later stops too.
+
+## 0.8.1 - 2027-01-01
+
+### Added
+
+- The runtime can answer a begin with `ActivationDecision::InjectedFault`: the attempt has started, and the SDK must raise the error in `fault` where it would have run the call's code, or for the kind `timeout` take the call's own timeout and raise that timeout's error, then report that failure like any other. `WorkerConfig::injected_faults_v1` tells the runtime that the language SDK does this. It is off by default and sent only with durable steps, and a runtime without it changes nothing.
+
+### Upgrade
+
+- Code that builds `WorkerConfig` without `WorkerConfig::new` has to set `injected_faults_v1`. Code that matches every `ActivationDecision` has to handle `InjectedFault`; it must not run the call's code for it.
 
 ## 0.8.0 - 2027-01-01
 
