@@ -32,7 +32,9 @@ the lease a paused run is resumed under, and ignores a repeat.
   lease is refused or ends, the run is cancelled or has its outcome, the worker
   isn't permitted to write, or the runtime answers `UNIMPLEMENTED`.
 - A start that the runtime will never take (`INVALID_ARGUMENT`, `OUT_OF_RANGE`),
-  such as one over the record limit, fails the run. No user code runs, and
+  such as one over the record limit, fails the run. So does a
+  `RESOURCE_EXHAUSTED` whose text says "larger than max", which is how gRPC
+  reports a message over its size limit. No user code runs, and
   CompleteJob reports a final failure with the code `RUN_START_REFUSED` and the
   runtime's reason. The runtime must take that CompleteJob for a lease with no
   start.

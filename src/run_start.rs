@@ -502,6 +502,15 @@ async fn send_until_answered<S: RunStartSender>(
                     error: error.to_string(),
                 }
             }
+            // gRPC uses this code for a message over its size limit too, which
+            // no other try gets past. Only the text tells the two apart.
+            Some(tonic::Code::ResourceExhausted)
+                if error.to_string().contains("larger than max") =>
+            {
+                return RunStart::Refused {
+                    error: error.to_string(),
+                }
+            }
             Some(tonic::Code::Unimplemented) => return dropped("start_not_accepted"),
             _ => {}
         }

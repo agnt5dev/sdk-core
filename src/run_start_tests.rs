@@ -462,12 +462,20 @@ async fn a_worker_without_permission_does_not_hold_the_slot() {
 
 #[tokio::test(start_paused = true)]
 async fn a_start_the_runtime_will_never_take_is_sent_once() {
-    for code in [tonic::Code::InvalidArgument, tonic::Code::OutOfRange] {
+    for (code, message) in [
+        (tonic::Code::InvalidArgument, "the record is too large"),
+        (tonic::Code::OutOfRange, "the record is too large"),
+        // What gRPC says of a message over its size limit.
+        (
+            tonic::Code::ResourceExhausted,
+            "grpc: received message larger than max (5000000 vs. 4194304)",
+        ),
+    ] {
         let session = Sessions::new("session-1", None);
-        let refusal = Answer::Refusal(code, "the record is too large");
+        let refusal = Answer::Refusal(code, message);
         let (start, sent) = Start::new(&session, vec![refusal]).commit().await;
         assert!(
-            matches!(&start, RunStart::Refused { error } if error.contains("too large")),
+            matches!(&start, RunStart::Refused { error } if error.contains(message)),
             "{start:?}"
         );
         assert_eq!(sent.len(), 1);
