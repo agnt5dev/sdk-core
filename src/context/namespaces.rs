@@ -608,6 +608,13 @@ fn timer_decision_error(decision: ActivationDecision) -> SdkError {
             Some(activation_id),
             None,
         ),
+        // A fault takes only steps and tool calls, never a timer.
+        ActivationDecision::InjectedFault { execution, .. } => activation_error(
+            crate::error::ErrorCode::InvalidState,
+            "timer activation was answered with an injected fault",
+            Some(execution.activation_id),
+            Some(execution.attempt),
+        ),
         ActivationDecision::Replay(receipt) => activation_error(
             crate::error::ErrorCode::UnknownOutcome,
             "timer activation unexpectedly returned a terminal replay",
