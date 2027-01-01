@@ -216,9 +216,8 @@ impl Default for ActivationWriteQueueConfig {
 struct Submission {
     scope: RunWriteScope,
     write: ActivationWrite,
-    /// When the run's events before this step first failed to be recorded, if
-    /// they did. The write's time counts from then.
-    unsettled_since: Option<Instant>,
+    /// When its caller submitted it, before the events ahead of it were sent.
+    waiting_since: Instant,
     reply: oneshot::Sender<Result<ActivationWriteReply>>,
 }
 
@@ -415,7 +414,7 @@ impl ActivationWriteQueue {
     /// the order they are submitted.
     ///
     /// A write that hasn't settled goes again for as long as the attempt holds
-    /// the run, up to [`GIVE_UP_AFTER`]. `STALE_AUTHORITY` means this attempt
+    /// the run, up to [`GIVE_UP_AFTER`] from this call. `STALE_AUTHORITY` means this attempt
     /// is over: end it without recording a failure.
     pub async fn submit(
         &self,
@@ -427,8 +426,8 @@ impl ActivationWriteQueue {
 
     /// [`submit`](Self::submit) after `flush` recorded what has to be in the
     /// run's journal before the step. A flush that failed for the moment is
-    /// called again under the write's rule, and its time counts towards the
-    /// write's. Any other error of it is returned.
+    /// called again under the write's rule. Its time counts towards the write's,
+    /// however many calls it took. Any other error of it is returned.
     pub(crate) async fn submit_after<Flush, Flushed>(
         &self,
         scope: RunWriteScope,
@@ -459,11 +458,12 @@ impl ActivationWriteQueue {
             )
         };
         let (_waiting, mut stopped) = self.waiters.enter(&scope);
-        let unsettled_since = tokio::select! {
+        let waiting_since = Instant::now();
+        tokio::select! {
             biased;
             Ok(()) = &mut stopped => return Err(stopped_waiting(false)),
-            flushed = flush_first(&self.config, &run_id, &step, attempt, flush) => flushed?,
-        };
+            flushed = flush_first(&self.config, waiting_since, &run_id, &step, attempt, flush) => flushed?,
+        }
         let (reply, answer) = oneshot::channel();
         // Not taken: nothing was sent. Taken and then dropped unanswered: the
         // driver stopped, possibly after a call carried the write.
@@ -471,7 +471,7 @@ impl ActivationWriteQueue {
             .send(Submission {
                 scope,
                 write,
-                unsettled_since,
+                waiting_since,
                 reply,
             })
             .map_err(|_| closed(&run_id, &step, attempt, false))?;
@@ -485,26 +485,26 @@ impl ActivationWriteQueue {
     }
 }
 
-/// Call `flush` until it succeeds. Returns when the time the write has left
-/// started to count, or `None` when the first call succeeded.
+/// Call `flush` until it succeeds, or the time of its write, which started at
+/// `started`, is up.
 async fn flush_first<Flush, Flushed>(
     config: &ActivationWriteQueueConfig,
+    started: Instant,
     run_id: &str,
     step: &str,
     attempt: u32,
     mut flush: Flush,
-) -> Result<Option<Instant>>
+) -> Result<()>
 where
     Flush: FnMut() -> Flushed,
     Flushed: Future<Output = Result<()>>,
 {
-    let started = Instant::now();
     let give_up_at = started + config.give_up_after;
     let mut calls = 0;
     let mut last_cause = "no answer".to_string();
     loop {
         match tokio::time::timeout_at(give_up_at, flush()).await {
-            Ok(Ok(())) => return Ok((calls > 0).then_some(started)),
+            Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) if crate::worker::journal_append_error_is_retryable(&error) => {
                 last_cause = error.to_string();
             }
@@ -587,9 +587,8 @@ struct Pending {
     reply: oneshot::Sender<Result<ActivationWriteReply>>,
     /// Calls this write has been in.
     sent: u32,
-    /// When the first of them ended without settling it, or earlier, when the
-    /// events before it first failed to be recorded.
-    unsettled_since: Option<Instant>,
+    /// When its caller submitted it, before the events ahead of it were sent.
+    waiting_since: Instant,
     /// A call may have written it: the runtime answered `RETRY`, or the call
     /// got no answer. Its caller is told so if it has to fall back to the
     /// classic calls.
@@ -733,7 +732,7 @@ impl Driver {
             write: submission.write,
             reply: submission.reply,
             sent: 0,
-            unsettled_since: submission.unsettled_since,
+            waiting_since: submission.waiting_since,
             maybe_written: false,
             last_cause: String::new(),
         };
@@ -912,10 +911,8 @@ impl Driver {
             return;
         }
         let mut keep = VecDeque::new();
-        for mut pending in again {
-            let now = Instant::now();
-            let since = *pending.unsettled_since.get_or_insert(now);
-            if now.duration_since(since) >= self.config.give_up_after {
+        for pending in again {
+            if pending.waiting_since.elapsed() >= self.config.give_up_after {
                 let error = gave_up(&scope, &pending, self.config.give_up_after);
                 warn!(
                     run_id = %scope.run_id,
@@ -2236,6 +2233,27 @@ mod tests {
             .unwrap_err();
         assert!(is_over(&error), "{error}");
         assert!(!transport.calls().is_empty());
+        let took = started.elapsed();
+        assert!(
+            took >= GIVE_UP_AFTER && took < GIVE_UP_AFTER + Duration::from_secs(5),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_flush_that_succeeds_at_once_counts_towards_the_limit() {
+        let transport = FakeTransport::new(|_, _| Err(tonic::Status::unavailable("away")));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let started = Instant::now();
+        let error = queue
+            .submit_after(scope("run-a"), step("a"), || async {
+                tokio::time::sleep(Duration::from_secs(200)).await;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(transport.calls().len() > 1, "the step is sent again");
         let took = started.elapsed();
         assert!(
             took >= GIVE_UP_AFTER && took < GIVE_UP_AFTER + Duration::from_secs(5),
