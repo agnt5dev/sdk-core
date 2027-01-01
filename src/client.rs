@@ -1773,6 +1773,9 @@ fn is_retryable_engine_message(message: &str) -> bool {
         || message.contains("not partition owner")
         || message.contains("partition not writable")
         || message.contains("quorum not reached")
+        // The leader checks this before it writes, but it can have written on
+        // an earlier try of the same call, as with "quorum not reached".
+        || message.contains("write quorum unavailable before local append")
         || message.contains("no connected peers for quorum replication")
         || message.contains("not connected for catch-up")
         || message.contains("catch-up failed")
@@ -3612,6 +3615,13 @@ mod tests {
 
         let status = tonic::Status::failed_precondition("stale epoch on forward: 162 < 163");
         assert!(is_retryable_engine_status(&status));
+
+        let status = tonic::Status::internal(
+            "write quorum unavailable before local append: 0/1 healthy peer connections",
+        );
+        assert!(is_retryable_engine_status(&status));
+        let error = engine_append_status_error("Engine AppendBatch", status);
+        assert!(matches!(error, SdkError::Connection { .. }), "{error}");
     }
 
     #[test]
