@@ -17,6 +17,12 @@ the lease a paused run is resumed under, and ignores a repeat.
 - The start goes first under the session the lease was granted to. A refused
   session gives way to the worker's newest one, and is replaced if it is the
   newest. A lease refused under the newest session is gone.
+- `FAILED_PRECONDITION` therefore says that the lease is no longer this worker's,
+  and the worker drops the job at once. A runtime that is only behind on a lease,
+  such as a new leader that hasn't read the assignment yet, must answer
+  `UNAVAILABLE`, which the worker tries again.
+- The exception is a `FAILED_PRECONDITION` about the partition, such as "not
+  partition owner". It is tried again, as for any other append.
 - `UNAVAILABLE`, `INTERNAL`, no answer within 5 seconds, and any other error that
   may pass are tried again with the same record.
 - The wait ends with the lease. The lease is renewed for the first minute, then
@@ -24,10 +30,38 @@ the lease a paused run is resumed under, and ignores a repeat.
 - An answer with `written_count` 0 means the run already has its outcome.
 - The job is dropped, with no user code, no CompleteJob and one warning, when the
   lease is refused or ends, the run is cancelled or has its outcome, the worker
-  isn't permitted to write, or the worker is stopping.
-- A runtime that negotiated the capability and still refuses the record itself
-  (`UNIMPLEMENTED`, `INVALID_ARGUMENT`, `OUT_OF_RANGE`) gets the job dropped too.
-  User code never runs without a committed start under such a session.
+  isn't permitted to write, or the runtime answers `UNIMPLEMENTED`.
+- A start that the runtime will never take (`INVALID_ARGUMENT`, `OUT_OF_RANGE`),
+  such as one over the record limit, fails the run. No user code runs, and
+  CompleteJob reports a final failure with the code `RUN_START_REFUSED` and the
+  runtime's reason. The runtime must take that CompleteJob for a lease with no
+  start.
+- User code never runs without a committed start under such a session.
+
+## When the worker stops
+
+A start that is on the journal counts as a try of the run. So a stopping worker
+must not drop a job whose start is there, or may be.
+
+- A try may be on the journal while it has no answer, and after any error that
+  doesn't say the runtime turned it down. That includes `UNAVAILABLE`, which a
+  broken connection reports too. `FAILED_PRECONDITION`, `PERMISSION_DENIED`,
+  `UNAUTHENTICATED` and `RESOURCE_EXHAUSTED` say that nothing was written.
+- If a try may be on the journal, the worker goes on as if it weren't stopping:
+  it waits for the answer, sends the same record again if it must, and runs the
+  job once the start is committed.
+- If every try was turned down, or none was sent, it drops the job and sends
+  nothing more.
+- A cancel, a lost lease or the lease's end still ends the wait at once.
+- The wait and the run after it share the worker's 25 seconds to drain. What is
+  left after that is cancelled.
+
+The SDKs differ in what happens to a job that was running before the stop, as
+they did without this capability. Python and TypeScript workers let it finish
+within the same 25 seconds. A Go worker cancels it at once, and drains only the
+jobs whose start was under way.
+
+## Tests
 
 Nothing runs these cases across the SDKs from a shared file.
 Regression coverage: `worker::run_start_tests` here, which Python and TypeScript
