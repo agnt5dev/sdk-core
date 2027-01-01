@@ -18,7 +18,8 @@ struct GatedEngine {
     live: Option<Arc<LiveGate>>,
 }
 
-/// Takes each batch of live events once it has a permit for it.
+/// Takes each batch of live events once it has a permit for it, or at once if
+/// it holds nothing but events whose ID starts with "quick".
 struct LiveGate {
     permits: tokio::sync::Semaphore,
     /// The IDs of the events taken, in order.
@@ -85,7 +86,9 @@ impl tonic::server::ClientStreamingService<EventStreamMessage> for GatedEngine {
             while let Some(event) = events.message().await? {
                 ids.push(event.trace_id);
             }
-            gate.permits.acquire().await.unwrap().forget();
+            if !ids.iter().all(|id| id.starts_with("quick")) {
+                gate.permits.acquire().await.unwrap().forget();
+            }
             let events_received = ids.len() as i64;
             gate.taken.lock().unwrap().extend(ids);
             Ok(tonic::Response::new(crate::pb::EventStreamAck {
@@ -1729,4 +1732,204 @@ async fn a_step_does_not_wait_for_the_live_events_the_background_flusher_is_send
     append.ack.send(Ok(())).unwrap();
     flusher.abort();
     server.abort();
+}
+
+fn event_of(run_id: &str, event_type: &str, id: &str) -> JournalEventMessage {
+    let mut event = JournalEventMessage::new(run_id.into(), event_type.into(), b"{}".to_vec());
+    event.correlation_id = id.into();
+    event
+}
+
+fn streams(worker: &Worker, run_ids: &[&str]) {
+    let mut streaming = worker.streaming_runs.lock().unwrap();
+    streaming.extend(run_ids.iter().map(|run_id| (run_id.to_string(), true)));
+}
+
+/// More of one run's events than a flush takes at a time.
+#[tokio::test]
+async fn a_run_whose_live_events_are_slow_does_not_keep_other_runs_events_in_the_queue() {
+    let gate = LiveGate::closed();
+    let (worker, mut calls, persisted, server) = gated_worker_from(None, Some(gate.clone())).await;
+    streams(&worker, &["run"]);
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("output.delta", "live-1");
+    run.write_step().await.unwrap().unwrap();
+    for _ in 0..3_300 {
+        run.emit("output.delta", "live-2");
+    }
+    let other = event_of("other", "workflow.note", "other-1");
+    worker.journal_queue.push(other).unwrap();
+
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+    let append = next_append(&mut calls).await;
+    assert_eq!(ids(&append.records), ["other-1"]);
+    append.ack.send(Ok(())).unwrap();
+
+    gate.open_after(Duration::ZERO);
+    while gate.taken().len() < 3_301 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(gate.taken()[0], "live-1");
+    flusher.abort();
+    server.abort();
+}
+
+/// Both runs' events leave the queue in one flush.
+#[tokio::test]
+async fn a_run_whose_live_events_are_slow_does_not_hold_up_another_runs_in_the_same_flush() {
+    let gate = LiveGate::closed();
+    let (worker, mut calls, _, server) = gated_worker_from(None, Some(gate.clone())).await;
+    streams(&worker, &["slow", "other"]);
+    for event in [
+        event_of("slow", "output.delta", "live-1"),
+        event_of("slow", "workflow.note", "slow-1"),
+        event_of("other", "output.delta", "quick-1"),
+        event_of("other", "workflow.note", "other-1"),
+    ] {
+        worker.journal_queue.push(event).unwrap();
+    }
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+
+    let append = next_append(&mut calls).await;
+    assert_eq!(ids(&append.records), ["other-1"]);
+    assert_eq!(gate.taken(), ["quick-1"]);
+    append.ack.send(Ok(())).unwrap();
+
+    // What the slow run records comes after its live events.
+    gate.open_after(Duration::from_millis(300));
+    let append = next_append(&mut calls).await;
+    assert_eq!(ids(&append.records), ["slow-1"]);
+    assert_eq!(gate.taken(), ["quick-1", "live-1"]);
+    append.ack.send(Ok(())).unwrap();
+    flusher.abort();
+    server.abort();
+}
+
+/// A run whose barrier somebody keeps, as a slow checkpoint of it does.
+#[tokio::test]
+async fn the_background_flusher_does_not_wait_for_a_busy_run() {
+    let (worker, mut calls, _, server) = gated_worker().await;
+    let busy = worker.journal_flush_locks.lock_run("busy").await;
+    for run_id in ["busy", "other"] {
+        let event = event_of(run_id, "workflow.note", run_id);
+        worker.journal_queue.push(event).unwrap();
+    }
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+    let append = next_append(&mut calls).await;
+    assert_eq!(ids(&append.records), ["other"]);
+    append.ack.send(Ok(())).unwrap();
+    drop(busy);
+    let append = next_append(&mut calls).await;
+    assert_eq!(ids(&append.records), ["busy"]);
+    append.ack.send(Ok(())).unwrap();
+    flusher.abort();
+    server.abort();
+}
+
+/// The flusher lets go of both runs so that one can go on with its next step,
+/// and then nothing of the other is queued.
+#[tokio::test]
+async fn a_pull_result_waits_for_live_events_the_background_flusher_let_go_of() {
+    let gate = LiveGate::closed();
+    let (worker, _calls, persisted, server) = gated_worker_from(None, Some(gate.clone())).await;
+    streams(&worker, &["ending", "run"]);
+    worker.attempts.grant("ending", "lease");
+    let run = StepRun::new(&worker, &persisted);
+    worker
+        .journal_queue
+        .push(event_of("ending", "output.delta", "ending-1"))
+        .unwrap();
+    run.emit("output.delta", "live-1");
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+    while gate.most_open() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    run.write_step().await.unwrap().unwrap();
+    gate.open_after(Duration::from_millis(500));
+
+    let lease = HeldLease::new(&worker.attempts, "ending", "lease");
+    let (queue, locks) = (&worker.journal_queue, &worker.journal_flush_locks);
+    assert!(wait_for_parked_run_events_flush(queue, locks, "ending", &lease).await);
+    let taken = gate.taken();
+    assert!(taken.contains(&"ending-1".into()), "the result went first");
+    flusher.abort();
+    server.abort();
+}
+
+/// Ends a pushed run with `event_type` while a step's live event is on its way
+/// and a newer one is queued. Returns what the runtime had taken when the
+/// worker sent the result, and how long the worker took.
+async fn push_result_behind_a_slow_live_event(
+    event_type: &'static str,
+    opens_after: Option<Duration>,
+) -> (Vec<String>, Duration) {
+    let gate = LiveGate::closed();
+    let (worker, mut calls, persisted, server) = gated_worker_from(None, Some(gate.clone())).await;
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("output.delta", "live-1");
+    run.write_step().await.unwrap().unwrap();
+    run.emit("output.delta", "live-2");
+    run.emit("workflow.note", "1");
+    if let Some(wait) = opens_after {
+        gate.open_after(wait);
+    }
+    tokio::spawn(async move {
+        while let Some(append) = calls.recv().await {
+            append.ack.send(Ok(())).ok();
+        }
+    });
+
+    let (responses, sent) = flume::unbounded();
+    let message = RuntimeMessage {
+        message_data: Some(crate::pb::runtime_message::MessageData::DispatchComponent(
+            crate::pb::DispatchComponentRequest {
+                invocation_id: "run".into(),
+                lease_id: "lease".into(),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    execute_runtime_message(
+        &worker,
+        "worker",
+        message,
+        responses,
+        move |_, _| async move {
+            Ok(Some(ServiceMessage {
+                message_type: Some(crate::pb::service_message::MessageType::FunctionResponse(
+                    DispatchComponentResponse {
+                        invocation_id: "run".into(),
+                        event_type: event_type.into(),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }))
+        },
+        Default::default(),
+    )
+    .await;
+    let taken = gate.taken();
+    sent.try_recv().expect("the result is sent");
+    assert_eq!(ids(&persisted.lock().unwrap()), ["1"]);
+    server.abort();
+    (taken, started.elapsed())
+}
+
+#[tokio::test]
+async fn a_push_result_does_not_overtake_the_runs_last_events() {
+    for event_type in ["run.completed", "run.failed", "workflow.paused"] {
+        let opens = Some(Duration::from_millis(1_000));
+        let (taken, _) = push_result_behind_a_slow_live_event(event_type, opens).await;
+        assert_eq!(taken, ["live-1", "live-2"], "{event_type}");
+    }
+}
+
+#[tokio::test]
+async fn a_push_result_does_not_wait_forever_for_live_events_nobody_takes() {
+    let (taken, took) = push_result_behind_a_slow_live_event("run.completed", None).await;
+    assert!(taken.is_empty());
+    assert!(took < Duration::from_secs(15), "the result waited {took:?}");
 }

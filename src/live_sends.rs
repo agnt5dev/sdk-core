@@ -1,10 +1,11 @@
 //! The live-only events that steps went on without, still being sent.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 use tracing::warn;
 
 /// Ends when its send is over: taken, failed or given up.
@@ -20,15 +21,13 @@ async fn is_over(mut send: Over) {
 #[derive(Clone, Default)]
 pub(super) struct LiveSends {
     runs: Arc<Mutex<HashMap<String, Vec<(AbortHandle, Over)>>>>,
-    /// How many steps of a run wait for its barrier.
-    waiting_steps: Arc<watch::Sender<HashMap<String, usize>>>,
 }
 
 /// One send while it goes on. Dropping it, also when the send panics or is
 /// given up, lets the next one start.
 struct Sending {
     all: LiveSends,
-    runs: Vec<String>,
+    run_id: String,
     over: Over,
     _ends: watch::Sender<()>,
 }
@@ -36,33 +35,12 @@ struct Sending {
 impl Drop for Sending {
     fn drop(&mut self) {
         let mut runs = self.all.runs();
-        for run_id in &self.runs {
-            if let Some(sends) = runs.get_mut(run_id) {
-                sends.retain(|(_, over)| !over.same_channel(&self.over));
-                if sends.is_empty() {
-                    runs.remove(run_id);
-                }
+        if let Some(sends) = runs.get_mut(&self.run_id) {
+            sends.retain(|(_, over)| !over.same_channel(&self.over));
+            if sends.is_empty() {
+                runs.remove(&self.run_id);
             }
         }
-    }
-}
-
-/// A step that waits for its run's barrier, until dropped.
-pub(super) struct WaitingStep<'a> {
-    live: &'a LiveSends,
-    run_id: &'a str,
-}
-
-impl Drop for WaitingStep<'_> {
-    fn drop(&mut self) {
-        self.live.waiting_steps.send_modify(|steps| {
-            if let Some(count) = steps.get_mut(self.run_id) {
-                *count -= 1;
-                if *count == 0 {
-                    steps.remove(self.run_id);
-                }
-            }
-        });
     }
 }
 
@@ -73,63 +51,36 @@ impl LiveSends {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Start `send`, of events of `run_ids`, once the earlier sends of those
-    /// runs are over, and wait for it until `enough`. It goes on after that,
-    /// also when the caller stops waiting.
+    /// Start `send`, of events of `run_id`, once the run's earlier sends are
+    /// over, and wait for it until `until`. It goes on after that, also when
+    /// the caller stops waiting.
     pub(super) async fn send(
         &self,
-        run_ids: Vec<String>,
-        enough: impl Future<Output = ()>,
+        run_id: String,
+        until: Instant,
         send: impl Future<Output = ()> + Send + 'static,
     ) {
         let (ends, over) = watch::channel(());
         {
             let mut runs = self.runs();
-            let earlier: Vec<Over> = run_ids
-                .iter()
-                .filter_map(|run_id| runs.get(run_id)?.last())
-                .map(|(_, over)| over.clone())
-                .collect();
+            let sends = runs.entry(run_id.clone()).or_default();
+            let earlier = sends.last().map(|(_, over)| over.clone());
             let sending = Sending {
                 all: self.clone(),
-                runs: run_ids.clone(),
+                run_id,
                 over: over.clone(),
                 _ends: ends,
             };
             let task = tokio::spawn(async move {
                 let _sending = sending;
-                for send in earlier {
-                    is_over(send).await;
+                if let Some(earlier) = earlier {
+                    is_over(earlier).await;
                 }
                 send.await;
             });
-            for run_id in run_ids {
-                runs.entry(run_id)
-                    .or_default()
-                    .push((task.abort_handle(), over.clone()));
-            }
+            sends.push((task.abort_handle(), over.clone()));
         }
-        tokio::select! {
-            _ = is_over(over) => {}
-            _ = enough => {}
-        }
-    }
-
-    /// Say that a step of the run waits for its barrier, so that whoever holds
-    /// the barrier stops waiting for a live stream.
-    pub(super) fn step_waits<'a>(&'a self, run_id: &'a str) -> WaitingStep<'a> {
-        self.waiting_steps
-            .send_modify(|steps| *steps.entry(run_id.to_string()).or_default() += 1);
-        WaitingStep { live: self, run_id }
-    }
-
-    /// Wait until a step of one of `run_ids` waits.
-    pub(super) async fn until_a_step_waits(&self, run_ids: &HashSet<String>) {
-        let _ = self
-            .waiting_steps
-            .subscribe()
-            .wait_for(|steps| steps.keys().any(|run_id| run_ids.contains(run_id)))
-            .await;
+        let _ = tokio::time::timeout_at(until, is_over(over)).await;
     }
 
     /// Whether the run has a send that isn't over.
@@ -172,12 +123,11 @@ impl LiveSends {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::Instant;
 
     const MOMENT: Duration = Duration::from_millis(250);
 
-    fn run() -> Vec<String> {
-        vec!["run".to_string()]
+    fn run() -> String {
+        "run".to_string()
     }
 
     fn sends_into(
@@ -199,7 +149,7 @@ mod tests {
         for number in 1..=3 {
             live.send(
                 run(),
-                tokio::time::sleep(MOMENT),
+                Instant::now() + MOMENT,
                 sends_into(&taken, number, MOMENT * 2),
             )
             .await;
@@ -220,13 +170,13 @@ mod tests {
         let (live, taken) = (LiveSends::default(), Arc::default());
         live.send(
             run(),
-            tokio::time::sleep(MOMENT),
+            Instant::now() + MOMENT,
             sends_into(&taken, 1, MOMENT * 3),
         )
         .await;
         live.send(
             run(),
-            tokio::time::sleep(MOMENT),
+            Instant::now() + MOMENT,
             sends_into(&taken, 2, MOMENT * 3),
         )
         .await;
@@ -242,34 +192,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_send_that_panics_is_over() {
         let live = LiveSends::default();
-        live.send(run(), std::future::pending(), async { panic!("transport") })
-            .await;
+        live.send(run(), Instant::now() + MOMENT, async {
+            panic!("transport")
+        })
+        .await;
         assert!(!live.is_sending("run"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_send_for_several_runs_lets_go_when_a_step_of_one_waits() {
-        let (live, taken) = (LiveSends::default(), Arc::default());
-        let batch: HashSet<_> = ["a", "b"].map(String::from).into();
-        let other = live.step_waits("c");
-        let started = Instant::now();
-        let step = async {
-            tokio::time::sleep(MOMENT).await;
-            live.step_waits("b")
-        };
-        let (_, step) = tokio::join!(
-            live.send(
-                vec!["a".into()],
-                live.until_a_step_waits(&batch),
-                sends_into(&taken, 1, MOMENT * 4),
-            ),
-            step
-        );
-        assert_eq!(started.elapsed(), MOMENT);
-        assert!(live.is_sending("a") && !live.is_sending("b"));
-        drop((step, other));
-        assert!(live.waiting_steps.borrow().is_empty());
-        live.settle("a", MOMENT * 4).await;
-        assert_eq!(*taken.lock().unwrap(), [1]);
     }
 }

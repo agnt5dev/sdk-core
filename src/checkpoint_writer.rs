@@ -209,6 +209,22 @@ impl RunFlushLocks {
         guards
     }
 
+    /// The barriers of the runs in `run_ids` that are free until `until`.
+    pub async fn lock_free_runs(
+        &self,
+        run_ids: Vec<String>,
+        until: tokio::time::Instant,
+    ) -> HashMap<String, RunFlushGuard> {
+        futures::future::join_all(run_ids.into_iter().map(|run_id| async move {
+            let guard = tokio::time::timeout_at(until, self.lock_run(&run_id)).await;
+            guard.ok().map(|guard| (run_id, guard))
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     pub async fn checkpoint(&self, worker: &Worker, write: CheckpointWrite) -> Result<()> {
         let permit =
             self.capacity

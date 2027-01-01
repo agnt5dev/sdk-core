@@ -1328,7 +1328,8 @@ async fn a_result_does_not_overtake_the_live_events_of_the_last_step() {
         }
     };
     let locks = worker.journal_flush_locks.clone();
-    locks.live.send(vec!["run".into()], async {}, sending).await;
+    let now = tokio::time::Instant::now();
+    locks.live.send("run".into(), now, sending).await;
     let completing = tokio::spawn(async move {
         complete_or_forward_parked_response(
             &mut client,
