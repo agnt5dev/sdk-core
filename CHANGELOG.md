@@ -5,7 +5,7 @@
 ### Fixed
 
 - A run no longer fails when the coordinator is away for a few seconds while the worker records the start or the result of a step. The worker stopped after 6 tries, about 1.5 seconds. It now tries again for about 45 seconds, and stops at once when it loses the run, the run is cancelled or the worker shuts down; the call then ends with `STALE_AUTHORITY`. Sending one of these calls again is safe: the runtime answers a repeat with what it recorded first.
-  - It also tries again when the runtime can't tell whether the call was recorded, as just after a partition's leader changed. That failed the run at once.
+  - It also tries again when the runtime can't tell whether the call was recorded, as just after a partition's leader changed, and when it answers `segment sealed`, as during the change. Both failed the run at once. Neither answer says that nothing was written, but a repeat of one of these calls is harmless. Events the run emitted are not sent again on `segment sealed`, because they could be recorded twice.
   - This is for `EngineClient::begin_activation`, `complete_activation`, `fail_activation`, `suspend_activation` and `commit_approval_wait`, and for the requests about a run's agent instance: its timers, crons, messages and state.
 - A worker sends a write again when the leader of the run's partition refused it because too few replicas were reachable ("write quorum unavailable before local append"). Before, the refusal was final: a step's record could fail the run, and the events sent with it were dropped. As with the other temporary answers, an event can then be recorded twice: the leader may have written it on an earlier try of the same call. A step's record is never recorded twice.
 

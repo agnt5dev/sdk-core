@@ -78,6 +78,7 @@ impl Service<http::Request<tonic::body::Body>> for Runtime {
                 }
                 "FailActivation" => answer!(FailActivationRequest, FailActivationResponse),
                 "SuspendActivation" => answer!(SuspendActivationRequest, SuspendActivationResponse),
+                "AppendBatch" => answer!(pb::AppendBatchRequest, pb::AppendBatchResponse),
                 "CommitApprovalWait" => {
                     answer!(CommitApprovalWaitRequest, CommitApprovalWaitResponse)
                 }
@@ -303,4 +304,75 @@ async fn an_instance_request_stops_when_its_run_is_lost() {
         .unwrap()
         .unwrap_err();
     assert_eq!(error.code(), crate::error::ErrorCode::StaleAuthority);
+}
+
+/// What the runtime answers while a partition changes leader.
+#[tokio::test]
+async fn a_step_call_goes_again_when_the_segment_is_sealed() {
+    let sealed = tonic::Status::failed_precondition("segment sealed");
+    let (client, _) = runtime_answering(sealed, Duration::from_millis(700)).await;
+    let (mut begin, mut complete, mut fail, mut suspend) =
+        (client.clone(), client.clone(), client.clone(), client);
+    let (begin, complete, fail, suspend) = tokio::join!(
+        begin.begin_activation(BeginActivationRequest::default()),
+        complete.complete_activation(CompleteActivationRequest::default()),
+        fail.fail_activation(FailActivationRequest::default()),
+        suspend.suspend_activation(SuspendActivationRequest::default()),
+    );
+    begin.expect("begin");
+    complete.expect("complete");
+    fail.expect("fail");
+    suspend.expect("suspend");
+}
+
+#[tokio::test]
+async fn every_other_failed_precondition_is_final() {
+    use tonic::{Code, Status};
+    let detail = Status::with_details(
+        Code::FailedPrecondition,
+        "segment sealed",
+        typed(pb::ActivationErrorCode::StaleAuthority)
+            .details()
+            .to_vec()
+            .into(),
+    );
+    for refused in [
+        detail,
+        Status::failed_precondition("segment sealed by another run"),
+        Status::failed_precondition("Segment sealed"),
+        Status::failed_precondition("the run's lease changed"),
+        Status::failed_precondition(""),
+        Status::invalid_argument("segment sealed"),
+    ] {
+        let (client, runtime) = runtime_answering(refused.clone(), Duration::from_secs(600)).await;
+        let (mut begin, mut complete, mut fail, mut suspend) =
+            (client.clone(), client.clone(), client.clone(), client);
+        let (begin, complete, fail, suspend) = tokio::join!(
+            begin.begin_activation(BeginActivationRequest::default()),
+            complete.complete_activation(CompleteActivationRequest::default()),
+            fail.fail_activation(FailActivationRequest::default()),
+            suspend.suspend_activation(SuspendActivationRequest::default()),
+        );
+        begin.expect_err("begin");
+        complete.expect_err("complete");
+        fail.expect_err("fail");
+        suspend.expect_err("suspend");
+        assert_eq!(runtime.calls(), 4, "{refused:?} was sent again");
+    }
+}
+
+/// The runtime doesn't tell a repeated event from a new one, and an earlier try
+/// of the call can have written these before the segment was sealed.
+#[tokio::test]
+async fn events_are_not_sent_again_when_the_segment_is_sealed() {
+    let sealed = tonic::Status::failed_precondition("segment sealed");
+    let (mut client, runtime) = runtime_answering(sealed, Duration::from_secs(600)).await;
+    let event = pb::Record {
+        run_id: "run-a".into(),
+        project_id: "project-a".into(),
+        event_type: "custom.event".into(),
+        ..Default::default()
+    };
+    client.append_batch(vec![event]).await.unwrap_err();
+    assert_eq!(runtime.calls(), 1);
 }

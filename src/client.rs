@@ -1860,11 +1860,23 @@ fn activation_retry_delay(attempt: usize) -> Duration {
         .mul_f64(rand::rng().random_range(0.5..=1.5))
 }
 
-/// Whether an activation command or instance request goes again after `delay`. Besides a runtime
-/// that can't be reached, that is for one that can't tell whether the command
-/// was recorded: a repeat gets the recorded answer, or records it. The first
-/// few sends don't count against the time, because one that hangs can use it
-/// all up.
+/// Whether the runtime ended a write on a sealed segment, as while a partition
+/// changes leader. That doesn't say nothing was written: the runtime tries more
+/// than once within a call, and an earlier try can have written the record. Only
+/// for a request whose repeat is harmless, so not for plain events. The runtime
+/// sends this as a failed precondition with nothing but this text, and every
+/// other failed precondition is final, so both have to match exactly.
+fn segment_is_sealed(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status.details().is_empty()
+        && status.message() == "segment sealed"
+}
+
+/// Whether an activation command or instance request goes again after `delay`.
+/// It does when the runtime can't be reached, when the partition is changing
+/// leader, and when the runtime can't tell whether the command was recorded: a
+/// repeat gets the recorded answer, or records it. The first few sends don't
+/// count against the time, because one that hangs can use it all up.
 fn should_retry_activation_status(
     status: &tonic::Status,
     attempt: usize,
@@ -1872,6 +1884,7 @@ fn should_retry_activation_status(
     delay: Duration,
 ) -> bool {
     (activation_status_is_temporary(status)
+        || segment_is_sealed(status)
         || crate::runtime_adapter::write_outcome_is_unknown(status))
         && (attempt + 1 < ENGINE_ACTIVATION_RPC_ATTEMPTS
             || tokio::time::Instant::now() + delay < give_up_at)
