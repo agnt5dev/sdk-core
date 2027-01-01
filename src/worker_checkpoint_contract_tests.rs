@@ -157,6 +157,7 @@ async fn gated_worker() -> (
             resume_state_by_reference_v1: false,
             step_scoped_questions_v1: false,
             activation_replay_evidence_v1: false,
+            injected_faults_v1: false,
             max_concurrency: Some(32),
         },
         vec![],
@@ -1156,6 +1157,7 @@ async fn lifecycle_checkpoints_use_current_engine_when_endpoint_is_derived() {
         resume_state_by_reference_v1: false,
         step_scoped_questions_v1: false,
         activation_replay_evidence_v1: false,
+        injected_faults_v1: false,
         max_concurrency: Some(1),
     };
     let worker = Worker::new(

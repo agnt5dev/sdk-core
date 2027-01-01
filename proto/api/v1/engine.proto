@@ -1841,6 +1841,12 @@ enum BeginActivationOutcome {
   // The runtime's tool policy refuses the call. No started record is
   // written; the receipt's result is the call's result.
   BEGIN_ACTIVATION_OUTCOME_DENIED = 8;
+  // A fault takes this attempt: the worker raises the error in
+  // BeginActivationResponse.injected_fault in place of running the call's code,
+  // and reports it as it reports the code's own error. The started record is
+  // written, so a repeated begin of the attempt answers the same. Sent only to
+  // workers that negotiated injected_faults_v1.
+  BEGIN_ACTIVATION_OUTCOME_INJECTED_FAULT = 9;
 }
 
 // ActivationRecoveryPolicy controls how interrupted or uncertain work settles.
@@ -2065,6 +2071,17 @@ message ActivationPolicyReceipt {
   string reason = 2;
 }
 
+// ActivationInjectedFaultReceipt is the fault that takes an attempt.
+message ActivationInjectedFaultReceipt {
+  string fault_id = 1;
+  // How the call fails: "error".
+  string kind = 2;
+  // The error's text. Never empty.
+  string message = 3;
+  // Whether the error may be tried again under the call's own settings.
+  bool retryable = 4;
+}
+
 // BeginActivationResponse carries the complete journal-authoritative decision.
 message BeginActivationResponse {
   BeginActivationOutcome outcome = 1;
@@ -2088,6 +2105,8 @@ message BeginActivationResponse {
   // BEGIN_ACTIVATION_OUTCOME_UNKNOWN_OUTCOME, which is also the answer for a
   // step that ended in a recorded failure.
   repeated ActivationEvidence replay_evidence = 13;
+  // Set only for BEGIN_ACTIVATION_OUTCOME_INJECTED_FAULT.
+  ActivationInjectedFaultReceipt injected_fault = 14;
 }
 
 // CompleteActivationRequest commits one fenced logical completion.
