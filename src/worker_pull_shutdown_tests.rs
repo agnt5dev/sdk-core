@@ -12,6 +12,7 @@ const FIRST_LEASE: &str = "shutdown-test-lease";
 const SECOND_LEASE: &str = "second-test-lease";
 
 struct RuntimeFixture {
+    failed_peer: std::sync::OnceLock<std::net::SocketAddr>,
     polls: AtomicUsize,
     register_entered: Semaphore,
     register_release: Semaphore,
@@ -54,6 +55,7 @@ struct RuntimeFixture {
 impl RuntimeFixture {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            failed_peer: std::sync::OnceLock::new(),
             polls: AtomicUsize::new(0),
             register_entered: Semaphore::new(0),
             register_release: Semaphore::new(1),
@@ -269,6 +271,23 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        if let Some(failed) = self.0.failed_peer.get() {
+            let peer = request
+                .extensions()
+                .get::<tonic::transport::server::TcpConnectInfo>()
+                .unwrap()
+                .remote_addr()
+                .unwrap();
+            if peer == *failed {
+                let is_poll = request.uri().path().ends_with("/PollJob");
+                return Box::pin(async move {
+                    if is_poll {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(tonic::Status::deadline_exceeded("stalled upstream").into_http())
+                });
+            }
+        }
         macro_rules! unary {
             ($request:ty, $response:ty, $method:ident) => {{
                 struct Method(Arc<RuntimeFixture>);
@@ -367,10 +386,22 @@ where
 }
 
 async fn fixture_worker() -> (Arc<RuntimeFixture>, Worker, tokio::task::JoinHandle<()>) {
+    fixture_with_connection_fault(false).await
+}
+
+async fn fixture_with_connection_fault(
+    fail_first: bool,
+) -> (Arc<RuntimeFixture>, Worker, tokio::task::JoinHandle<()>) {
     let fixture = RuntimeFixture::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let connections = fixture.clone();
     let incoming = async_stream::stream! {
+        if fail_first {
+            let (socket, peer) = listener.accept().await.unwrap();
+            connections.failed_peer.set(peer).unwrap();
+            yield Ok(socket);
+        }
         loop { yield listener.accept().await.map(|(socket, _)| socket); }
     };
     let service = FixtureEngine(fixture.clone());
@@ -395,6 +426,54 @@ async fn fixture_worker() -> (Arc<RuntimeFixture>, Worker, tokio::task::JoinHand
         ]),
     );
     (fixture, worker, server)
+}
+
+// Keep the original socket open, but never answer its poll and refuse every
+// other RPC on it. A clone made before polling recovers must still finish the
+// job on the fresh connection.
+#[tokio::test]
+async fn a_recovered_poll_moves_capacity_leases_and_completions_to_the_new_connection() {
+    let (fixture, worker, server) = fixture_with_connection_fault(true).await;
+    let mut poller = WorkerCoordinatorClient::connect(worker.config.coordinator_endpoint.clone())
+        .await
+        .unwrap();
+    let mut other = poller.clone();
+    let request = PollJobRequest {
+        worker_session_id: "shutdown-test-session".into(),
+        ..Default::default()
+    };
+    let error = poller.poll_job(request.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("Timeout expired"), "{error}");
+    let job = poller.poll_job(request.clone()).await.unwrap().job.unwrap();
+    other
+        .report_worker_capacity(ReportWorkerCapacityRequest {
+            worker_session_id: request.worker_session_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let renewal = other
+        .renew_job_lease(RenewJobLeaseRequest {
+            worker_session_id: request.worker_session_id.clone(),
+            lease_id: job.lease_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(renewal.renewed);
+    fixture.completion_release.add_permits(1);
+    let result = other
+        .complete_job(CompleteJobRequest {
+            worker_session_id: request.worker_session_id,
+            job_id: job.job_id,
+            lease_id: job.lease_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(result.acknowledged);
+    assert_eq!(fixture.acknowledged.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 async fn graceful_pull_drain(outer_connection: bool) {

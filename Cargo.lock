@@ -55,6 +55,7 @@ dependencies = [
  "hmac",
  "hostname",
  "http 1.4.2",
+ "hyper-util",
  "jsonschema",
  "lazy_static",
  "libsql",

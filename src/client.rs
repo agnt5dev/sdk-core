@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio::time::Instant;
 use tonic::metadata::MetadataValue;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
@@ -820,21 +821,11 @@ fn activation_status(operation: &str, status: tonic::Status) -> SdkError {
     crate::runtime_adapter::activation_status_error(operation, status)
 }
 
-/// Simple client for communicating with the Worker Coordinator service.
-///
-/// Holds two gRPC clients multiplexed over the same `tonic::Channel`:
-/// - `client`: WorkerCoordinatorService (worker registration, dispatch streaming)
-/// - `engine_client`: EngineService (durable execution: checkpoint, event stream,
-///   parked job polling/complete, memoization lookup via find_by_step_key)
-///
-/// The durable execution RPCs used to live on WorkerCoordinatorService and moved
-/// to EngineService as part of the journal-owner consolidation. Both clients
-/// share one HTTP/2 connection since `tonic::Channel` is cheap to clone and
-/// multiplexes streams.
+/// Worker slots share one replaceable connection. Each RPC takes a snapshot
+/// when it starts, so an in-flight call can finish while new calls move on.
 #[derive(Debug, Clone)]
 pub struct WorkerCoordinatorClient {
-    client: WorkerCoordinatorServiceClient<AuthenticatedChannel>,
-    engine_client: EngineServiceClient<AuthenticatedChannel>,
+    transport: Arc<WorkerTransport>,
     negotiated_protocol_capabilities: Arc<RwLock<Vec<String>>>,
     /// The runtime offers durable steps and this worker didn't accept them.
     durable_activation_withheld: Arc<AtomicBool>,
@@ -865,17 +856,102 @@ async fn wait_for_identity_rotation(
 }
 
 const WORKER_COORDINATOR_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+const WORKER_COORDINATOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PARKED_POLL_CLIENT_GRACE: Duration = Duration::from_secs(5);
 const MAX_PARKED_POLL_WAIT_MS: i64 = 30_000;
+const INITIAL_POLL_RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const MAX_POLL_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 
 fn poll_job_deadline(req: &PollJobRequest) -> Duration {
     let wait_ms = req.wait_ms.clamp(0, MAX_PARKED_POLL_WAIT_MS) as u64;
     Duration::from_millis(wait_ms).saturating_add(PARKED_POLL_CLIENT_GRACE)
 }
 
-fn is_idle_poll_timeout(status: &tonic::Status) -> bool {
-    matches!(status.code(), Code::Cancelled | Code::DeadlineExceeded)
-        && status.message().to_ascii_lowercase().contains("timeout")
+// An open TCP connection can stop delivering replies. Cover both the
+// coordinator and the engine pool so a recovered poll can also write events.
+// The Go SDK pings as often. A proxy may close a connection that pings more
+// often than it allows.
+fn worker_keepalive(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(true)
+}
+
+#[derive(Debug)]
+struct WorkerTransport {
+    endpoint: Endpoint,
+    interceptor: BearerInterceptor,
+    state: RwLock<PollState>,
+}
+
+#[derive(Debug, Clone)]
+struct PollState {
+    channel: Arc<Channel>,
+    ready: bool,
+    reconnect_at: Option<Instant>,
+    reconnect_delay: Duration,
+}
+
+impl WorkerTransport {
+    fn new(endpoint: Endpoint, interceptor: BearerInterceptor, channel: Channel) -> Self {
+        Self {
+            endpoint,
+            interceptor,
+            state: RwLock::new(PollState {
+                channel: Arc::new(channel),
+                ready: true,
+                reconnect_at: None,
+                reconnect_delay: INITIAL_POLL_RECONNECT_DELAY,
+            }),
+        }
+    }
+
+    fn snapshot(&self) -> PollState {
+        self.state.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn engine(&self, channel: &Channel) -> EngineServiceClient<AuthenticatedChannel> {
+        EngineServiceClient::with_interceptor(channel.clone(), self.interceptor.clone())
+    }
+
+    /// `deadline_used` says the poll lasted as long as its own deadline.
+    fn observe(&self, channel: &Arc<Channel>, error: Option<&Status>, deadline_used: bool) {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        // Several slots can time out together. Only the first replaces the
+        // channel. Late replies still carry valid jobs but describe the old link.
+        if !Arc::ptr_eq(channel, &state.channel) {
+            return;
+        }
+        let code = error.map(Status::code);
+        let missed_deadline = matches!(code, Some(Code::DeadlineExceeded | Code::Cancelled));
+        // Any other error, such as an ended session or an expired token, came
+        // back over a connection that works.
+        state.ready = !missed_deadline && code != Some(Code::Unavailable);
+        if code == Some(Code::Unavailable) || (missed_deadline && !deadline_used) {
+            // A proxy can keep answering on a connection pinned to a failed
+            // upstream. Share one timer across slots so a fleet-wide outage
+            // doesn't cause a new connection on every retry. A timeout that
+            // comes back early belongs here too: only a poll that lasted its
+            // whole deadline limits how often it can reconnect.
+            let now = Instant::now();
+            let delay = state.reconnect_delay;
+            if now < *state.reconnect_at.get_or_insert(now + delay) {
+                return;
+            }
+            state.reconnect_delay = (delay * 2).min(MAX_POLL_RECONNECT_DELAY);
+            state.reconnect_at = Some(now + state.reconnect_delay);
+        } else {
+            state.reconnect_at = None;
+            state.reconnect_delay = INITIAL_POLL_RECONNECT_DELAY;
+            if !missed_deadline {
+                return;
+            }
+        }
+        // A proxy can reject every RPC on this connection. Renewals and
+        // completions must follow the poller onto the replacement.
+        state.channel = Arc::new(self.endpoint.connect_lazy());
+    }
 }
 
 /// Keep a refused completion apart from a runtime that couldn't take it, so
@@ -902,6 +978,10 @@ fn complete_job_error(e: tonic::Status) -> SdkError {
 }
 
 impl WorkerCoordinatorClient {
+    fn engine_client(&self) -> EngineServiceClient<AuthenticatedChannel> {
+        self.transport.engine(&self.transport.snapshot().channel)
+    }
+
     /// Create a new client connected to the Worker Coordinator
     pub async fn connect(endpoint: String) -> Result<Self> {
         Self::connect_with_handshake_timeout(endpoint, TLS_HANDSHAKE_TIMEOUT).await
@@ -933,12 +1013,12 @@ impl WorkerCoordinatorClient {
                 source: None,
             }
         })?;
-        let channel = channel
-            .connect_timeout(Duration::from_secs(10))
+        let endpoint_config = worker_keepalive(channel)
+            .connect_timeout(WORKER_COORDINATOR_CONNECT_TIMEOUT)
             .timeout(WORKER_COORDINATOR_RPC_TIMEOUT)
             .http2_adaptive_window(true);
         let mut handshake_retries = TLS_HANDSHAKE_RETRIES;
-        let channel = connect_channel(&channel, &mut handshake_retries)
+        let channel = connect_channel(&endpoint_config, &mut handshake_retries)
             .await
             .map_err(|e| {
                 // Expected during reconnection — debug level to avoid noisy logs
@@ -946,17 +1026,12 @@ impl WorkerCoordinatorClient {
                 e
             })?;
 
-        let client =
-            WorkerCoordinatorServiceClient::with_interceptor(channel.clone(), interceptor.clone());
         let identity_authorization = authoritative_worker_id
             .as_ref()
             .map(|_| interceptor.token.clone());
         let workload_authorization = workload_identity.then(|| interceptor.token.clone());
-        let engine_client = EngineServiceClient::with_interceptor(channel, interceptor);
-
         Ok(Self {
-            client,
-            engine_client,
+            transport: Arc::new(WorkerTransport::new(endpoint_config, interceptor, channel)),
             negotiated_protocol_capabilities: Arc::new(RwLock::new(Vec::new())),
             durable_activation_withheld: Arc::new(AtomicBool::new(false)),
             authoritative_worker_id,
@@ -1100,19 +1175,21 @@ impl WorkerCoordinatorClient {
             .insert("x-agnt5-worker-id", worker_id_header);
 
         // Establish the gRPC stream
-        let mut response_stream = self
-            .client
-            .worker_stream(request)
-            .await
-            .map_err(|e| {
-                debug!("Failed to create gRPC worker stream: {}", e);
-                SdkError::Connection {
-                    message: format!("gRPC stream failed: {}", e),
-                    code: crate::error::ErrorCode::ConnectionFailed,
-                    source: None,
-                }
-            })?
-            .into_inner();
+        let mut response_stream = WorkerCoordinatorServiceClient::with_interceptor(
+            (*self.transport.snapshot().channel).clone(),
+            self.transport.interceptor.clone(),
+        )
+        .worker_stream(request)
+        .await
+        .map_err(|e| {
+            debug!("Failed to create gRPC worker stream: {}", e);
+            SdkError::Connection {
+                message: format!("gRPC stream failed: {}", e),
+                code: crate::error::ErrorCode::ConnectionFailed,
+                source: None,
+            }
+        })?
+        .into_inner();
 
         let registration_response =
             tokio::time::timeout(Duration::from_secs(10), response_stream.message())
@@ -1221,7 +1298,7 @@ impl WorkerCoordinatorClient {
         };
 
         // EventStream now lives on EngineService (moved from WorkerCoordinatorService).
-        let mut client = self.engine_client.clone();
+        let mut client = self.engine_client();
         tokio::spawn(async move {
             match client.event_stream(stream).await {
                 Ok(response) => {
@@ -1304,7 +1381,7 @@ impl WorkerCoordinatorClient {
 
         // Checkpoint moved from WorkerCoordinatorService → EngineService.
         let response = self
-            .engine_client
+            .engine_client()
             .checkpoint(request)
             .await
             .map_err(|e| {
@@ -1368,7 +1445,7 @@ impl WorkerCoordinatorClient {
         };
 
         let response = self
-            .engine_client
+            .engine_client()
             .find_by_step_key(request)
             .await
             .map_err(|e| {
@@ -1398,7 +1475,7 @@ impl WorkerCoordinatorClient {
     ) -> Result<RegisterWorkerSessionResponse> {
         req.worker_id = self.effective_worker_id(&req.worker_id).to_string();
         let response = self
-            .engine_client
+            .engine_client()
             .register_worker_session(req)
             .await
             .map_err(|e| {
@@ -1420,24 +1497,28 @@ impl WorkerCoordinatorClient {
         let timeout = poll_job_deadline(&req);
         let mut request = tonic::Request::new(req);
         request.set_timeout(timeout);
-        let response = match self.engine_client.poll_job(request).await {
-            Ok(response) => response,
-            Err(e) => {
-                if is_idle_poll_timeout(&e) {
-                    debug!("PollJob idle timeout: {}", e);
-                    return Ok(PollJobResponse::default());
-                }
-                debug!("PollJob RPC failed: {}", e);
-                return Err(SdkError::Connection {
-                    message: format!("PollJob failed: {}", e),
-                    code: crate::error::ErrorCode::ConnectionFailed,
-                    source: None,
-                });
-            }
-        }
-        .into_inner();
-
-        Ok(response)
+        let channel = self.transport.snapshot().channel;
+        let mut client = self.transport.engine(&channel);
+        let started = Instant::now();
+        // Bound the whole RPC, including time waiting for a connection and the
+        // response body. The deadline sent with the request starts only once
+        // connected, so allow for connecting on top of it: a slow connect must
+        // not cut an idle poll short. Only a successful empty response means
+        // the queue is idle.
+        let limit = timeout + WORKER_COORDINATOR_CONNECT_TIMEOUT + TLS_HANDSHAKE_TIMEOUT;
+        let result = tokio::time::timeout(limit, client.poll_job(request))
+            .await
+            .unwrap_or_else(|_| Err(Status::deadline_exceeded("poll response timed out")));
+        let deadline_used = started.elapsed() >= timeout;
+        self.transport
+            .observe(&channel, result.as_ref().err(), deadline_used);
+        result
+            .map(tonic::Response::into_inner)
+            .map_err(|e| SdkError::Connection {
+                message: format!("PollJob failed: {e}"),
+                code: crate::error::ErrorCode::ConnectionFailed,
+                source: Some(Box::new(e)),
+            })
     }
 
     /// Read entity state through the same unary Engine service used by parked
@@ -1446,7 +1527,7 @@ impl WorkerCoordinatorClient {
         &mut self,
         req: GetEntityStateRequest,
     ) -> Result<GetEntityStateResponse> {
-        self.engine_client
+        self.engine_client()
             .get_entity_state(req)
             .await
             .map(|response| response.into_inner())
@@ -1462,7 +1543,7 @@ impl WorkerCoordinatorClient {
         &mut self,
         req: PutEntityStateRequest,
     ) -> Result<PutEntityStateResponse> {
-        self.engine_client
+        self.engine_client()
             .put_entity_state(req)
             .await
             .map(|response| response.into_inner())
@@ -1480,7 +1561,7 @@ impl WorkerCoordinatorClient {
     ) -> Result<RenewJobLeaseResponse> {
         req.worker_id = self.effective_worker_id(&req.worker_id).to_string();
         let response = self
-            .engine_client
+            .engine_client()
             .renew_job_lease(req)
             .await
             .map_err(|e| {
@@ -1502,9 +1583,16 @@ impl WorkerCoordinatorClient {
         mut req: ReportWorkerCapacityRequest,
     ) -> Result<ReportWorkerCapacityResponse> {
         req.worker_id = self.effective_worker_id(&req.worker_id).to_string();
+        let PollState { channel, ready, .. } = self.transport.snapshot();
+        let mut request = Request::new(req);
+        request.metadata_mut().insert(
+            "agnt5-poll-ready",
+            MetadataValue::from_static(if ready { "true" } else { "false" }),
+        );
         let response = self
-            .engine_client
-            .report_worker_capacity(req)
+            .transport
+            .engine(&channel)
+            .report_worker_capacity(request)
             .await
             .map_err(|e| {
                 debug!("ReportWorkerCapacity RPC failed: {}", e);
@@ -1529,7 +1617,7 @@ impl WorkerCoordinatorClient {
     ) -> Result<CompleteJobResponse> {
         req.worker_id = self.effective_worker_id(&req.worker_id).to_string();
         let response = self
-            .engine_client
+            .engine_client()
             .complete_job(req)
             .await
             .map_err(|e| {
@@ -1550,7 +1638,7 @@ impl WorkerCoordinatorClient {
         }
         let expected = records.len();
         let response = self
-            .engine_client
+            .engine_client()
             .append_batch(AppendBatchRequest { records })
             .await
             .map_err(|status| engine_append_status_error("Engine AppendBatch", status))?
@@ -1565,7 +1653,7 @@ impl WorkerCoordinatorClient {
         &mut self,
         req: SuspendActivationRequest,
     ) -> Result<SuspendActivationResponse> {
-        self.engine_client
+        self.engine_client()
             .suspend_activation(req)
             .await
             .map(|response| response.into_inner())
@@ -1837,7 +1925,7 @@ impl EngineClient {
                         source: None,
                     }
                 })?;
-            let channel = channel
+            let channel = worker_keepalive(channel)
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
                 .http2_adaptive_window(true);
@@ -2665,11 +2753,11 @@ mod tests {
             token: Arc::new(RwLock::new(None)),
         };
         WorkerCoordinatorClient {
-            client: WorkerCoordinatorServiceClient::with_interceptor(
-                channel.clone(),
-                interceptor.clone(),
-            ),
-            engine_client: EngineServiceClient::with_interceptor(channel, interceptor),
+            transport: Arc::new(WorkerTransport::new(
+                Channel::from_static("http://127.0.0.1:1"),
+                interceptor,
+                channel,
+            )),
             negotiated_protocol_capabilities: Arc::new(RwLock::new(Vec::new())),
             durable_activation_withheld: Arc::new(AtomicBool::new(false)),
             authoritative_worker_id: None,
@@ -2677,6 +2765,371 @@ mod tests {
             identity_authorization: None,
             workload_authorization,
         }
+    }
+
+    /// Connects in memory, after `delay`, and hands the other end to `serve`.
+    /// Paused time would run ahead of a real socket.
+    #[derive(Clone)]
+    struct MemoryConnector<F> {
+        delay: Duration,
+        serve: F,
+    }
+
+    impl<F> tonic::codegen::Service<http::Uri> for MemoryConnector<F>
+    where
+        F: Fn(tokio::io::DuplexStream) + Clone + Send + 'static,
+    {
+        type Response = hyper_util::rt::TokioIo<tokio::io::DuplexStream>;
+        type Error = std::io::Error;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Uri) -> Self::Future {
+            let Self { delay, serve } = self.clone();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                serve(server);
+                Ok(hyper_util::rt::TokioIo::new(client))
+            })
+        }
+    }
+
+    /// Polls for the usual 30 seconds over a connection that takes `delay` to
+    /// open. Returns the outcome, how long it took and whether the client
+    /// moved to another connection.
+    async fn poll_after_connecting_for(
+        delay: Duration,
+        serve: fn(tokio::io::DuplexStream),
+    ) -> (Result<PollJobResponse>, Duration, bool) {
+        let mut client = coordinator_client(None);
+        let endpoint = Channel::from_static("http://127.0.0.1:1");
+        let channel = endpoint.connect_with_connector_lazy(MemoryConnector { delay, serve });
+        client.transport = Arc::new(WorkerTransport::new(
+            endpoint,
+            client.transport.interceptor.clone(),
+            channel,
+        ));
+        let before = client.transport.snapshot().channel;
+        let started = Instant::now();
+        let outcome = client
+            .poll_job(PollJobRequest {
+                wait_ms: MAX_PARKED_POLL_WAIT_MS,
+                ..Default::default()
+            })
+            .await;
+        let replaced = !Arc::ptr_eq(&before, &client.transport.snapshot().channel);
+        (outcome, started.elapsed(), replaced)
+    }
+
+    /// Answers every poll with an empty queue, after the wait it asks for.
+    #[derive(Clone)]
+    struct IdleRuntime;
+
+    impl tonic::server::NamedService for IdleRuntime {
+        const NAME: &'static str = "api.v1.EngineService";
+    }
+
+    impl tonic::server::UnaryService<PollJobRequest> for IdleRuntime {
+        type Response = PollJobResponse;
+        type Future = tonic::codegen::BoxFuture<tonic::Response<PollJobResponse>, Status>;
+
+        fn call(&mut self, request: Request<PollJobRequest>) -> Self::Future {
+            Box::pin(async move {
+                let wait = request.into_inner().wait_ms as u64;
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                Ok(tonic::Response::new(PollJobResponse::default()))
+            })
+        }
+    }
+
+    impl tonic::codegen::Service<http::Request<tonic::body::Body>> for IdleRuntime {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+            Box::pin(async move {
+                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                Ok(grpc.unary(IdleRuntime, request).await)
+            })
+        }
+    }
+
+    fn serve_idle_runtime(connection: tokio::io::DuplexStream) {
+        let incoming = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(connection);
+            std::future::pending::<()>().await;
+        };
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(IdleRuntime)
+                .serve_with_incoming(incoming),
+        );
+    }
+
+    /// Keeps the connection open and never answers on it.
+    fn serve_nothing(connection: tokio::io::DuplexStream) {
+        tokio::spawn(async move {
+            let _open = connection;
+            std::future::pending::<()>().await;
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_connect_does_not_cut_an_idle_poll_short() {
+        // Almost all that connecting and the TLS handshake may take together.
+        let connecting = Duration::from_secs(19);
+        let (outcome, took, replaced) =
+            poll_after_connecting_for(connecting, serve_idle_runtime).await;
+        assert!(outcome
+            .expect("an empty queue is not an error")
+            .job
+            .is_none());
+        assert_eq!(took.as_secs(), 19 + 30);
+        assert!(!replaced);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_still_ends_the_poll_at_its_own_deadline() {
+        let (outcome, took, replaced) =
+            poll_after_connecting_for(Duration::ZERO, serve_nothing).await;
+        outcome.expect_err("nothing answered");
+        assert_eq!(took.as_secs(), 30 + PARKED_POLL_CLIENT_GRACE.as_secs());
+        assert!(replaced);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_connection_is_pinged_every_30_seconds_and_closed_10_after_no_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const PREFACE: usize = 24;
+        const PING: u8 = 6;
+        const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+        const PING_REPLY: [u8; 9] = [0, 0, 8, PING, 1, 0, 0, 0, 0];
+
+        let (connections, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let _channel = worker_keepalive(Channel::from_static("http://127.0.0.1:1"))
+            .connect_with_connector(MemoryConnector {
+                delay: Duration::ZERO,
+                serve: move |connection| connections.send(connection).unwrap(),
+            })
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let mut connection = connected.recv().await.unwrap();
+        connection.write_all(&SETTINGS).await.unwrap();
+        connection.read_exact(&mut [0; PREFACE]).await.unwrap();
+        // Answer the first ping only.
+        let mut pings = Vec::new();
+        let mut header = [0; 9];
+        while connection.read_exact(&mut header).await.is_ok() {
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+            let mut payload = vec![0; length as usize];
+            connection.read_exact(&mut payload).await.unwrap();
+            if header[3] == PING {
+                pings.push(started.elapsed().as_secs());
+                if pings.len() == 1 {
+                    connection.write_all(&PING_REPLY).await.unwrap();
+                    connection.write_all(&payload).await.unwrap();
+                }
+            }
+        }
+        assert_eq!(pings, [30, 60]);
+        assert_eq!(started.elapsed().as_secs(), 70);
+    }
+
+    #[tokio::test]
+    async fn silent_poll_is_not_an_empty_queue_and_the_next_slot_reconnects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint =
+            Channel::from_shared(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let mut client = coordinator_client(None);
+        client.transport = Arc::new(WorkerTransport::new(
+            endpoint.clone(),
+            client.transport.interceptor.clone(),
+            endpoint.connect_lazy(),
+        ));
+        let mut other = client.clone();
+        // Leave the socket open without delivering the assignment. With a
+        // zero server wait the only time allowed is the client grace period.
+        let attempt = tokio::spawn(async move { client.poll_job(PollJobRequest::default()).await });
+        let _stale = tokio::time::timeout(NEVER_THIS_LONG, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let result = tokio::time::timeout(NEVER_THIS_LONG, attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
+        assert!(!other.transport.snapshot().ready);
+        let retry = tokio::spawn(async move { other.poll_job(PollJobRequest::default()).await });
+        let _fresh = tokio::time::timeout(NEVER_THIS_LONG, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        retry.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_unavailability_reconnects_once_per_backoff_across_slots() {
+        let client = coordinator_client(None);
+        let other = client.clone();
+        let unavailable = Status::unavailable("no healthy upstream");
+        for seconds in [3, 6, 12, 24, 30, 30] {
+            let channel = client.transport.snapshot().channel;
+            client
+                .transport
+                .observe(&channel, Some(&unavailable), false);
+            assert!(!other.transport.snapshot().ready);
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            other.transport.observe(&channel, Some(&unavailable), false);
+            assert!(Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            client
+                .transport
+                .observe(&channel, Some(&unavailable), false);
+            let replacement = other.transport.snapshot().channel;
+            assert!(!Arc::ptr_eq(&channel, &replacement));
+            other.transport.observe(&channel, None, false);
+            assert!(!client.transport.snapshot().ready);
+            assert!(Arc::ptr_eq(
+                &replacement,
+                &client.transport.snapshot().channel
+            ));
+        }
+
+        let channel = client.transport.snapshot().channel;
+        client.transport.observe(&channel, None, false);
+        assert!(other.transport.snapshot().ready);
+        other.transport.observe(&channel, Some(&unavailable), false);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
+        assert!(!Arc::ptr_eq(&channel, &other.transport.snapshot().channel));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_unavailability_does_not_replace_a_recovered_channel() {
+        let client = coordinator_client(None);
+        let channel = client.transport.snapshot().channel;
+        let unavailable = Status::unavailable("coordinator is shutting down");
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
+        client.transport.observe(&channel, None, false);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
+        assert!(Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
+        client
+            .transport
+            .observe(&channel, Some(&Status::deadline_exceeded("timeout")), true);
+        assert!(!Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeouts_that_come_back_early_share_the_unavailable_backoff() {
+        for code in [Code::Cancelled, Code::DeadlineExceeded] {
+            let client = coordinator_client(None);
+            let early = Status::new(code, "upstream request timeout");
+            let mut replaced = 0;
+            // Ten slots, each polling again every 50 ms for a minute.
+            for _ in 0..60 * 20 {
+                let channel = client.transport.snapshot().channel;
+                for _ in 0..10 {
+                    client.transport.observe(&channel, Some(&early), false);
+                }
+                if !Arc::ptr_eq(&channel, &client.transport.snapshot().channel) {
+                    replaced += 1;
+                }
+                tokio::time::advance(Duration::from_millis(50)).await;
+            }
+            assert_eq!(replaced, 4, "after 3, 9, 21 and 45 seconds: {code:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_early_timeout_does_not_restart_the_unavailable_backoff() {
+        let client = coordinator_client(None);
+        let channel = client.transport.snapshot().channel;
+        let unavailable = Status::unavailable("no healthy upstream");
+        let early = Status::cancelled("upstream request timeout");
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
+        tokio::time::advance(INITIAL_POLL_RECONNECT_DELAY / 2).await;
+        client.transport.observe(&channel, Some(&early), false);
+        assert!(Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
+        tokio::time::advance(INITIAL_POLL_RECONNECT_DELAY / 2).await;
+        client
+            .transport
+            .observe(&channel, Some(&unavailable), false);
+        assert!(!Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
+    }
+
+    #[tokio::test]
+    async fn only_a_poll_that_got_no_answer_reports_the_connection_as_not_ready() {
+        let client = coordinator_client(None);
+        let channel = client.transport.snapshot().channel;
+        for (code, ready) in [
+            (Code::Unavailable, false),
+            (Code::PermissionDenied, true),
+            (Code::Cancelled, false),
+            (Code::Unauthenticated, true),
+            (Code::DeadlineExceeded, false),
+            (Code::FailedPrecondition, true),
+        ] {
+            client
+                .transport
+                .observe(&channel, Some(&Status::new(code, "refused")), false);
+            assert_eq!(client.transport.snapshot().ready, ready, "{code:?}");
+        }
+        assert!(Arc::ptr_eq(&channel, &client.transport.snapshot().channel));
+    }
+
+    #[tokio::test]
+    async fn poll_timeout_replaces_one_shared_channel_until_a_reply_arrives() {
+        let client = coordinator_client(None);
+        let other = client.clone();
+        let original = client.transport.snapshot().channel;
+        client
+            .transport
+            .observe(&original, Some(&Status::cancelled("Timeout expired")), true);
+        let replacement = other.transport.snapshot().channel;
+        assert!(!Arc::ptr_eq(&original, &replacement));
+        other.transport.observe(
+            &original,
+            Some(&Status::deadline_exceeded("late timeout")),
+            true,
+        );
+        other.transport.observe(&original, None, false);
+        assert!(!client.transport.snapshot().ready);
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &client.transport.snapshot().channel
+        ));
+        other.transport.observe(&replacement, None, false);
+        assert!(client.transport.snapshot().ready);
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &client.transport.snapshot().channel
+        ));
     }
 
     #[tokio::test]
