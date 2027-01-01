@@ -624,7 +624,16 @@ async fn pull_with_slots(
     lifecycle: Lifecycle,
     set_up: impl FnOnce(&RuntimeFixture),
 ) -> Pull {
-    let (fixture, mut worker, server) = fixture_worker().await;
+    pull_from(fixture_worker().await, slots, mode, lifecycle, set_up)
+}
+
+fn pull_from(
+    (fixture, mut worker, server): (Arc<RuntimeFixture>, Worker, tokio::task::JoinHandle<()>),
+    slots: usize,
+    mode: RunStartMode,
+    lifecycle: Lifecycle,
+    set_up: impl FnOnce(&RuntimeFixture),
+) -> Pull {
     worker.run_start_mode = mode;
     *fixture.runtime_capabilities.lock().unwrap() = vec![
         crate::client::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string(),
@@ -805,7 +814,7 @@ async fn every_attempt_commits_its_own_start_whichever_way_the_sdk_writes_one() 
         // The mark goes with the job, so it can't hide a later run's start.
         let queue = pull.worker.journal_queue();
         pull.stop().await;
-        assert!(!queue.start_already_committed("shutdown-test-run", "run.started"));
+        assert!(!queue.start_already_committed(RUN, "", "run.started"));
     }
 }
 
@@ -948,7 +957,7 @@ async fn assert_nothing_is_left(pull: &Pull) {
     assert!(!worker.journal_queue().is_held(RUN));
     assert!(!worker
         .journal_queue()
-        .start_already_committed(RUN, "run.started"));
+        .start_already_committed(RUN, "", "run.started"));
     let renewals = pull.fixture.renewals.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(3 * CLAIM_TIMEOUT_MS as u64 / 2)).await;
     assert_eq!(pull.fixture.renewals.load(Ordering::SeqCst), renewals);
@@ -1014,6 +1023,72 @@ async fn stopping_the_worker_ends_a_waiting_start_without_running_it() {
     pull.stop().await;
     assert!(handled.lock().unwrap().is_empty());
     assert!(fixture.completions.lock().unwrap().is_empty());
+}
+
+/// Two attempts of one run can share a worker, and the newer one can run under
+/// a session that didn't negotiate this.
+#[tokio::test]
+async fn another_attempts_committed_start_does_not_hide_this_ones() {
+    for lifecycle in [
+        Lifecycle::Queued,
+        Lifecycle::QueuedPastTheWorker,
+        Lifecycle::Acknowledged,
+        Lifecycle::Batched,
+    ] {
+        let (fixture, worker, server) = fixture_worker().await;
+        let _older = worker.journal_queue().hold_committed_start(RUN, "older");
+        let pull = pull_from(
+            (fixture, worker, server),
+            1,
+            RunStartMode::Disabled,
+            lifecycle,
+            |_| {},
+        );
+        pull.completions(1).await;
+        // What didn't travel with the result is still on its way.
+        pull.wait_for("the start", |_| !pull.started_leases().is_empty())
+            .await;
+        assert_eq!(pull.started_leases(), [FIRST]);
+        pull.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_job_leaves_the_runs_new_attempt_alone() {
+    let pull = pull_with_slots(2, RunStartMode::Negotiated, Lifecycle::Queued, |fixture| {
+        hold_appends(fixture);
+        fixture
+            .later_jobs
+            .lock()
+            .unwrap()
+            .push_back(next_job("second", 4));
+    })
+    .await;
+    // The second grant stops the first attempt, whose slot then polls again.
+    pull.wait_for("the first attempt to be dropped", |fixture| {
+        fixture.polls.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    assert!(pull.handled().is_empty());
+    let worker = &pull.worker;
+    assert_eq!(worker.pending_lease_ids.lock().unwrap()[RUN], "second");
+    assert!(worker.journal_queue().is_held(RUN));
+    pull.fixture.append_release.add_permits(1_000);
+    pull.completions(1).await;
+    assert_eq!(pull.handled(), ["second"]);
+    assert_eq!(pull.bundled(0), ["function.started"]);
+    pull.stop().await;
+}
+
+#[test]
+fn an_old_attempts_slow_start_does_not_count_the_new_attempts_slot() {
+    let phases = WorkerSlotPhases::default();
+    let old = phases.claim(RUN.into(), None, 0);
+    let new = phases.claim(RUN.into(), None, 1);
+    old.count_while_waiting();
+    assert_eq!(phases.lock_state().occupied(), 0);
+    new.count_while_waiting();
+    assert_eq!(phases.lock_state().occupied(), 1);
 }
 
 #[derive(Clone, Default)]

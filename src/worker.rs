@@ -5431,7 +5431,7 @@ impl Worker {
         }
         if self
             .journal_queue
-            .start_already_committed(&run_id, &event_type)
+            .start_already_committed(&run_id, lease_in(&metadata), &event_type)
         {
             return Ok(());
         }
@@ -6070,10 +6070,10 @@ impl Worker {
                 self.mark_execution_started(run_id);
             }
         }
-        events.retain(|(run_id, event_type, ..)| {
+        events.retain(|(run_id, event_type, _, _, metadata, _)| {
             !self
                 .journal_queue
-                .start_already_committed(run_id, event_type)
+                .start_already_committed(run_id, lease_in(metadata), event_type)
         });
         if events.is_empty() {
             return Ok(());

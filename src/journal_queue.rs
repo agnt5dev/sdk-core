@@ -238,11 +238,12 @@ pub struct JournalEventQueue {
     /// The periodic flusher never selects a held run; an explicit per-run
     /// drain (an inline checkpoint, the completion itself) still takes them.
     held_runs: Arc<Mutex<HashSet<String>>>,
-    /// Runs whose `run.started` sdk-core committed itself, with the lease it
-    /// was for. The language SDK writes one too, on whichever path its
-    /// binding uses; for these runs it is dropped, so this worker adds no
-    /// second start of its own.
-    committed_starts: Arc<Mutex<HashMap<String, String>>>,
+    /// The run and lease of each `run.started` sdk-core committed itself. The
+    /// language SDK writes one too, on whichever path its binding uses; for
+    /// these it is dropped, so this worker adds no second start of its own.
+    /// By lease, because two attempts of one run can share a worker, and only
+    /// one of them may have committed its start here.
+    committed_starts: Arc<Mutex<HashSet<(String, String)>>>,
     /// Raised when an event is queued. Lives in the queue, not in one caller,
     /// so every path that queues an event wakes the flusher, whichever
     /// binding or worker path it comes from.
@@ -268,12 +269,11 @@ pub(crate) struct CommittedStart {
 
 impl Drop for CommittedStart {
     fn drop(&mut self) {
-        let mut starts = self.queue.lock_committed_starts();
-        // A lost run can come back to this worker under a new lease while the
-        // old job is still winding down. Its mark isn't this one's to clear.
-        if starts.get(&self.run_id) == Some(&self.lease_id) {
-            starts.remove(&self.run_id);
-        }
+        let start = (
+            std::mem::take(&mut self.run_id),
+            std::mem::take(&mut self.lease_id),
+        );
+        self.queue.lock_committed_starts().remove(&start);
     }
 }
 
@@ -364,7 +364,7 @@ impl JournalEventQueue {
             config,
             metrics: Arc::new(Mutex::new(JournalQueueMetrics::default())),
             held_runs: Arc::new(Mutex::new(HashSet::new())),
-            committed_starts: Arc::new(Mutex::new(HashMap::new())),
+            committed_starts: Arc::new(Mutex::new(HashSet::new())),
             work: Arc::new(Notify::new()),
             urgent: Arc::new(Notify::new()),
             drained: Arc::new(watch::channel(0).0),
@@ -420,7 +420,8 @@ impl JournalEventQueue {
     /// correctness events, a new correctness event is rejected and new
     /// telemetry is dropped.
     pub fn push(&self, event: JournalEventMessage) -> Result<(), String> {
-        if self.start_already_committed(&event.run_id, &event.event_type) {
+        let lease_id = event.metadata.get("lease_id").map_or("", String::as_str);
+        if self.start_already_committed(&event.run_id, lease_id, &event.event_type) {
             return Ok(());
         }
         let mut queue = self
@@ -625,7 +626,7 @@ impl JournalEventQueue {
     /// returned guard goes.
     pub(crate) fn hold_committed_start(&self, run_id: &str, lease_id: &str) -> CommittedStart {
         self.lock_committed_starts()
-            .insert(run_id.to_string(), lease_id.to_string());
+            .insert((run_id.to_string(), lease_id.to_string()));
         CommittedStart {
             queue: self.clone(),
             run_id: run_id.to_string(),
@@ -633,15 +634,23 @@ impl JournalEventQueue {
         }
     }
 
-    /// Whether this record is a `run.started` the runtime already has.
-    pub(crate) fn start_already_committed(&self, run_id: &str, event_type: &str) -> bool {
+    /// Whether this record is a `run.started` the runtime already has for its
+    /// lease. One that names no lease counts for any lease of its run.
+    pub(crate) fn start_already_committed(
+        &self,
+        run_id: &str,
+        lease_id: &str,
+        event_type: &str,
+    ) -> bool {
+        let run_id = run_id.split(':').next().unwrap_or(run_id);
         event_type == "run.started"
             && self
                 .lock_committed_starts()
-                .contains_key(run_id.split(':').next().unwrap_or(run_id))
+                .iter()
+                .any(|(run, lease)| run == run_id && (lease_id.is_empty() || lease == lease_id))
     }
 
-    fn lock_committed_starts(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+    fn lock_committed_starts(&self) -> std::sync::MutexGuard<'_, HashSet<(String, String)>> {
         self.committed_starts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
