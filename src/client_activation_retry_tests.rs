@@ -376,3 +376,54 @@ async fn events_are_not_sent_again_when_the_segment_is_sealed() {
     client.append_batch(vec![event]).await.unwrap_err();
     assert_eq!(runtime.calls(), 1);
 }
+
+const LEASE_RECORD_SETTLING: &str =
+    "storage error: lease authority has an uncommitted journal transition";
+
+/// Just after a leader change, the run's latest lease renewal can still wait
+/// for its replicas when the result of a model call arrives.
+#[tokio::test]
+async fn a_step_call_goes_again_while_the_lease_record_settles() {
+    let settling = tonic::Status::internal(LEASE_RECORD_SETTLING);
+    let (client, runtime) = runtime_answering(settling, Duration::from_millis(700)).await;
+    let (mut complete, mut fail) = (client.clone(), client);
+    let (complete, fail) = tokio::join!(
+        complete.complete_activation(CompleteActivationRequest::default()),
+        fail.fail_activation(FailActivationRequest::default()),
+    );
+    complete.expect("complete");
+    fail.expect("fail");
+    assert!(runtime.calls() >= 4);
+}
+
+#[tokio::test]
+async fn every_other_internal_error_is_final() {
+    use tonic::{Code, Status};
+    let detail = Status::with_details(
+        Code::Internal,
+        LEASE_RECORD_SETTLING,
+        typed(pb::ActivationErrorCode::StaleAuthority)
+            .details()
+            .to_vec()
+            .into(),
+    );
+    for refused in [
+        detail,
+        Status::internal(""),
+        Status::internal("storage error: disk full"),
+        Status::internal("lease authority has an uncommitted journal transition"),
+        Status::internal(format!("{LEASE_RECORD_SETTLING} at offset 7")),
+        Status::internal(LEASE_RECORD_SETTLING.to_uppercase()),
+        Status::data_loss(LEASE_RECORD_SETTLING),
+    ] {
+        let (client, runtime) = runtime_answering(refused.clone(), Duration::from_secs(600)).await;
+        let (mut complete, mut fail) = (client.clone(), client);
+        let (complete, fail) = tokio::join!(
+            complete.complete_activation(CompleteActivationRequest::default()),
+            fail.fail_activation(FailActivationRequest::default()),
+        );
+        complete.expect_err("complete");
+        fail.expect_err("fail");
+        assert_eq!(runtime.calls(), 2, "{refused:?} was sent again");
+    }
+}
