@@ -5239,6 +5239,50 @@ impl Worker {
         self.attempts.finish(run_id, "");
     }
 
+    /// The runtime cancelled the run of `invocation_id`: stop it here.
+    fn cancel_execution(&self, invocation_id: &str) {
+        let run_key = invocation_id
+            .split(':')
+            .next()
+            .unwrap_or(invocation_id)
+            .to_string();
+        // First, so a call of the handler that waits for the runtime ends even
+        // when what is tracked about the run is gone.
+        self.attempts.cancel(&run_key);
+        // Prefer cooperative cancellation via the language hook: it cancels
+        // the language task so the handler unwinds and runs cleanup, then the
+        // handler future resolves naturally and frees the slot. Without a
+        // hook, fall back to the soft oneshot drop.
+        let hooked = self
+            .cancel_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h(run_key.clone())))
+            .is_some();
+        if hooked {
+            info!(
+                "Worker {} cancel hook invoked for {}",
+                self.config.worker_id, run_key
+            );
+        } else {
+            if self.attempts.stop(&run_key) {
+                info!(
+                    "Worker {} soft-cancelling invocation {}",
+                    self.config.worker_id, run_key
+                );
+            } else {
+                debug!(
+                    "Worker {} CancelExecution for {} — no in-flight invocation",
+                    self.config.worker_id, run_key
+                );
+            }
+        }
+        // A cancelled run never emits run.completed/run.failed from this
+        // worker (the gateway authors run.cancelled), so drop its tracking
+        // entries here.
+        self.cleanup_run_tracking(invocation_id);
+    }
+
     /// `cleanup_run_tracking` for an attempt that ended, unless the run has a
     /// newer one here: what is tracked by run is then that attempt's.
     fn cleanup_ended_attempt(&self, invocation_id: &str, lease_id: &str) {
@@ -6743,47 +6787,7 @@ impl Worker {
                                 if let Some(crate::pb::runtime_message::MessageData::CancelExecution(ref req)) =
                                     runtime_message.message_data
                                 {
-                                    let run_key = req
-                                        .invocation_id
-                                        .split(':')
-                                        .next()
-                                        .unwrap_or(&req.invocation_id)
-                                        .to_string();
-                                    // Prefer cooperative cancellation via the
-                                    // language hook: it cancels the language
-                                    // task so the handler unwinds and runs
-                                    // cleanup, then the handler future resolves
-                                    // naturally and frees the slot. Without a
-                                    // hook, fall back to the soft oneshot drop.
-                                    let hooked = self
-                                        .cancel_hook
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.as_ref().map(|h| h(run_key.clone())))
-                                        .is_some();
-                                    if hooked {
-                                        info!(
-                                            "Worker {} cancel hook invoked for {}",
-                                            self.config.worker_id, run_key
-                                        );
-                                    } else {
-                                        if self.attempts.stop(&run_key) {
-                                            info!(
-                                                "Worker {} soft-cancelling invocation {}",
-                                                self.config.worker_id, run_key
-                                            );
-                                        } else {
-                                            debug!(
-                                                "Worker {} CancelExecution for {} — no in-flight invocation",
-                                                self.config.worker_id, run_key
-                                            );
-                                        }
-                                    }
-                                    // A cancelled run never emits run.completed/
-                                    // run.failed from this worker (the gateway
-                                    // authors run.cancelled), so drop its
-                                    // tracking entries here.
-                                    self.cleanup_run_tracking(&req.invocation_id);
+                                    self.cancel_execution(&req.invocation_id);
                                 }
                                 continue;
                             }
@@ -12082,6 +12086,27 @@ pub(crate) fn worker_holding(run_id: &str, lease: &str) -> WorkerHoldingRun {
 impl WorkerHoldingRun {
     pub(crate) fn lose_run(&self, run_id: &str, lease: &str) {
         self.0.revoke(run_id, lease);
+    }
+}
+
+/// A worker that was pushed `run_id`, and is told by the runtime to cancel it.
+#[cfg(test)]
+pub(crate) struct PushWorker(Worker);
+
+#[cfg(test)]
+impl PushWorker {
+    pub(crate) fn holding(run_id: &str, with_cancel_hook: bool) -> Self {
+        let config = WorkerConfig::new("svc".into(), "1.0.0".into(), "standalone".into());
+        let worker = Worker::new(config, Vec::new(), HashMap::new());
+        if with_cancel_hook {
+            worker.set_cancel_hook(|_| {});
+        }
+        worker.attempts.grant(run_id, "lease-1");
+        Self(worker)
+    }
+
+    pub(crate) fn cancel(&self, invocation_id: &str) {
+        self.0.cancel_execution(invocation_id);
     }
 }
 

@@ -200,6 +200,43 @@ async fn an_activation_command_stops_when_its_run_is_lost() {
     assert_eq!(runtime.calls(), sent, "it isn't sent again");
 }
 
+/// A binding without a cancel hook has its handler dropped. One with a hook
+/// stops its own code, and a call that code made can still wait here.
+#[tokio::test]
+async fn an_activation_command_stops_when_a_pushed_run_is_cancelled() {
+    for (run_id, with_cancel_hook) in [("cancelled-run", false), ("hooked-run", true)] {
+        let (mut client, runtime) = runtime_back_after(Duration::from_secs(600)).await;
+        let worker = crate::worker::PushWorker::holding(run_id, with_cancel_hook);
+        let request = CompleteActivationRequest {
+            run_id: run_id.into(),
+            ..Default::default()
+        };
+        let call = tokio::spawn(async move { client.complete_activation(request).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!call.is_finished());
+
+        worker.cancel(&format!("{run_id}:0"));
+        let error = tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .expect("the command stops at once")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SdkError::Activation {
+                    code: crate::error::ErrorCode::StaleAuthority,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        let sent = runtime.calls();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(runtime.calls(), sent, "it isn't sent again");
+    }
+}
+
 #[tokio::test]
 async fn a_run_handed_to_another_worker_of_the_process_is_not_lost() {
     let old = crate::worker::worker_holding("moved-run", "lease-1");
