@@ -2074,7 +2074,8 @@ message ActivationPolicyReceipt {
 // ActivationInjectedFaultReceipt is the fault that takes an attempt.
 message ActivationInjectedFaultReceipt {
   string fault_id = 1;
-  // How the call fails: "error".
+  // How the call fails: "error", or "timeout" to take the call's own timeout
+  // first and raise what that timeout raises.
   string kind = 2;
   // The error's text. Never empty.
   string message = 3;
