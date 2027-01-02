@@ -782,6 +782,7 @@ impl JournalEventQueue {
 pub(crate) struct FlushPacer {
     interval: tokio::time::Interval,
     idle: bool,
+    failed: bool,
 }
 
 impl FlushPacer {
@@ -791,13 +792,14 @@ impl FlushPacer {
         Self {
             interval,
             idle: true,
+            failed: false,
         }
     }
 
     /// Wait until the next drain is due.
     pub(crate) async fn wait(&mut self, queue: &JournalEventQueue) {
-        if queue.take_requeued() {
-            // The last send failed and put its events back. Wait a full
+        if queue.take_requeued() | std::mem::take(&mut self.failed) {
+            // The last send failed, or nothing could be sent. Wait a full
             // interval, whatever asked for a flush, so a completion waiting
             // on those events can't turn the retry into a tight loop.
             self.interval.reset();
@@ -816,6 +818,11 @@ impl FlushPacer {
             _ = self.interval.tick() => {}
             _ = queue.urgent.notified() => {}
         }
+    }
+
+    /// Nothing could be drained: wait a full interval before the next try.
+    pub(crate) fn failed(&mut self) {
+        self.failed = true;
     }
 
     /// Record whether the last drain sent anything. A drain that found

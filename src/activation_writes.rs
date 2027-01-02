@@ -184,7 +184,7 @@ pub(crate) struct ActivationWriteQueueConfig {
     /// The most encoded write bytes one call carries. A single write larger
     /// than this goes in a call of its own.
     pub(crate) max_bytes_per_call: usize,
-    /// How long after its first send an unsettled write gives the attempt up.
+    /// How long after it was submitted an unsettled write gives the attempt up.
     pub(crate) give_up_after: Duration,
     /// The most calls in flight at once. Each run is in at most one; a
     /// bound keeps writes batching under load instead of each going alone.
@@ -194,8 +194,9 @@ pub(crate) struct ActivationWriteQueueConfig {
     pub(crate) backoff_per_send: Duration,
     /// Short, so a run goes on soon after its partition is back.
     pub(crate) max_backoff: Duration,
-    /// How long a call may go unanswered before its writes are treated as
-    /// possibly written and sent again.
+    /// How long a call may go unanswered, the parts it was split into
+    /// included, before its writes are treated as possibly written and sent
+    /// again.
     pub(crate) call_timeout: Duration,
 }
 
@@ -216,9 +217,30 @@ impl Default for ActivationWriteQueueConfig {
 struct Submission {
     scope: RunWriteScope,
     write: ActivationWrite,
-    /// When its caller submitted it, before the events ahead of it were sent.
-    waiting_since: Instant,
+    sends: Arc<StdMutex<Sends>>,
     reply: oneshot::Sender<Result<ActivationWriteReply>>,
+}
+
+/// The sends of one write so far. Its caller keeps the time, and says with
+/// these what may have become of the write when it is up.
+#[derive(Debug, Default, Clone)]
+struct Sends {
+    /// Calls that are over.
+    count: u32,
+    /// It is in a call that isn't over.
+    in_call: bool,
+    /// A call may have written it: the runtime answered `RETRY`, or the call
+    /// got no answer. Its caller is told so if it has to fall back to the
+    /// classic calls.
+    maybe_written: bool,
+    /// Why the last send didn't settle it, for the error that gives it up.
+    last_cause: String,
+}
+
+fn lock_sends(sends: &StdMutex<Sends>) -> std::sync::MutexGuard<'_, Sends> {
+    sends
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The worker sessions the runtime said don't take step writes, with what it
@@ -458,29 +480,35 @@ impl ActivationWriteQueue {
             )
         };
         let (_waiting, mut stopped) = self.waiters.enter(&scope);
-        let waiting_since = Instant::now();
+        let started = Instant::now();
         tokio::select! {
             biased;
             Ok(()) = &mut stopped => return Err(stopped_waiting(false)),
-            flushed = flush_first(&self.config, waiting_since, &run_id, &step, attempt, flush) => flushed?,
+            flushed = flush_first(&self.config, started, &run_id, &step, attempt, flush) => flushed?,
         }
         let (reply, answer) = oneshot::channel();
+        let sends = Arc::new(StdMutex::new(Sends::default()));
         // Not taken: nothing was sent. Taken and then dropped unanswered: the
         // driver stopped, possibly after a call carried the write.
         self.sender
             .send(Submission {
                 scope,
                 write,
-                waiting_since,
+                sends: sends.clone(),
                 reply,
             })
             .map_err(|_| closed(&run_id, &step, attempt, false))?;
         // Returning drops `answer`, and the driver drops a write nobody waits
-        // for instead of sending it again.
+        // for instead of sending it again. A call that carries it goes on: it
+        // has other runs' writes too, and may still record this one.
         tokio::select! {
             biased;
             answer = answer => answer.map_err(|_| closed(&run_id, &step, attempt, true))?,
             Ok(()) = stopped => Err(stopped_waiting(true)),
+            _ = tokio::time::sleep_until(started + self.config.give_up_after) => {
+                let sends = lock_sends(&sends).clone();
+                Err(gave_up(&run_id, &step, attempt, &sends, self.config.give_up_after))
+            }
         }
     }
 }
@@ -548,24 +576,34 @@ fn attempt_over(message: String, attempt: u32) -> SdkError {
 }
 
 /// A write that didn't settle in time: it may or may not have been written.
-fn gave_up(scope: &RunWriteScope, pending: &Pending, after: Duration) -> SdkError {
+fn gave_up(run_id: &str, step: &str, attempt: u32, sends: &Sends, after: Duration) -> SdkError {
+    let count = sends.count + u32::from(sends.in_call);
+    let last_cause = match sends.last_cause.as_str() {
+        "" if sends.in_call => "no answer yet",
+        "" => "none",
+        cause => cause,
+    };
+    let maybe_written = if sends.maybe_written || sends.in_call {
+        "yes"
+    } else {
+        "no"
+    };
+    warn!(
+        run_id,
+        stable_key = step,
+        sends = count,
+        last_cause,
+        maybe_written,
+        "a step write never settled; this attempt ends without reporting a failure"
+    );
     attempt_over(
         format!(
-            "WriteActivations did not settle step `{}` of run `{}` within {} s and {} sends \
-             (last cause: {}), so this attempt ends; \
-             it may have been written: {}",
-            stable_key(&pending.write),
-            scope.run_id,
+            "WriteActivations did not settle step `{step}` of run `{run_id}` within {} s and \
+             {count} sends (last cause: {last_cause}), so this attempt ends; \
+             it may have been written: {maybe_written}",
             after.as_secs(),
-            pending.sent,
-            if pending.last_cause.is_empty() {
-                "none"
-            } else {
-                &pending.last_cause
-            },
-            if pending.maybe_written { "yes" } else { "no" },
         ),
-        pending.write.attempt,
+        attempt,
     )
 }
 
@@ -585,23 +623,21 @@ fn closed(run_id: &str, stable_key: &str, attempt: u32, maybe_written: bool) -> 
 struct Pending {
     write: ActivationWrite,
     reply: oneshot::Sender<Result<ActivationWriteReply>>,
-    /// Calls this write has been in.
-    sent: u32,
-    /// When its caller submitted it, before the events ahead of it were sent.
-    waiting_since: Instant,
-    /// A call may have written it: the runtime answered `RETRY`, or the call
-    /// got no answer. Its caller is told so if it has to fall back to the
-    /// classic calls.
-    maybe_written: bool,
-    /// Why the last send didn't settle it, for the error that gives it up.
-    last_cause: String,
+    sends: Arc<StdMutex<Sends>>,
 }
 
 impl Pending {
+    fn may_have_been_written(&self, cause: String) {
+        let mut sends = lock_sends(&self.sends);
+        sends.maybe_written = true;
+        sends.last_cause = cause;
+    }
+
     fn unsupported(self, message: &str) {
+        let maybe_written = lock_sends(&self.sends).maybe_written;
         let _ = self.reply.send(Ok(ActivationWriteReply::Unsupported {
             message: message.to_string(),
-            maybe_written: self.maybe_written,
+            maybe_written,
         }));
     }
 }
@@ -634,8 +670,9 @@ enum Answer {
     Unimplemented(String),
     /// The runtime refused the call.
     Failed(tonic::Status),
-    /// Not sent: a call split in two found an earlier write of the run
-    /// unsettled, so the run's later writes wait, as `NOT_ATTEMPTED` ones do.
+    /// Not sent: a call split in two ran out of time, or found an earlier
+    /// write of the run unsettled, so the run's later writes wait, as
+    /// `NOT_ATTEMPTED` ones do.
     NotSent,
 }
 
@@ -731,10 +768,7 @@ impl Driver {
         let pending = Pending {
             write: submission.write,
             reply: submission.reply,
-            sent: 0,
-            waiting_since: submission.waiting_since,
-            maybe_written: false,
-            last_cause: String::new(),
+            sends: submission.sends,
         };
         match self
             .runs
@@ -780,6 +814,7 @@ impl Driver {
                     }
                     count += 1;
                     bytes += size;
+                    lock_sends(&next.sends).in_call = true;
                     writes.extend(run.writes.pop_front());
                 }
                 if writes.is_empty() {
@@ -816,9 +851,11 @@ impl Driver {
     fn finish(&mut self, (runs, answers): CallDone) {
         for (run, answers) in runs.into_iter().zip(answers) {
             let mut again = VecDeque::new();
-            for (mut pending, answer) in run.writes.into_iter().zip(answers) {
-                if !matches!(answer, Answer::NotSent) {
-                    pending.sent += 1;
+            for (pending, answer) in run.writes.into_iter().zip(answers) {
+                {
+                    let mut sends = lock_sends(&pending.sends);
+                    sends.in_call = false;
+                    sends.count += u32::from(!matches!(answer, Answer::NotSent));
                 }
                 match answer {
                     Answer::Result(result) => {
@@ -859,15 +896,13 @@ impl Driver {
                             // write goes again, unchanged and in order, and may
                             // already be written.
                             _ => {
-                                pending.maybe_written = true;
-                                pending.last_cause = format!("RETRY: {}", result.message);
+                                pending.may_have_been_written(format!("RETRY: {}", result.message));
                                 again.push_back(pending);
                             }
                         }
                     }
                     Answer::Lost(cause) => {
-                        pending.maybe_written = true;
-                        pending.last_cause = cause;
+                        pending.may_have_been_written(cause);
                         again.push_back(pending);
                     }
                     Answer::NotSent => again.push_back(pending),
@@ -910,28 +945,15 @@ impl Driver {
             }
             return;
         }
-        let mut keep = VecDeque::new();
-        for pending in again {
-            if pending.waiting_since.elapsed() >= self.config.give_up_after {
-                let error = gave_up(&scope, &pending, self.config.give_up_after);
-                warn!(
-                    run_id = %scope.run_id,
-                    stable_key = stable_key(&pending.write),
-                    sends = pending.sent,
-                    last_cause = pending.last_cause,
-                    "a step write never settled; this attempt ends without reporting a failure"
-                );
-                let _ = pending.reply.send(Err(error));
-            } else {
-                keep.push_back(pending);
-            }
-        }
-        if keep.is_empty() {
+        let sent = again
+            .iter()
+            .map(|pending| lock_sends(&pending.sends).count)
+            .max();
+        let Some(sent) = sent else {
             return;
-        }
-        let sent = keep.iter().map(|pending| pending.sent).max().unwrap_or(1);
+        };
         run.not_before = Some(Instant::now() + resend_wait(&self.config, sent));
-        for pending in keep.into_iter().rev() {
+        for pending in again.into_iter().rev() {
             run.writes.push_front(pending);
         }
     }
@@ -1007,7 +1029,8 @@ async fn perform_call(
             )
         })
         .collect();
-    let answers = call_answers(transport, timeout, session, writes).await;
+    let until = Instant::now() + timeout;
+    let answers = call_answers(transport, until, session, writes).await;
     (runs, answers)
 }
 
@@ -1016,14 +1039,22 @@ async fn perform_call(
 /// A call of more than one write that the runtime or the transport finds
 /// too large (`OUT_OF_RANGE` or `RESOURCE_EXHAUSTED`) wrote nothing: it is
 /// split in half and the halves go one after the other, so a run cut in two
-/// still reaches the runtime in order.
+/// still reaches the runtime in order. The parts share the call's time, so a
+/// run in the last one doesn't wait out every part before it. Those left when
+/// it is up go in the next call.
 fn call_answers(
     transport: Arc<dyn ActivationWriteTransport>,
-    timeout: Duration,
+    until: Instant,
     session: String,
     runs: Vec<(RunWriteScope, Vec<ActivationWrite>)>,
 ) -> BoxFuture<'static, Vec<Vec<Answer>>> {
     Box::pin(async move {
+        if Instant::now() >= until {
+            return runs
+                .iter()
+                .map(|(_, writes)| vec![Answer::NotSent; writes.len()])
+                .collect();
+        }
         let total: usize = runs.iter().map(|(_, writes)| writes.len()).sum();
         let request = WriteActivationsRequest {
             worker_session_id: session.clone(),
@@ -1043,11 +1074,8 @@ fn call_answers(
                 .map(|(_, writes)| vec![answer.clone(); writes.len()])
                 .collect()
         };
-        match tokio::time::timeout(timeout, transport.write_activations(request)).await {
-            Err(_) => every(Answer::Lost(format!(
-                "no answer within {} ms",
-                timeout.as_millis()
-            ))),
+        match tokio::time::timeout_at(until, transport.write_activations(request)).await {
+            Err(_) => every(Answer::Lost("no answer in time".into())),
             Ok(Ok(response)) => answers_from(&runs, response),
             Ok(Err(status))
                 if total > 1
@@ -1056,7 +1084,7 @@ fn call_answers(
                         tonic::Code::OutOfRange | tonic::Code::ResourceExhausted
                     ) =>
             {
-                split_call(transport, timeout, session, runs, total).await
+                split_call(transport, until, session, runs, total).await
             }
             // A single write too large can't be split; it comes back as an
             // error and isn't sent again.
@@ -1115,7 +1143,7 @@ fn answers_from(
 
 async fn split_call(
     transport: Arc<dyn ActivationWriteTransport>,
-    timeout: Duration,
+    until: Instant,
     session: String,
     runs: Vec<(RunWriteScope, Vec<ActivationWrite>)>,
     total: usize,
@@ -1136,7 +1164,7 @@ async fn split_call(
         }
     }
     let mut answers: Vec<Vec<Answer>> = Vec::new();
-    let first_answers = call_answers(transport.clone(), timeout, session.clone(), first.1).await;
+    let first_answers = call_answers(transport.clone(), until, session.clone(), first.1).await;
     for (index, part) in first.0.into_iter().zip(first_answers) {
         extend_answers(&mut answers, index, part);
     }
@@ -1156,7 +1184,7 @@ async fn split_call(
         }
     }
     if !sent.1.is_empty() {
-        let second_answers = call_answers(transport, timeout, session, sent.1).await;
+        let second_answers = call_answers(transport, until, session, sent.1).await;
         for (index, part) in sent.0.into_iter().zip(second_answers) {
             extend_answers(&mut answers, index, part);
         }
@@ -2259,6 +2287,131 @@ mod tests {
             took >= GIVE_UP_AFTER && took < GIVE_UP_AFTER + Duration::from_secs(5),
             "{took:?}"
         );
+    }
+
+    /// Answers after `takes`, with an error for a call of more than one write if
+    /// `splits`.
+    struct SlowRuntime {
+        inner: Arc<FakeTransport>,
+        takes: Duration,
+        splits: bool,
+    }
+
+    #[async_trait]
+    impl ActivationWriteTransport for SlowRuntime {
+        async fn write_activations(
+            &self,
+            request: WriteActivationsRequest,
+        ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+            let writes: usize = request.runs.iter().map(|run| run.writes.len()).sum();
+            let answer = self.inner.write_activations(request).await;
+            if self.splits && writes > 1 {
+                return Err(tonic::Status::out_of_range("too large"));
+            }
+            tokio::time::sleep(self.takes).await;
+            answer
+        }
+    }
+
+    fn slow_runtime(takes: u64, splits: bool) -> (Arc<FakeTransport>, ActivationWriteQueue) {
+        let inner = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(Arc::new(SlowRuntime {
+            inner: inner.clone(),
+            takes: Duration::from_secs(takes),
+            splits,
+        }));
+        (inner, queue)
+    }
+
+    async fn submit_after_events_that_took(
+        queue: &ActivationWriteQueue,
+        run_id: &str,
+        seconds: u64,
+    ) -> (Result<ActivationWriteReply>, Duration) {
+        let started = Instant::now();
+        let reply = queue
+            .submit_after(scope(run_id), step("a"), || async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                Ok(())
+            })
+            .await;
+        (reply, started.elapsed())
+    }
+
+    /// The call may still record the step, so the attempt only ends: it says
+    /// neither that the step failed nor that it wasn't written. Another run in
+    /// the same call gets its answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_limit_holds_while_a_call_is_on_its_way() {
+        let (inner, queue) = slow_runtime(20, false);
+        let other = async {
+            tokio::time::sleep(Duration::from_secs(299)).await;
+            queue.submit(scope("run-b"), step("b")).await
+        };
+        let ((reply, took), other) =
+            tokio::join!(submit_after_events_that_took(&queue, "run-a", 299), other);
+        let error = reply.unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(
+            error.to_string().contains("may have been written: yes"),
+            "{error}"
+        );
+        assert_eq!(took, GIVE_UP_AFTER);
+        assert_eq!(outcome_of(&other.unwrap()), ActivationWriteOutcome::Written);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let calls = inner.calls();
+        let of_run_a = calls
+            .iter()
+            .flat_map(|call| &call.runs)
+            .filter(|run| run.run_id == "run-a");
+        assert_eq!(of_run_a.count(), 1, "the step was sent again");
+    }
+
+    /// Eight runs fill the calls, and the ninth's step waits for one of them.
+    #[tokio::test(start_paused = true)]
+    async fn the_limit_holds_while_a_write_waits_for_a_call() {
+        let (inner, queue) = slow_runtime(25, false);
+        for run in 0..8 {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(298_000 + run)).await;
+                queue.submit(scope(&format!("busy-{run}")), step("b")).await
+            });
+        }
+        let (reply, took) = submit_after_events_that_took(&queue, "run-a", 299).await;
+        let error = reply.unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(
+            error.to_string().contains("may have been written: no"),
+            "{error}"
+        );
+        assert_eq!(took, GIVE_UP_AFTER);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let calls = inner.calls();
+        assert_eq!(calls.len(), 8);
+        assert!(calls
+            .iter()
+            .all(|call| call.runs.iter().all(|run| run.run_id != "run-a")));
+    }
+
+    /// The parts of a call that was too large go one after the other.
+    #[tokio::test(start_paused = true)]
+    async fn the_parts_of_a_split_call_share_its_time() {
+        let (inner, queue) = slow_runtime(20, true);
+        let started = Instant::now();
+        let steps = ["a", "b", "c", "d"].map(|run| {
+            let queue = queue.clone();
+            async move {
+                let reply = queue.submit(scope(run), step("s")).await.unwrap();
+                assert_eq!(outcome_of(&reply), ActivationWriteOutcome::Written);
+                started.elapsed().as_secs()
+            }
+        });
+        // The first part takes 20 seconds and the second is cut off at 30. The
+        // others aren't sent by then, and each goes on its own right after.
+        let took = futures::future::join_all(steps).await;
+        assert_eq!(took, [30, 50, 50, 50]);
+        assert_eq!(inner.calls()[0].runs.len(), 4);
     }
 
     #[tokio::test(start_paused = true)]

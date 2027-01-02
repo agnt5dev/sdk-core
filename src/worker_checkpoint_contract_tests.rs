@@ -1933,3 +1933,116 @@ async fn a_push_result_does_not_wait_forever_for_live_events_nobody_takes() {
     assert!(taken.is_empty());
     assert!(took < Duration::from_secs(15), "the result waited {took:?}");
 }
+
+/// A step that has nothing but live events before it. Whatever connects to the
+/// runtime, or waits for it, must not hold the step up or end its attempt.
+async fn assert_live_events_hold_a_step_for_a_moment(run: &StepRun) {
+    run.emit("output.delta", "live");
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), run.write_step())
+        .await
+        .expect("the step waits for its live events")
+        .unwrap()
+        .unwrap();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(1), "the step waited {took:?}");
+}
+
+#[tokio::test]
+async fn a_step_does_not_wait_for_the_connection_its_live_events_need() {
+    // Nothing listens yet.
+    let gate = LiveGate::closed();
+    gate.open_after(Duration::ZERO);
+    let away = Duration::from_millis(1_500);
+    let (worker, _calls, persisted, server) =
+        gated_worker_from(Some(away), Some(gate.clone())).await;
+    let run = StepRun::new(&worker, &persisted);
+    assert_live_events_hold_a_step_for_a_moment(&run).await;
+    // They still go once the runtime is there.
+    while gate.taken().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.abort();
+
+    // Somebody else is connecting, and it takes long.
+    let (worker, _calls, persisted, server) = gated_worker().await;
+    let run = StepRun::new(&worker, &persisted);
+    let _connecting = worker.engine_client.lock().await;
+    assert_live_events_hold_a_step_for_a_moment(&run).await;
+    server.abort();
+}
+
+/// An address where a connection is neither taken nor refused.
+async fn silent_address() -> (String, Vec<tokio::task::JoinHandle<()>>) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut open = vec![tokio::spawn(async move {
+        let _listener = listener;
+        std::future::pending().await
+    })];
+    loop {
+        let connect = tokio::net::TcpStream::connect(address);
+        match tokio::time::timeout(Duration::from_millis(300), connect).await {
+            Ok(connected) => open.push(tokio::spawn(async move {
+                let _connected = connected.unwrap();
+                std::future::pending().await
+            })),
+            Err(_) => return (format!("http://{address}"), open),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_step_does_not_wait_while_the_background_flusher_connects() {
+    let gate = LiveGate::closed();
+    gate.open_after(Duration::ZERO);
+    let (mut worker, _calls, persisted, server) = gated_worker_from(None, Some(gate)).await;
+    worker.ensure_engine_client().await.unwrap();
+    let (silent, open) = silent_address().await;
+    worker.config.engine_endpoint = Some(silent);
+    streams(&worker, &["run"]);
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("output.delta", "live-1");
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_live_events_hold_a_step_for_a_moment(&run).await;
+    flusher.abort();
+    server.abort();
+    for task in open {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_step_does_not_wait_while_the_background_flusher_records_another_runs_events() {
+    let gate = LiveGate::closed();
+    let (worker, mut calls, persisted, server) = gated_worker_from(None, Some(gate)).await;
+    streams(&worker, &["run"]);
+    let run = StepRun::new(&worker, &persisted);
+    run.emit("output.delta", "quick-1");
+    let other = event_of("other", "workflow.note", "other-1");
+    worker.journal_queue.push(other).unwrap();
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+    let append = next_append(&mut calls).await;
+    assert_eq!(ids(&append.records), ["other-1"]);
+    assert_live_events_hold_a_step_for_a_moment(&run).await;
+    append.ack.send(Ok(())).unwrap();
+    flusher.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_pull_result_waits_for_its_runs_barrier_only_as_long_as_it_may_be_delivered() {
+    let (worker, _calls, _, server) = gated_worker().await;
+    worker.attempts.grant("run", "lease");
+    let _busy = worker.journal_flush_locks.lock_run("run").await;
+    let mut lease = HeldLease::new(&worker.attempts, "run", "lease");
+    lease.give_up_at = tokio::time::Instant::now() + Duration::from_millis(300);
+    let (queue, locks) = (&worker.journal_queue, &worker.journal_flush_locks);
+    let delivers = wait_for_parked_run_events_flush(queue, locks, "run", &lease);
+    let delivers = tokio::time::timeout(Duration::from_secs(3), delivers).await;
+    assert_eq!(delivers, Ok(false));
+    server.abort();
+}

@@ -2397,7 +2397,10 @@ async fn wait_for_parked_run_events_flush(
             // The periodic sender holds this run's barrier until its drained
             // events have been acknowledged or requeued. If this run is absent
             // while we hold it, CompleteJob cannot overtake a child event.
-            let _flush_guard = journal_flush_locks.lock_run(run_id).await;
+            let barrier = journal_flush_locks.lock_run(run_id);
+            let Ok(_flush_guard) = tokio::time::timeout_at(lease.give_up_at, barrier).await else {
+                return false;
+            };
             if !journal_queue.contains_run(run_id) {
                 // The flusher can have let go of live events that are still
                 // on their way.
@@ -2512,16 +2515,62 @@ fn wait_for_live_events_before(event_type: &str) -> Duration {
     }
 }
 
+/// How long a run's live-only events wait for a connection to the runtime.
+const LIVE_EVENTS_MAY_WAIT_FOR_A_CONNECTION: Duration = Duration::from_secs(10);
+
+/// The client in `cached`, connected first if there is none.
+async fn connected_engine(
+    cached: &TokioMutex<Option<EngineClient>>,
+    endpoint: &str,
+) -> Result<EngineClient> {
+    let mut cached = cached.lock().await;
+    if let Some(client) = &*cached {
+        return Ok(client.clone());
+    }
+    debug!("Connecting Engine client to {}", endpoint);
+    let client = EngineClient::connect(endpoint).await?;
+    debug!("Engine client connected to {}", endpoint);
+    Ok(cached.insert(client).clone())
+}
+
+/// [`connected_engine`] for live-only events: tried again while the runtime is
+/// away, for a short time.
+async fn engine_for_live_events(
+    cached: Arc<TokioMutex<Option<EngineClient>>>,
+    endpoint: String,
+) -> Result<EngineClient> {
+    let mut last_error = None;
+    let connecting = async {
+        loop {
+            match connected_engine(&cached, &endpoint).await {
+                Ok(engine) => return engine,
+                Err(error) => last_error = Some(error),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    tokio::time::timeout(LIVE_EVENTS_MAY_WAIT_FOR_A_CONNECTION, connecting)
+        .await
+        .map_err(|_| {
+            last_error.unwrap_or_else(|| SdkError::Connection {
+                message: format!("connecting to {endpoint} took too long"),
+                code: crate::error::ErrorCode::ConnectionFailed,
+                source: None,
+            })
+        })
+}
+
 /// Send a run's live-only events. A viewer misses those the runtime doesn't
 /// take; the run goes on.
 async fn stream_live_events(
-    mut engine: EngineClient,
+    engine: impl Future<Output = Result<EngineClient>>,
     queue: JournalEventQueue,
     run_id: String,
     events: Vec<EventStreamMessage>,
 ) {
     let count = events.len();
-    match engine.stream_events(events).await {
+    let sent = async { engine.await?.stream_events(events).await };
+    match sent.await {
         Ok(_) => queue.record_sent_batch(count, count),
         Err(error) => {
             queue.record_error();
@@ -4547,11 +4596,6 @@ impl Worker {
             return Ok(());
         }
 
-        let Some(mut engine) = self.ensure_engine_client().await? else {
-            return Err(SdkError::Internal(
-                "the engine client is required for durable writes".to_string(),
-            ));
-        };
         let worker_metadata = self.effective_metadata();
         let project_id = taken
             .events
@@ -4598,6 +4642,7 @@ impl Worker {
         if !transient.is_empty() {
             match live {
                 LiveEvents::Acknowledged => {
+                    let mut engine = self.connected_engine().await?;
                     if let Err(error) = engine.stream_events(transient).await {
                         self.journal_queue.record_error();
                         *self.engine_client.lock().await = None;
@@ -4606,9 +4651,10 @@ impl Worker {
                 }
                 LiveEvents::BestEffort => {
                     // What takes longer goes on by itself, in order with the
-                    // run's next ones.
+                    // run's next ones. Connecting is part of it.
+                    let endpoint = require_engine_endpoint(&self.config)?.to_string();
                     let sending = stream_live_events(
-                        engine.clone(),
+                        engine_for_live_events(self.engine_client.clone(), endpoint),
                         self.journal_queue.clone(),
                         run_id.to_string(),
                         transient,
@@ -4623,6 +4669,7 @@ impl Worker {
         }
         let flushed = durable_records.len();
         if !durable_records.is_empty() {
+            let mut engine = self.connected_engine().await?;
             if let Err(error) = engine.append_batch(durable_records).await {
                 self.journal_queue.record_error();
                 *self.engine_client.lock().await = None;
@@ -4931,18 +4978,12 @@ impl Worker {
     /// Returns an actionable configuration error rather than selecting the
     /// deprecated ExecutionEngine checkpoint service.
     async fn ensure_engine_client(&self) -> Result<Option<EngineClient>> {
-        let endpoint = require_engine_endpoint(&self.config)?.to_string();
+        self.connected_engine().await.map(Some)
+    }
 
-        let mut guard = self.engine_client.lock().await;
-        if let Some(ref client) = *guard {
-            return Ok(Some(client.clone()));
-        }
-
-        debug!("Connecting Engine client to {}", endpoint);
-        let client = EngineClient::connect(&endpoint).await?;
-        *guard = Some(client.clone());
-        debug!("Engine client connected to {}", endpoint);
-        Ok(Some(client))
+    async fn connected_engine(&self) -> Result<EngineClient> {
+        let endpoint = require_engine_endpoint(&self.config)?;
+        connected_engine(&self.engine_client, endpoint).await
     }
 
     /// Authority and routing for a request `run_id` makes about its own agent
@@ -7458,6 +7499,23 @@ impl Worker {
                     loop {
                         pacer.wait(&journal_queue).await;
 
+                        // Before it takes any run's barrier: connecting can
+                        // take long, and a step would wait for it.
+                        if let (Some(ep), None) = (&engine_endpoint, &engine) {
+                            match EngineClient::connect(ep).await {
+                                Ok(c) => {
+                                    debug!("Flush task: Engine client connected to {}", ep);
+                                    engine = Some(c);
+                                }
+                                Err(e) => {
+                                    warn!("Flush task: failed to connect to Engine {}: {}", ep, e);
+                                    journal_queue.record_error();
+                                    pacer.failed();
+                                    continue;
+                                }
+                            }
+                        }
+
                         // Drain more than one nominal batch when backlog is already present.
                         // This preserves the normal small-batch latency path while allowing
                         // the flush task to catch up instead of hard-capping at one batch
@@ -7474,7 +7532,7 @@ impl Worker {
                         let live = &journal_flush_locks.live;
                         let run_ids = journal_queue
                             .peek_sendable_run_ids(drain_limit, |run_id| !live.is_sending(run_id));
-                        let flush_guards = journal_flush_locks
+                        let mut flush_guards = journal_flush_locks
                             .lock_free_runs(
                                 run_ids,
                                 tokio::time::Instant::now() + LIVE_EVENTS_MAY_HOLD_A_STEP_FOR,
@@ -7501,29 +7559,7 @@ impl Worker {
                         pacer.drained(true);
 
                         // ── Engine path: transient stream + durable AppendBatch ──
-                        if let Some(ref ep) = engine_endpoint {
-                            // Ensure engine client is connected
-                            if engine.is_none() {
-                                match EngineClient::connect(ep).await {
-                                    Ok(c) => {
-                                        debug!("Flush task: Engine client connected to {}", ep);
-                                        engine = Some(c);
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "Flush task: failed to connect to Engine {}: {}",
-                                            ep, e
-                                        );
-                                        // Re-queue all events for next flush
-                                        for event in batch.into_iter().rev() {
-                                            journal_queue.push_front(event).ok();
-                                        }
-                                        journal_queue.record_error();
-                                        continue;
-                                    }
-                                }
-                            }
-
+                        if engine_endpoint.is_some() {
                             let mut live_events: HashMap<String, Vec<_>> = HashMap::new();
                             let mut durable_originals = Vec::new();
                             for event in batch {
@@ -7568,7 +7604,7 @@ impl Worker {
                                     tokio::time::Instant::now() + LIVE_EVENTS_MAY_HOLD_A_STEP_FOR;
                                 let sends = live_events.into_iter().map(|(run_id, events)| {
                                     let sending = stream_live_events(
-                                        engine.clone(),
+                                        std::future::ready(Ok(engine.clone())),
                                         journal_queue.clone(),
                                         run_id.clone(),
                                         events,
@@ -7584,6 +7620,13 @@ impl Worker {
                             for event in waiting.into_iter().rev() {
                                 journal_queue.push_front(event).ok();
                             }
+                            // A run with nothing to record doesn't wait for
+                            // the others' records.
+                            flush_guards.retain(|run_id, _| {
+                                durable_originals
+                                    .iter()
+                                    .any(|event| event.run_id == *run_id)
+                            });
 
                             let records: Vec<_> = durable_originals
                                 .iter()
