@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.8.2 - 2027-01-02
 
 ### Added
 
 - A pull worker can commit `run.started` as soon as it receives a run, and run user code only after the runtime has it. It does so for every attempt, resumed workflows included, with one extra durable append per attempt. The start is sent again until the runtime answers. Meanwhile the worker keeps renewing the lease, for up to a minute, and then lets it run out. The worker drops the job without running user code, with one warning that says why, if the lease has moved or ended, if the run was cancelled or already has its outcome, or if the worker isn't permitted to write to it. A start that the runtime refuses for good, for example because the run's input is too large, fails the run with the error code `RUN_START_REFUSED` and the reason, and it isn't tried again. When the worker stops, it drops a job whose start can't be on the journal yet. If the start may be there, the worker waits for the answer and runs the job if the start was saved, within its usual 25 seconds to drain, so the run doesn't lose an attempt in which its code never ran. The rest of the lifecycle still travels with `CompleteJob`, and the start isn't repeated there. It happens only when the runtime offers `run_started_on_receipt_v1`, which says it takes one `run.started` for each lease, including the lease a paused run is resumed under, and ignores a repeat. With any other runtime nothing changes. `AGNT5_RUN_STARTED_ON_RECEIPT=disabled` turns it off. Push and serverless workers are unchanged.
+- `ActivationWriteQueue::for_engine` connects with its first write, so a runtime that is away then is waited for like any other.
+- `ActivationWriteQueue::stop_attempt` stops the writes of an attempt that lost its run. A language SDK that can't drop a waiting `submit` calls it when the lease is lost or the run is cancelled. A write of the attempt that reaches the queue later stops too.
 
 ### Fixed
 
@@ -25,10 +27,9 @@
   - It also tries again when the runtime can't take a model call's result yet because the run's lease renewal is still being copied to its replicas (`storage error: lease authority has an uncommitted journal transition`), as just after a leader change. Other internal errors still fail the run at once.
   - This is for `EngineClient::begin_activation`, `complete_activation`, `fail_activation`, `suspend_activation` and `commit_approval_wait`, and for the requests about a run's agent instance: its timers, crons, messages and state.
 
-### Added
+### Upgrade
 
-- `ActivationWriteQueue::for_engine` connects with its first write, so a runtime that is away then is waited for like any other.
-- `ActivationWriteQueue::stop_attempt` stops the writes of an attempt that lost its run. A language SDK that can't drop a waiting `submit` calls it when the lease is lost or the run is cancelled. A write of the attempt that reaches the queue later stops too.
+- `ActivationWriteQueue::submit` can return `ErrorCode::StaleAuthority` where it returned `ErrorCode::UnknownOutcome`, and can wait up to 5 minutes where it gave up after about 20 seconds. Code that handles `UnknownOutcome` there must handle `StaleAuthority` too: end the attempt and don't record a failure.
 
 ## 0.8.1 - 2027-01-01
 
