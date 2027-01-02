@@ -11,24 +11,24 @@ use tonic::codegen::{Body, BoxFuture, Service, StdError};
 const FIRST_LEASE: &str = "shutdown-test-lease";
 const SECOND_LEASE: &str = "second-test-lease";
 
-struct RuntimeFixture {
+pub(super) struct RuntimeFixture {
     failed_peer: std::sync::OnceLock<std::net::SocketAddr>,
-    polls: AtomicUsize,
+    pub(super) polls: AtomicUsize,
     register_entered: Semaphore,
     register_release: Semaphore,
     poll_entered: Semaphore,
     handler_entered: Semaphore,
     handler_release: Semaphore,
     completion_entered: Semaphore,
-    completion_release: Semaphore,
-    completions: std::sync::Mutex<Vec<CompleteJobRequest>>,
+    pub(super) completion_release: Semaphore,
+    pub(super) completions: std::sync::Mutex<Vec<CompleteJobRequest>>,
     /// Revoked runs the polls after the first return in turn, early and with
     /// no job. Once they run out, polls park until the test ends.
-    revoked_on_later_polls: std::sync::Mutex<VecDeque<Vec<RevokedRun>>>,
+    pub(super) revoked_on_later_polls: std::sync::Mutex<VecDeque<Vec<RevokedRun>>>,
     /// Revoked runs the first poll returns beside its job.
     revoked_with_job: std::sync::Mutex<Vec<RevokedRun>>,
     /// The protocol capabilities the runtime offers when the worker registers.
-    runtime_capabilities: std::sync::Mutex<Vec<String>>,
+    pub(super) runtime_capabilities: std::sync::Mutex<Vec<String>>,
     /// Metadata the first job carries beside the project and deployment.
     job_metadata: std::sync::Mutex<HashMap<String, String>>,
     /// The first job's run and the signed lease it comes with. Leases are kept
@@ -46,10 +46,24 @@ struct RuntimeFixture {
     /// The one lease the runtime refuses to renew.
     refused_renewal: std::sync::Mutex<String>,
     renewals_refused: AtomicUsize,
-    /// The lease each appended record was written under.
-    appended: std::sync::Mutex<Vec<String>>,
     /// The metadata of each dispatch the handler got.
     dispatched: std::sync::Mutex<Vec<HashMap<String, String>>>,
+    /// Jobs the polls after the first return in turn.
+    pub(super) later_jobs: std::sync::Mutex<VecDeque<JobAssignment>>,
+    /// Every record sent through Append or AppendBatch, whatever the answer,
+    /// but not a batch refused for the lease of an attempt that was replaced.
+    pub(super) appended: std::sync::Mutex<Vec<Record>>,
+    /// How AppendBatch answers its next calls. Once they run out, it accepts.
+    pub(super) append_answers: std::sync::Mutex<VecDeque<tonic::Status>>,
+    pub(super) append_entered: Semaphore,
+    pub(super) append_release: Semaphore,
+    /// Accept appends without writing them, as the runtime does with a start
+    /// that comes after its run's outcome.
+    pub(super) runs_have_ended: std::sync::atomic::AtomicBool,
+    /// What the first poll returns instead of the usual job.
+    pub(super) first_job: std::sync::Mutex<Option<JobAssignment>>,
+    pub(super) renewals: AtomicUsize,
+    pub(super) registered: std::sync::Mutex<Vec<RegisterWorkerSessionRequest>>,
 }
 
 impl RuntimeFixture {
@@ -73,45 +87,73 @@ impl RuntimeFixture {
             dispatched: std::sync::Mutex::new(Vec::new()),
             current_session: std::sync::Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
+            later_jobs: std::sync::Mutex::new(VecDeque::new()),
+            appended: std::sync::Mutex::new(Vec::new()),
+            append_answers: std::sync::Mutex::new(VecDeque::new()),
+            append_entered: Semaphore::new(0),
+            append_release: Semaphore::new(1_000),
+            runs_have_ended: std::sync::atomic::AtomicBool::new(false),
+            first_job: std::sync::Mutex::new(None),
+            renewals: AtomicUsize::new(0),
+            registered: std::sync::Mutex::new(Vec::new()),
             second_grant: Semaphore::new(0),
             second_granted: AtomicUsize::new(0),
             refused_renewal: std::sync::Mutex::new(String::new()),
             renewals_refused: AtomicUsize::new(0),
-            appended: std::sync::Mutex::new(Vec::new()),
         })
     }
 
-    async fn register(&self, _: RegisterWorkerSessionRequest) -> RegisterWorkerSessionResponse {
+    async fn register(
+        &self,
+        request: RegisterWorkerSessionRequest,
+    ) -> std::result::Result<RegisterWorkerSessionResponse, tonic::Status> {
+        self.registered.lock().unwrap().push(request);
         self.register_entered.add_permits(1);
         self.register_release.acquire().await.unwrap().forget();
-        RegisterWorkerSessionResponse {
+        Ok(RegisterWorkerSessionResponse {
             worker_session_id: "shutdown-test-session".into(),
             expires_at_ms: current_time_ms() + 300_000,
             supported_protocol_capabilities: self.runtime_capabilities.lock().unwrap().clone(),
             ..Default::default()
-        }
+        })
     }
 
-    async fn poll(&self, request: PollJobRequest) -> PollJobResponse {
+    async fn poll(
+        &self,
+        request: PollJobRequest,
+    ) -> std::result::Result<PollJobResponse, tonic::Status> {
         assert_eq!(request.worker_session_id, "shutdown-test-session");
         self.poll_entered.add_permits(1);
         let poll = self.polls.fetch_add(1, Ordering::SeqCst);
         if poll > 0 {
             if let Some(revoked_runs) = self.revoked_on_later_polls.lock().unwrap().pop_front() {
-                return PollJobResponse {
+                return Ok(PollJobResponse {
                     revoked_runs,
                     ..Default::default()
-                };
+                });
+            }
+            let job = self.later_jobs.lock().unwrap().pop_front();
+            if job.is_some() {
+                return Ok(PollJobResponse {
+                    job,
+                    ..Default::default()
+                });
             }
         }
         if poll == 0 {
+            if let Some(job) = self.first_job.lock().unwrap().take() {
+                return Ok(PollJobResponse {
+                    job: Some(job),
+                    ..Default::default()
+                });
+            }
             let mut metadata = HashMap::from([
                 ("project_id".into(), "shutdown-project".into()),
                 ("deployment_id".into(), "shutdown-deployment".into()),
             ]);
             metadata.extend(self.job_metadata.lock().unwrap().clone());
             let (run_id, run_lease) = self.signed_run.lock().unwrap().clone();
-            PollJobResponse {
+            Ok(PollJobResponse {
                 job: Some(JobAssignment {
                     job_id: run_id.clone(),
                     run_id,
@@ -127,11 +169,11 @@ impl RuntimeFixture {
                 }),
                 revoked_runs: std::mem::take(&mut *self.revoked_with_job.lock().unwrap()),
                 ..Default::default()
-            }
+            })
         } else {
             self.second_grant.acquire().await.unwrap().forget();
             self.second_granted.fetch_add(1, Ordering::SeqCst);
-            PollJobResponse {
+            Ok(PollJobResponse {
                 job: Some(JobAssignment {
                     job_id: "shutdown-test-run".into(),
                     run_id: "shutdown-test-run".into(),
@@ -148,51 +190,35 @@ impl RuntimeFixture {
                     ..Default::default()
                 }),
                 ..Default::default()
-            }
+            })
         }
     }
 
-    async fn capacity(&self, _: ReportWorkerCapacityRequest) -> ReportWorkerCapacityResponse {
-        ReportWorkerCapacityResponse::default()
-    }
-
-    /// Takes a batch as the runtime does: whole, or not at all when a record
-    /// in it was written under a lease that is no longer the run's.
-    async fn append_batch(
+    async fn capacity(
         &self,
-        request: AppendBatchRequest,
-    ) -> std::result::Result<AppendBatchResponse, tonic::Status> {
-        let leases: Vec<_> = request
-            .records
-            .iter()
-            .map(|record| record.metadata["lease_id"].clone())
-            .collect();
-        let replaced = self.second_granted.load(Ordering::SeqCst) > 0;
-        if replaced && leases.iter().any(|lease| lease != SECOND_LEASE) {
-            return Err(tonic::Status::failed_precondition("authority_stale"));
-        }
-        let offsets: Vec<_> = (1..=leases.len() as u64).collect();
-        self.appended.lock().unwrap().extend(leases);
-        Ok(AppendBatchResponse {
-            written_count: offsets.len() as i32,
-            offsets,
-        })
+        _: ReportWorkerCapacityRequest,
+    ) -> std::result::Result<ReportWorkerCapacityResponse, tonic::Status> {
+        Ok(ReportWorkerCapacityResponse::default())
     }
 
-    async fn renew(&self, request: RenewJobLeaseRequest) -> RenewJobLeaseResponse {
+    async fn renew(
+        &self,
+        request: RenewJobLeaseRequest,
+    ) -> std::result::Result<RenewJobLeaseResponse, tonic::Status> {
+        self.renewals.fetch_add(1, Ordering::SeqCst);
         if request.lease_id == *self.refused_renewal.lock().unwrap() {
             self.renewals_refused.fetch_add(1, Ordering::SeqCst);
-            return RenewJobLeaseResponse {
+            return Ok(RenewJobLeaseResponse {
                 renewed: false,
                 outcome: LeaseRenewalOutcome::AuthorityLost as i32,
                 ..Default::default()
-            };
+            });
         }
-        RenewJobLeaseResponse {
+        Ok(RenewJobLeaseResponse {
             renewed: true,
             lease_expires_at_ms: current_time_ms() + 300_000,
             ..Default::default()
-        }
+        })
     }
 
     async fn complete(
@@ -213,6 +239,49 @@ impl RuntimeFixture {
         self.acknowledged.fetch_add(1, Ordering::SeqCst);
         Ok(CompleteJobResponse {
             acknowledged: true,
+            ..Default::default()
+        })
+    }
+
+    /// Takes a batch as the runtime does: whole, or not at all when a record
+    /// in it was written under a lease that is no longer the run's.
+    async fn append_batch(
+        &self,
+        request: AppendBatchRequest,
+    ) -> std::result::Result<AppendBatchResponse, tonic::Status> {
+        let replaced = self.second_granted.load(Ordering::SeqCst) > 0;
+        if replaced
+            && request
+                .records
+                .iter()
+                .any(|record| record.metadata["lease_id"] != SECOND_LEASE)
+        {
+            return Err(tonic::Status::failed_precondition("authority_stale"));
+        }
+        let count = request.records.len();
+        self.appended.lock().unwrap().extend(request.records);
+        self.append_entered.add_permits(1);
+        self.append_release.acquire().await.unwrap().forget();
+        if let Some(refusal) = self.append_answers.lock().unwrap().pop_front() {
+            return Err(refusal);
+        }
+        Ok(AppendBatchResponse {
+            offsets: (1..=count as u64).collect(),
+            written_count: if self.runs_have_ended.load(Ordering::SeqCst) {
+                0
+            } else {
+                count as i32
+            },
+        })
+    }
+
+    async fn append(
+        &self,
+        request: AppendRequest,
+    ) -> std::result::Result<AppendResponse, tonic::Status> {
+        self.appended.lock().unwrap().extend(request.record);
+        Ok(AppendResponse {
+            offset: 1,
             ..Default::default()
         })
     }
@@ -297,9 +366,10 @@ where
                     fn call(&mut self, request: tonic::Request<$request>) -> Self::Future {
                         let fixture = self.0.clone();
                         Box::pin(async move {
-                            Ok(tonic::Response::new(
-                                fixture.$method(request.into_inner()).await,
-                            ))
+                            fixture
+                                .$method(request.into_inner())
+                                .await
+                                .map(tonic::Response::new)
                         })
                     }
                 }
@@ -326,52 +396,11 @@ where
                 unary!(RenewJobLeaseRequest, RenewJobLeaseResponse, renew)
             }
             "/api.v1.EngineService/CompleteJob" => {
-                struct Method(Arc<RuntimeFixture>);
-                impl tonic::server::UnaryService<CompleteJobRequest> for Method {
-                    type Response = CompleteJobResponse;
-                    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-                    fn call(
-                        &mut self,
-                        request: tonic::Request<CompleteJobRequest>,
-                    ) -> Self::Future {
-                        let fixture = self.0.clone();
-                        Box::pin(async move {
-                            fixture
-                                .complete(request.into_inner())
-                                .await
-                                .map(tonic::Response::new)
-                        })
-                    }
-                }
-                let method = Method(self.0.clone());
-                Box::pin(async move {
-                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                    Ok(grpc.unary(method, request).await)
-                })
+                unary!(CompleteJobRequest, CompleteJobResponse, complete)
             }
+            "/api.v1.EngineService/Append" => unary!(AppendRequest, AppendResponse, append),
             "/api.v1.EngineService/AppendBatch" => {
-                struct Method(Arc<RuntimeFixture>);
-                impl tonic::server::UnaryService<AppendBatchRequest> for Method {
-                    type Response = AppendBatchResponse;
-                    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-                    fn call(
-                        &mut self,
-                        request: tonic::Request<AppendBatchRequest>,
-                    ) -> Self::Future {
-                        let fixture = self.0.clone();
-                        Box::pin(async move {
-                            fixture
-                                .append_batch(request.into_inner())
-                                .await
-                                .map(tonic::Response::new)
-                        })
-                    }
-                }
-                let method = Method(self.0.clone());
-                Box::pin(async move {
-                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                    Ok(grpc.unary(method, request).await)
-                })
+                unary!(AppendBatchRequest, AppendBatchResponse, append_batch)
             }
             _ => Box::pin(async {
                 Ok(http::Response::builder()
@@ -385,7 +414,7 @@ where
     }
 }
 
-async fn fixture_worker() -> (Arc<RuntimeFixture>, Worker, tokio::task::JoinHandle<()>) {
+pub(super) async fn fixture_worker() -> (Arc<RuntimeFixture>, Worker, tokio::task::JoinHandle<()>) {
     fixture_with_connection_fault(false).await
 }
 
@@ -1561,7 +1590,15 @@ async fn events_queued_under_the_old_lease_do_not_fail_the_new_attempt() {
         .flush_run_events_before_durable_write("shutdown-test-run")
         .await
         .expect("the old attempt's event must not go out with the new one's");
-    assert_eq!(*overlap.fixture.appended.lock().unwrap(), [SECOND_LEASE]);
+    let leases: Vec<_> = overlap
+        .fixture
+        .appended
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|record| record.metadata["lease_id"].clone())
+        .collect();
+    assert_eq!(leases, [SECOND_LEASE]);
     assert_only_the_second(&overlap.second_completes().await);
 }
 

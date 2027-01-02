@@ -239,6 +239,12 @@ pub struct JournalEventQueue {
     /// The periodic flusher never selects a held run; an explicit per-run
     /// drain (an inline checkpoint, the completion itself) still takes them.
     held_runs: Arc<Mutex<HashSet<String>>>,
+    /// The run and lease of each `run.started` sdk-core committed itself. The
+    /// language SDK writes one too, on whichever path its binding uses; for
+    /// these it is dropped, so this worker adds no second start of its own.
+    /// By lease, because two attempts of one run can share a worker, and only
+    /// one of them may have committed its start here.
+    committed_starts: Arc<Mutex<HashSet<(String, String)>>>,
     /// Raised when an event is queued. Lives in the queue, not in one caller,
     /// so every path that queues an event wakes the flusher, whichever
     /// binding or worker path it comes from.
@@ -253,6 +259,23 @@ pub struct JournalEventQueue {
     /// failed. The flusher then waits a full interval before trying again,
     /// so a down engine is retried at the interval, not as fast as it refuses.
     requeued: Arc<AtomicBool>,
+}
+
+/// Marks a run's `run.started` as committed for as long as its job runs.
+pub(crate) struct CommittedStart {
+    queue: JournalEventQueue,
+    run_id: String,
+    lease_id: String,
+}
+
+impl Drop for CommittedStart {
+    fn drop(&mut self) {
+        let start = (
+            std::mem::take(&mut self.run_id),
+            std::mem::take(&mut self.lease_id),
+        );
+        self.queue.lock_committed_starts().remove(&start);
+    }
 }
 
 #[derive(Default)]
@@ -330,6 +353,7 @@ impl JournalEventQueue {
             config,
             metrics: Arc::new(Mutex::new(JournalQueueMetrics::default())),
             held_runs: Arc::new(Mutex::new(HashSet::new())),
+            committed_starts: Arc::new(Mutex::new(HashSet::new())),
             work: Arc::new(Notify::new()),
             urgent: Arc::new(Notify::new()),
             drained: Arc::new(watch::channel(0).0),
@@ -385,6 +409,10 @@ impl JournalEventQueue {
     /// correctness events, a new correctness event is rejected and new
     /// telemetry is dropped.
     pub fn push(&self, event: JournalEventMessage) -> Result<(), String> {
+        let lease_id = event.metadata.get("lease_id").map_or("", String::as_str);
+        if self.start_already_committed(&event.run_id, lease_id, &event.event_type) {
+            return Ok(());
+        }
         let mut queue = self
             .queue
             .lock()
@@ -572,6 +600,40 @@ impl JournalEventQueue {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(run_id)
+    }
+
+    /// Drop the language SDK's own `run.started` for this run until the
+    /// returned guard goes.
+    pub(crate) fn hold_committed_start(&self, run_id: &str, lease_id: &str) -> CommittedStart {
+        self.lock_committed_starts()
+            .insert((run_id.to_string(), lease_id.to_string()));
+        CommittedStart {
+            queue: self.clone(),
+            run_id: run_id.to_string(),
+            lease_id: lease_id.to_string(),
+        }
+    }
+
+    /// Whether this record is a `run.started` the runtime already has for its
+    /// lease. One that names no lease counts for any lease of its run.
+    pub(crate) fn start_already_committed(
+        &self,
+        run_id: &str,
+        lease_id: &str,
+        event_type: &str,
+    ) -> bool {
+        let run_id = run_id.split(':').next().unwrap_or(run_id);
+        event_type == "run.started"
+            && self
+                .lock_committed_starts()
+                .iter()
+                .any(|(run, lease)| run == run_id && (lease_id.is_empty() || lease == lease_id))
+    }
+
+    fn lock_committed_starts(&self) -> std::sync::MutexGuard<'_, HashSet<(String, String)>> {
+        self.committed_starts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn held_runs_snapshot(&self) -> HashSet<String> {

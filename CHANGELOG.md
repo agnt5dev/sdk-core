@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- A pull worker can commit `run.started` as soon as it receives a run, and run user code only after the runtime has it. It does so for every attempt, resumed workflows included, with one extra durable append per attempt. The start is sent again until the runtime answers. Meanwhile the worker keeps renewing the lease, for up to a minute, and then lets it run out. The worker drops the job without running user code, with one warning that says why, if the lease has moved or ended, if the run was cancelled or already has its outcome, or if the worker isn't permitted to write to it. A start that the runtime refuses for good, for example because the run's input is too large, fails the run with the error code `RUN_START_REFUSED` and the reason, and it isn't tried again. When the worker stops, it drops a job whose start can't be on the journal yet. If the start may be there, the worker waits for the answer and runs the job if the start was saved, within its usual 25 seconds to drain, so the run doesn't lose an attempt in which its code never ran. The rest of the lifecycle still travels with `CompleteJob`, and the start isn't repeated there. It happens only when the runtime offers `run_started_on_receipt_v1`, which says it takes one `run.started` for each lease, including the lease a paused run is resumed under, and ignores a repeat. With any other runtime nothing changes. `AGNT5_RUN_STARTED_ON_RECEIPT=disabled` turns it off. Push and serverless workers are unchanged.
+
 ### Fixed
 
 - A run no longer fails when the runtime can't record a step for a while, such as when the leader of its partition changes. With step writes on, a worker gave a step up after 20 sends, about 20 seconds, and the run failed although its finished steps were recorded. The worker now sends the step again until it is recorded, with at most about 2 seconds between sends, for as long as it holds the run. After 5 minutes it ends the attempt without reporting a failure. The attempt still counts: its lease runs out, and the run goes on if it has an attempt left and fails if it was the last.

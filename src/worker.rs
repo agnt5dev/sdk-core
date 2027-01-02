@@ -96,6 +96,9 @@ struct WorkerSlotEntry {
     phase: WorkerSlotPhase,
     claimed_at: Instant,
     slot_scaling: Option<ServerSlotScalingHint>,
+    /// The supervisor already counted this job, because its start was slow to
+    /// commit.
+    counted_while_waiting: bool,
 }
 
 #[derive(Default)]
@@ -114,6 +117,17 @@ struct WorkerSlotPhaseSnapshot {
 }
 
 impl WorkerSlotPhaseState {
+    /// The slots a claimed job keeps from polling, as the supervisor counts
+    /// them.
+    fn occupied(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry.phase != WorkerSlotPhase::ClaimedNotStarted || entry.counted_while_waiting
+            })
+            .count()
+    }
+
     fn snapshot(&self) -> WorkerSlotPhaseSnapshot {
         let mut snapshot = WorkerSlotPhaseSnapshot::default();
         for entry in self.entries.values() {
@@ -180,6 +194,7 @@ impl WorkerSlotPhases {
                         phase: WorkerSlotPhase::ClaimedNotStarted,
                         claimed_at: Instant::now(),
                         slot_scaling,
+                        counted_while_waiting: false,
                     },
                 )
                 .is_some();
@@ -219,7 +234,12 @@ impl WorkerSlotPhases {
             let slot_scaling = entry.slot_scaling;
             let slot_id = entry.slot_id;
             let generation = entry.generation;
-            let notifier = state.started_notifier.clone();
+            let notifier = if entry.counted_while_waiting {
+                None
+            } else {
+                state.started_notifier.clone()
+            };
+            let occupied = state.occupied();
             (
                 claim_to_start,
                 slot_scaling,
@@ -229,6 +249,7 @@ impl WorkerSlotPhases {
                 slot_id,
                 crate::core_metrics::now_ms(),
                 generation,
+                occupied,
             )
         };
         crate::telemetry::record_worker_claim_to_start("pull", transition.0.as_secs_f64());
@@ -242,10 +263,35 @@ impl WorkerSlotPhases {
             transition.6,
         );
         if let Some(notifier) = transition.2 {
-            let active_started = transition.3.executing + transition.3.terminalizing;
+            let _ = notifier.send(ParkedSlotEvent::Started {
+                active_started: transition.8,
+                slot_scaling: transition.1,
+            });
+        }
+    }
+
+    /// Count a claimed job whose start is slow to commit as occupying its
+    /// slot, so the supervisor opens another. Otherwise one stuck start would
+    /// stop a worker with one slot from polling.
+    fn count_while_waiting(&self, run_id: &str, generation: u64) {
+        let mut state = self.lock_state();
+        let Some(entry) = state.entries.get_mut(run_id) else {
+            return;
+        };
+        // The run may have come back to another slot, whose entry this is now.
+        if entry.generation != generation
+            || entry.phase != WorkerSlotPhase::ClaimedNotStarted
+            || entry.counted_while_waiting
+        {
+            return;
+        }
+        entry.counted_while_waiting = true;
+        let slot_scaling = entry.slot_scaling;
+        let active_started = state.occupied();
+        if let Some(notifier) = &state.started_notifier {
             let _ = notifier.send(ParkedSlotEvent::Started {
                 active_started,
-                slot_scaling: transition.1,
+                slot_scaling,
             });
         }
     }
@@ -320,6 +366,13 @@ struct WorkerSlotPhaseGuard {
     generation: u64,
 }
 
+impl WorkerSlotPhaseGuard {
+    fn count_while_waiting(&self) {
+        self.phases
+            .count_while_waiting(&self.run_id, self.generation);
+    }
+}
+
 impl Drop for WorkerSlotPhaseGuard {
     fn drop(&mut self) {
         self.phases.finish(&self.run_id, self.generation);
@@ -334,6 +387,13 @@ use run_attempts::RunAttempts;
 #[path = "checkpoint_writer.rs"]
 mod checkpoint_writer;
 use checkpoint_writer::{CheckpointWrite, RunFlushLocks};
+#[path = "run_start.rs"]
+mod run_start;
+use run_start::{
+    advance_run_time, commit_run_start, refused_start_failure, run_started_record, RunStart,
+    RunStartMode, RunStartWait, StartLease, StartLeaseRenewal, RUN_START_RETRY,
+    RUN_START_SLOW_AFTER,
+};
 
 #[path = "live_sends.rs"]
 mod live_sends;
@@ -1060,6 +1120,7 @@ pub struct Worker {
     /// triggered only after `run.started`, preventing a blocked language event
     /// loop from claiming the worker's full concurrency budget.
     slot_phases: WorkerSlotPhases,
+    run_start_mode: RunStartMode,
     /// Set once the operator was told that step state can't come back.
     step_state_recovery_told: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -2016,6 +2077,12 @@ impl WorkerSessionSource for ParkedWorkerSession {
 
 #[async_trait::async_trait]
 trait LeaseRenewalSender: Send {
+    /// Whether the lease is meant to run out. What follows from that is then
+    /// no fault, and whoever decided it says so once.
+    fn lets_lease_end(&self) -> bool {
+        false
+    }
+
     async fn send_lease_renewal(
         &mut self,
         request: RenewJobLeaseRequest,
@@ -3677,6 +3744,7 @@ struct ParkedPollContext {
     journal_queue: JournalEventQueue,
     journal_flush_locks: RunFlushLocks,
     slot_phases: WorkerSlotPhases,
+    run_start_mode: RunStartMode,
     open_poll_slots: Arc<std::sync::atomic::AtomicUsize>,
     /// Live slot count (parked + busy), shared with the supervisor.
     total_slots: Arc<std::sync::atomic::AtomicUsize>,
@@ -4029,7 +4097,6 @@ where
                 // ramp decisions must see accurate demand even if the handler
                 // panics or is cancelled.
                 let _busy = InFlightGuard::enter(&ctx.busy_slots);
-                let running = InFlightGuard::enter(&ctx.running_slots);
                 // The runtime's "nothing recorded" mark, read from this
                 // assignment before the job becomes a dispatch.
                 let assignment_has_nothing_recorded =
@@ -4056,7 +4123,7 @@ where
                         continue;
                     }
                 };
-                let _slot_phase = ctx.slot_phases.claim(run_id.clone(), slot_scaling, slot_id);
+                let slot_phase = ctx.slot_phases.claim(run_id.clone(), slot_scaling, slot_id);
                 let _run_lease =
                     crate::credential_broker::hold_run_lease(&run_id, &lease_id, run_lease);
                 stamp_execution_authority_metadata(
@@ -4130,8 +4197,18 @@ where
                     slot_idx: slot_id,
                 });
                 let (renew_stop_tx, renew_handle) = tokio::sync::oneshot::channel::<()>();
+                let commits_start = ctx
+                    .run_start_mode
+                    .commits(|capability| client.negotiated_protocol_capability(capability));
+                let start_lease = StartLease::new(lease_expires_at_ms, lease_timeout_ms);
+                if !commits_start {
+                    start_lease.started();
+                }
                 let renewal = spawn_active_lease_renewal(
-                    client.clone(),
+                    StartLeaseRenewal {
+                        client: client.clone(),
+                        lease: start_lease.clone(),
+                    },
                     ActiveLeaseAuthority {
                         worker_id: ctx.worker_id.clone(),
                         project_id: ctx.project_id.clone(),
@@ -4152,6 +4229,105 @@ where
                     .as_ref()
                     .map(|handle| AbortTaskOnDrop(handle.abort_handle()));
 
+                let mut committed_start = None;
+                let start_record = commits_start
+                    .then(|| run_started_record(&runtime_message, &ctx.project_id))
+                    .flatten();
+                if let Some(record) = start_record {
+                    let received = Instant::now();
+                    let is_revoked = || ctx.attempts.is_revoked(&run_id, &lease_id);
+                    let is_stopping = || *ctx.stop_polling.borrow();
+                    let wait = RunStartWait {
+                        granted_session: &current_session_id,
+                        session: session.as_ref(),
+                        lease: &start_lease,
+                        is_revoked: &is_revoked,
+                        is_stopping: &is_stopping,
+                        retry: &RUN_START_RETRY,
+                    };
+                    let start = {
+                        let commit = commit_run_start(&mut client, record, &wait);
+                        tokio::pin!(commit);
+                        match tokio::time::timeout(RUN_START_SLOW_AFTER, &mut commit).await {
+                            Ok(start) => start,
+                            Err(_) => {
+                                slot_phase.count_while_waiting();
+                                commit.await
+                            }
+                        }
+                    };
+                    match start {
+                        RunStart::Committed => {
+                            committed_start =
+                                Some(ctx.journal_queue.hold_committed_start(&run_id, &lease_id));
+                        }
+                        not_started => {
+                            match not_started {
+                                RunStart::Refused { error } => {
+                                    warn!(
+                                        agnt5.run.id = %run_id,
+                                        lease_id = %lease_id,
+                                        attempt = completion_attempt,
+                                        error,
+                                        "Failing a run without running it: the runtime refused its run.started"
+                                    );
+                                    if let Some(failure) = refused_start_failure(
+                                        &ctx.worker_id,
+                                        &runtime_message,
+                                        &error,
+                                    ) {
+                                        complete_or_forward_parked_response(
+                                            &mut client,
+                                            failure,
+                                            &completion_run_id,
+                                            &completion_lease_id,
+                                            completion_attempt,
+                                            &completion_metadata,
+                                            &ctx.worker_id,
+                                            session.as_ref(),
+                                            &ctx.project_id,
+                                            slot_id,
+                                            &ctx.response_tx,
+                                            &ctx.journal_queue,
+                                            &ctx.journal_flush_locks,
+                                            &ctx.attempts,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                RunStart::Dropped { reason, last_error } => warn!(
+                                    agnt5.run.id = %run_id,
+                                    lease_id = %lease_id,
+                                    attempt = completion_attempt,
+                                    reason,
+                                    last_error = last_error.as_deref().unwrap_or(""),
+                                    "Dropping an assignment without running it: its run.started was not committed"
+                                ),
+                                RunStart::Committed => {}
+                            }
+                            let _ = renew_stop_tx.send(());
+                            if let Some(handle) = renewal {
+                                let _ = handle.await;
+                            }
+                            // The run may have come back to another slot of
+                            // this worker, whose tracking this isn't.
+                            if !ctx.attempts.is_replaced(&run_id, &lease_id) {
+                                ctx.journal_queue.release_run(&run_id);
+                                if let Ok(mut map) = ctx.pending_lease_ids.lock() {
+                                    map.remove(&run_id);
+                                }
+                                if let Ok(mut map) = ctx.streaming_runs.lock() {
+                                    map.remove(&run_id);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    advance_run_time(&mut runtime_message, received.elapsed());
+                }
+                let _committed_start = committed_start;
+
+                let running = InFlightGuard::enter(&ctx.running_slots);
                 let (slot_response_tx, slot_response_rx) = flume::unbounded::<ServiceMessage>();
                 let handler_future = execute_runtime_message_for_response(
                     &worker_name,
@@ -4366,10 +4542,12 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
             let now_ms = current_time_ms();
             if now_ms >= lease_expires_at_ms {
                 crate::telemetry::record_lease_renewal(authority.mode_label(), "expired");
-                warn!(
-                    "Execution lease expired before renewal was confirmed: run_id={} lease_id={}",
-                    authority.run_id, authority.lease_id
-                );
+                if !client.lets_lease_end() {
+                    warn!(
+                        "Execution lease expired before renewal was confirmed: run_id={} lease_id={}",
+                        authority.run_id, authority.lease_id
+                    );
+                }
                 revoke_execution_authority(
                     &authority.run_id,
                     &authority.lease_id,
@@ -4389,10 +4567,12 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
 
             if current_time_ms() >= lease_expires_at_ms {
                 crate::telemetry::record_lease_renewal(authority.mode_label(), "danger_expired");
-                warn!(
-                    "Execution entered the lease danger boundary without a confirmed renewal: run_id={} lease_id={}",
-                    authority.run_id, authority.lease_id
-                );
+                if !client.lets_lease_end() {
+                    warn!(
+                        "Execution entered the lease danger boundary without a confirmed renewal: run_id={} lease_id={}",
+                        authority.run_id, authority.lease_id
+                    );
+                }
                 revoke_execution_authority(
                     &authority.run_id,
                     &authority.lease_id,
@@ -4502,6 +4682,9 @@ fn spawn_active_lease_renewal<C: LeaseRenewalSender + 'static>(
                     );
                     return;
                 }
+                Err(_) if client.lets_lease_end() => {
+                    delay_ms = active_lease_danger_retry_ms(authority.lease_timeout_ms);
+                }
                 Err(e) => {
                     crate::telemetry::record_lease_renewal(authority.mode_label(), "indeterminate");
                     warn!(
@@ -4554,6 +4737,7 @@ impl Worker {
             engine_client: Arc::new(TokioMutex::new(None)),
             journal_flush_locks: RunFlushLocks::default(),
             slot_phases: WorkerSlotPhases::default(),
+            run_start_mode: RunStartMode::from_env(),
             step_state_recovery_told: Arc::default(),
         }
     }
@@ -5656,6 +5840,12 @@ impl Worker {
         if event_type == "run.started" {
             self.mark_execution_started(&run_id);
         }
+        if self
+            .journal_queue
+            .start_already_committed(&run_id, lease_in(&metadata), &event_type)
+        {
+            return Ok(());
+        }
         let mut merged = self.metadata_for_request(metadata);
         let project_id = canonical_project_id_from_metadata(&merged).unwrap_or_default();
         merged = with_project_metadata(merged, &project_id);
@@ -6284,7 +6474,7 @@ impl Worker {
     /// (run_id, event_type, data, sequence, metadata, timestamp_ns)
     pub async fn emit_checkpoint_batch(
         &self,
-        events: Vec<(String, String, Vec<u8>, i64, HashMap<String, String>, i64)>,
+        mut events: Vec<(String, String, Vec<u8>, i64, HashMap<String, String>, i64)>,
     ) -> Result<()> {
         if events.is_empty() {
             return Ok(());
@@ -6294,6 +6484,14 @@ impl Worker {
             if event_type == "run.started" {
                 self.mark_execution_started(run_id);
             }
+        }
+        events.retain(|(run_id, event_type, _, _, metadata, _)| {
+            !self
+                .journal_queue
+                .start_already_committed(run_id, lease_in(metadata), event_type)
+        });
+        if events.is_empty() {
+            return Ok(());
         }
 
         let mut run_ids: Vec<_> = events.iter().map(|event| event.0.clone()).collect();
@@ -8209,6 +8407,11 @@ impl Worker {
         let journal_queue = self.journal_queue.clone();
         let journal_flush_locks = self.journal_flush_locks.clone();
         let slot_phases = self.slot_phases.clone();
+        let run_start_mode = self.run_start_mode;
+        // Offered here and not with the shared list, since only pulled jobs
+        // commit their start.
+        let mut supported_protocol_capabilities = supported_protocol_capabilities;
+        supported_protocol_capabilities.extend(run_start_mode.advertised().map(str::to_string));
         let step_state_recovery_notice = self.step_state_recovery_notice();
         let attempts = self.attempts.clone();
         let cancel_hook = self.cancel_hook.clone();
@@ -8364,6 +8567,7 @@ impl Worker {
                 journal_queue,
                 journal_flush_locks,
                 slot_phases,
+                run_start_mode,
                 open_poll_slots,
                 total_slots: total_slots.clone(),
                 busy_slots: busy_slots.clone(),
@@ -12489,6 +12693,10 @@ mod checkpoint_contract_tests;
 #[cfg(test)]
 #[path = "worker_pull_shutdown_tests.rs"]
 mod pull_shutdown_tests;
+
+#[cfg(test)]
+#[path = "run_start_tests.rs"]
+mod run_start_tests;
 
 #[cfg(test)]
 #[path = "worker_slot_growth_tests.rs"]
