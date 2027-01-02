@@ -700,6 +700,11 @@ pub const SAVED_DATA_ENVIRONMENT_V1_CAPABILITY: &str = "saved_data_environment_v
 /// `AGNT5_ACTIVATION_WRITES=classic` stops advertising it, and a runtime
 /// without it leaves the worker on the classic calls.
 pub const ACTIVATION_WRITES_V1_CAPABILITY: &str = "activation_writes_v1";
+/// The worker commits `run.started` for each assignment before user code runs,
+/// so a runtime that negotiated it can expect the start soon after the grant.
+/// Optional: a runtime without it gets the start with the run's result, and
+/// `AGNT5_RUN_STARTED_ON_RECEIPT=disabled` stops advertising it.
+pub(crate) const RUN_STARTED_ON_RECEIPT_CAPABILITY: &str = "run_started_on_receipt_v1";
 /// Dispatch metadata key saying why this worker can't use the durable steps
 /// its runtime offers, and how to fix it. A language SDK refuses steps and
 /// pauses with this text: run without a record, they would run again after a
@@ -1643,8 +1648,14 @@ impl WorkerCoordinatorClient {
     /// channel. Used when a held lifecycle bundle cannot ride in `CompleteJob`
     /// (over the cap, the capability was lost, or the job suspended instead).
     pub async fn append_records(&mut self, records: Vec<Record>) -> Result<()> {
+        self.append_records_counted(records).await.map(|_| ())
+    }
+
+    /// How many of the records were written. The runtime answers without an
+    /// error, and doesn't write, when a record comes after its run's outcome.
+    pub(crate) async fn append_records_counted(&mut self, records: Vec<Record>) -> Result<i32> {
         if records.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let expected = records.len();
         let response = self
@@ -1653,7 +1664,7 @@ impl WorkerCoordinatorClient {
             .await
             .map_err(|status| engine_append_status_error("Engine AppendBatch", status))?
             .into_inner();
-        validate_append_batch_response(&response, expected).map(|_| ())
+        validate_append_batch_response(&response, expected)
     }
 
     /// Suspend a polled job through the Engine RPC. Pull workers do not keep a
@@ -1889,7 +1900,7 @@ fn activation_retry_delay(attempt: usize) -> Duration {
 /// for a request whose repeat is harmless, so not for plain events. The runtime
 /// sends this as a failed precondition with nothing but this text, and every
 /// other failed precondition is final, so both have to match exactly.
-fn segment_is_sealed(status: &tonic::Status) -> bool {
+pub(crate) fn segment_is_sealed(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
         && status.details().is_empty()
         && status.message() == "segment sealed"

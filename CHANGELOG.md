@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- A pull worker can commit `run.started` as soon as it receives a run, and run user code only after the runtime has it. It does so for every attempt, resumed workflows included, with one extra durable append per attempt. The start is sent again until the runtime answers. Meanwhile the worker keeps renewing the lease, for up to a minute, and then lets it run out. The worker drops the job without running user code, with one warning that says why, if the lease has moved or ended, if the run was cancelled or already has its outcome, or if the worker isn't permitted to write to it. A start that the runtime refuses for good, for example because the run's input is too large, fails the run with the error code `RUN_START_REFUSED` and the reason, and it isn't tried again. When the worker stops, it drops a job whose start can't be on the journal yet. If the start may be there, the worker waits for the answer and runs the job if the start was saved, within its usual 25 seconds to drain, so the run doesn't lose an attempt in which its code never ran. The rest of the lifecycle still travels with `CompleteJob`, and the start isn't repeated there. It happens only when the runtime offers `run_started_on_receipt_v1`, which says it takes one `run.started` for each lease, including the lease a paused run is resumed under, and ignores a repeat. With any other runtime nothing changes. `AGNT5_RUN_STARTED_ON_RECEIPT=disabled` turns it off. Push and serverless workers are unchanged.
+
 ### Fixed
 
 - A run no longer fails when the coordinator is away for a few seconds while the worker records the start or the result of a step. The worker stopped after 6 tries, about 1.5 seconds. It now tries again for about 45 seconds, and stops at once when it loses the run or the run is cancelled; the call then ends with `STALE_AUTHORITY`. A pull worker that shuts down also stops it, once its time to finish runs is over. Sending one of these calls again is safe: the runtime answers a repeat with what it recorded first.
