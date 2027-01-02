@@ -45,7 +45,8 @@
 //! let batch = queue.drain_batch(100);
 //! ```
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -279,71 +280,61 @@ impl Drop for CommittedStart {
 
 #[derive(Default)]
 struct JournalQueueState {
-    /// Global FIFO order. IDs drained through the per-run index remain as
-    /// tombstones until an ordinary drain encounters them or compaction runs.
-    order: VecDeque<u64>,
-    events: HashMap<u64, JournalEventMessage>,
-    by_run: HashMap<String, VecDeque<u64>>,
-    next_id: u64,
+    /// In FIFO order: events put back at the front get IDs below the others.
+    events: BTreeMap<i64, JournalEventMessage>,
+    /// Each run's event IDs, in the same order.
+    by_run: HashMap<String, VecDeque<i64>>,
 }
 
 impl JournalQueueState {
-    fn with_capacity(capacity: usize) -> Self {
-        Self {
-            order: VecDeque::with_capacity(capacity),
-            events: HashMap::with_capacity(capacity),
-            by_run: HashMap::new(),
-            next_id: 0,
-        }
-    }
-
     fn insert(&mut self, event: JournalEventMessage, front: bool) {
-        let id = self.next_id;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .expect("journal queue event id exhausted");
-        let run_id = event.run_id.clone();
-
-        self.events.insert(id, event);
-        if front {
-            self.order.push_front(id);
-            self.by_run.entry(run_id).or_default().push_front(id);
+        let ids = self.by_run.entry(event.run_id.clone()).or_default();
+        let id = if front {
+            let id = self.events.first_key_value().map_or(0, |(id, _)| id - 1);
+            ids.push_front(id);
+            id
         } else {
-            self.order.push_back(id);
-            self.by_run.entry(run_id).or_default().push_back(id);
-        }
+            let id = self.events.last_key_value().map_or(0, |(id, _)| id + 1);
+            ids.push_back(id);
+            id
+        };
+        self.events.insert(id, event);
     }
 
-    fn remove_run_reference(&mut self, run_id: &str, id: u64) {
-        let mut remove_run = false;
-        if let Some(ids) = self.by_run.get_mut(run_id) {
-            if ids.front() == Some(&id) {
-                ids.pop_front();
-            } else if let Some(position) = ids.iter().position(|queued_id| *queued_id == id) {
+    fn remove_event(&mut self, id: i64) -> Option<JournalEventMessage> {
+        let event = self.events.remove(&id)?;
+        if let Some(ids) = self.by_run.get_mut(&event.run_id) {
+            if let Ok(position) = ids.binary_search(&id) {
                 ids.remove(position);
             }
-            remove_run = ids.is_empty();
+            if ids.is_empty() {
+                self.by_run.remove(&event.run_id);
+            }
         }
-        if remove_run {
-            self.by_run.remove(run_id);
-        }
-    }
-
-    fn remove_event(&mut self, id: u64) -> Option<JournalEventMessage> {
-        let event = self.events.remove(&id)?;
-        self.remove_run_reference(&event.run_id, id);
         Some(event)
     }
 
-    fn maybe_compact_order(&mut self) {
-        const MIN_TOMBSTONES_BEFORE_COMPACTION: usize = 1024;
-        let tombstones = self.order.len().saturating_sub(self.events.len());
-        if tombstones >= MIN_TOMBSTONES_BEFORE_COMPACTION
-            && self.order.len() > self.events.len().saturating_mul(2)
-        {
-            self.order.retain(|id| self.events.contains_key(id));
+    /// The first `max` events of the runs that are `wanted`, in order, with
+    /// their runs. Looks at no event of another run, so a run with a long
+    /// backlog that can't be sent neither costs time nor uses up `max`.
+    fn first_events_of(&self, max: usize, wanted: impl Fn(&str) -> bool) -> Vec<(i64, &str)> {
+        let mut next: BinaryHeap<_> = self
+            .by_run
+            .iter()
+            .filter(|(run_id, _)| wanted(run_id))
+            .map(|(run_id, ids)| Reverse((ids[0], run_id.as_str(), 0)))
+            .collect();
+        let mut first = Vec::new();
+        while first.len() < max {
+            let Some(Reverse((id, run_id, position))) = next.pop() else {
+                break;
+            };
+            first.push((id, run_id));
+            if let Some(id) = self.by_run[run_id].get(position + 1) {
+                next.push(Reverse((*id, run_id, position + 1)));
+            }
         }
+        first
     }
 }
 
@@ -358,9 +349,7 @@ impl JournalEventQueue {
         );
 
         JournalEventQueue {
-            queue: Arc::new(Mutex::new(JournalQueueState::with_capacity(
-                config.max_size,
-            ))),
+            queue: Arc::new(Mutex::new(JournalQueueState::default())),
             config,
             metrics: Arc::new(Mutex::new(JournalQueueMetrics::default())),
             held_runs: Arc::new(Mutex::new(HashSet::new())),
@@ -433,15 +422,11 @@ impl JournalEventQueue {
         // temporarily taken the queue over capacity while preserving a failed
         // correctness batch, so this can require more than one eviction.
         while queue.events.len() >= self.config.max_size {
-            let oldest_telemetry = queue.order.iter().enumerate().find_map(|(index, id)| {
-                queue.events.get(id).and_then(|queued| {
-                    JournalEventMessage::is_sse_only_event_type(&queued.event_type)
-                        .then_some((index, *id))
-                })
+            let oldest_telemetry = queue.events.iter().find_map(|(id, queued)| {
+                JournalEventMessage::is_sse_only_event_type(&queued.event_type).then_some(*id)
             });
 
-            if let Some((index, id)) = oldest_telemetry {
-                queue.order.remove(index);
+            if let Some(id) = oldest_telemetry {
                 let dropped = queue
                     .remove_event(id)
                     .expect("telemetry id came from the same queue");
@@ -496,14 +481,11 @@ impl JournalEventQueue {
     /// Pop the next event from the queue (FIFO)
     pub fn pop(&self) -> Option<JournalEventMessage> {
         let mut queue = self.queue.lock().ok()?;
-        while let Some(id) = queue.order.pop_front() {
-            if let Some(event) = queue.remove_event(id) {
-                drop(queue);
-                self.signal_drained();
-                return Some(event);
-            }
-        }
-        None
+        let id = *queue.events.first_key_value()?.0;
+        let event = queue.remove_event(id);
+        drop(queue);
+        self.signal_drained();
+        event
     }
 
     /// Re-queue an event at the front (used when send fails)
@@ -539,12 +521,10 @@ impl JournalEventQueue {
         let mut batch = Vec::with_capacity(std::cmp::min(max, queue.events.len()));
 
         while batch.len() < max {
-            let Some(id) = queue.order.pop_front() else {
+            let Some((&id, _)) = queue.events.first_key_value() else {
                 break;
             };
-            if let Some(event) = queue.remove_event(id) {
-                batch.push(event);
-            }
+            batch.extend(queue.remove_event(id));
         }
 
         if !batch.is_empty() {
@@ -564,6 +544,16 @@ impl JournalEventQueue {
     /// The background sender uses this to acquire ordering barriers before it
     /// removes those events from the queue.
     pub fn peek_batch_run_ids(&self, max: usize) -> Vec<String> {
+        self.peek_sendable_run_ids(max, |_| true)
+    }
+
+    /// The same, of the events of runs that are `sendable`. The others don't
+    /// count towards `max`.
+    pub(crate) fn peek_sendable_run_ids(
+        &self,
+        max: usize,
+        sendable: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
         let queue = match self.queue.lock() {
             Ok(queue) => queue,
             Err(error) => {
@@ -572,23 +562,13 @@ impl JournalEventQueue {
             }
         };
         let held = self.held_runs_snapshot();
-
-        let mut run_ids = Vec::new();
         let mut seen = HashSet::new();
-        for event in queue
-            .order
-            .iter()
-            .filter_map(|id| queue.events.get(id))
-            .take(max)
-        {
-            if held.contains(&event.run_id) {
-                continue;
-            }
-            if seen.insert(event.run_id.clone()) {
-                run_ids.push(event.run_id.clone());
-            }
-        }
-        run_ids
+        queue
+            .first_events_of(max, |run_id| !held.contains(run_id) && sendable(run_id))
+            .into_iter()
+            .filter(|(_, run_id)| seen.insert(*run_id))
+            .map(|(_, run_id)| run_id.to_string())
+            .collect()
     }
 
     /// Keep `run_id`'s queued events out of the periodic flush until
@@ -677,30 +657,15 @@ impl JournalEventQueue {
                 return Vec::new();
             }
         };
-        let mut batch = Vec::with_capacity(std::cmp::min(max, queue.events.len()));
-        let mut skipped = VecDeque::new();
-        let mut examined = 0;
-
-        while examined < max {
-            let Some(id) = queue.order.pop_front() else {
-                break;
-            };
-            let Some(event) = queue.events.get(&id) else {
-                continue;
-            };
-            examined += 1;
-            if allowed_run_ids.contains(&event.run_id) {
-                if let Some(event) = queue.remove_event(id) {
-                    batch.push(event);
-                }
-            } else {
-                skipped.push_back(id);
-            }
-        }
-
-        while let Some(id) = skipped.pop_back() {
-            queue.order.push_front(id);
-        }
+        let ids: Vec<i64> = queue
+            .first_events_of(max, |run_id| allowed_run_ids.contains(run_id))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let batch: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| queue.remove_event(id))
+            .collect();
 
         if !batch.is_empty() {
             log::debug!(
@@ -724,14 +689,8 @@ impl JournalEventQueue {
             }
         };
 
-        let mut events = Vec::with_capacity(queue.events.len());
-        while let Some(id) = queue.order.pop_front() {
-            if let Some(event) = queue.remove_event(id) {
-                events.push(event);
-            }
-        }
+        let events: Vec<_> = std::mem::take(&mut queue.events).into_values().collect();
         queue.by_run.clear();
-        queue.events.clear();
         drop(queue);
 
         log::debug!("Drained {} events from journal queue", events.len());
@@ -759,7 +718,6 @@ impl JournalEventQueue {
                 matched.push(event);
             }
         }
-        queue.maybe_compact_order();
 
         if !matched.is_empty() {
             log::debug!(
@@ -860,10 +818,9 @@ impl JournalEventQueue {
     pub fn oldest_age(&self) -> Option<std::time::Duration> {
         let queue = self.queue.lock().ok()?;
         queue
-            .order
-            .iter()
-            .find_map(|id| queue.events.get(id))
-            .map(|event| event.queued_at.elapsed())
+            .events
+            .first_key_value()
+            .map(|(_, event)| event.queued_at.elapsed())
     }
 
     /// Get the configured batch size
@@ -887,6 +844,7 @@ impl JournalEventQueue {
 pub(crate) struct FlushPacer {
     interval: tokio::time::Interval,
     idle: bool,
+    failed: bool,
 }
 
 impl FlushPacer {
@@ -896,13 +854,14 @@ impl FlushPacer {
         Self {
             interval,
             idle: true,
+            failed: false,
         }
     }
 
     /// Wait until the next drain is due.
     pub(crate) async fn wait(&mut self, queue: &JournalEventQueue) {
-        if queue.take_requeued() {
-            // The last send failed and put its events back. Wait a full
+        if queue.take_requeued() | std::mem::take(&mut self.failed) {
+            // The last send failed, or nothing could be sent. Wait a full
             // interval, whatever asked for a flush, so a completion waiting
             // on those events can't turn the retry into a tight loop.
             self.interval.reset();
@@ -921,6 +880,11 @@ impl FlushPacer {
             _ = self.interval.tick() => {}
             _ = queue.urgent.notified() => {}
         }
+    }
+
+    /// Nothing could be drained: wait a full interval before the next try.
+    pub(crate) fn failed(&mut self) {
+        self.failed = true;
     }
 
     /// Record whether the last drain sent anything. A drain that found
@@ -1467,14 +1431,40 @@ mod tests {
             .into_iter()
             .map(|event| event.sequence)
             .collect();
-        assert_eq!(drained, vec![1]);
+        assert_eq!(drained, vec![1, 3]);
 
         let remaining: Vec<_> = queue
             .drain_all()
             .into_iter()
             .map(|event| event.sequence)
             .collect();
-        assert_eq!(remaining, vec![2, 3]);
+        assert_eq!(remaining, vec![2]);
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_sent_does_not_use_up_the_limit() {
+        let queue = JournalEventQueue::new(JournalQueueConfig::default());
+        queue.hold_run("held");
+        for (run_id, sequence) in [("held", 1), ("held", 2), ("slow", 3), ("slow", 4)] {
+            let event = create_run_event(run_id, "output.delta", sequence);
+            queue.push(event).unwrap();
+        }
+        for (run_id, sequence) in [("a", 5), ("b", 6), ("a", 7), ("b", 8), ("c", 9)] {
+            let event = create_run_event(run_id, "output.delta", sequence);
+            queue.push(event).unwrap();
+        }
+        let retried = create_run_event("b", "output.delta", 0);
+        queue.push_front(retried).unwrap();
+
+        let sendable = |run_id: &str| run_id != "slow";
+        assert_eq!(queue.peek_sendable_run_ids(3, sendable), ["b", "a"]);
+        let allowed = HashSet::from(["a".to_string(), "b".to_string()]);
+        let sequences = |events: Vec<JournalEventMessage>| -> Vec<_> {
+            events.into_iter().map(|event| event.sequence).collect()
+        };
+        let drained = queue.drain_batch_for_runs(4, &allowed);
+        assert_eq!(sequences(drained), [0, 5, 6, 7]);
+        assert_eq!(sequences(queue.drain_all()), [1, 2, 3, 4, 8, 9]);
     }
 
     #[test]

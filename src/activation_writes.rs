@@ -13,13 +13,31 @@
 //! in at most one call at a time and at most eight calls in flight: a run's
 //! writes keep their order, and a run whose partition owner is slow holds up
 //! only the runs in its call. A write the runtime asks to retry goes again
-//! with the same bytes, and a write whose caller stopped waiting is dropped
-//! before it is sent. When the runtime doesn't
-//! serve the RPC the queue answers [`ActivationWriteReply::Unsupported`] for
-//! the rest of the worker session, and the caller records the step with the
-//! classic calls instead.
+//! with the same bytes until it settles, and a write whose caller stopped
+//! waiting is dropped before it is sent.
+//!
+//! A write that hasn't settled says nothing about the step, so it never fails
+//! the run. It goes again while the attempt holds the run: a binding calls
+//! [`ActivationWriteQueue::stop_attempt`], or drops the submit, when the lease
+//! is lost or the run is cancelled. After [`GIVE_UP_AFTER`] the queue gives the
+//! attempt up by itself. Both answer `STALE_AUTHORITY`, on which a binding ends
+//! the attempt without reporting a failure. The attempt is used up all the
+//! same: its lease runs out, and the runtime hands the run out again if it has
+//! an attempt left and fails it if it hasn't. The next attempt starts from the
+//! recorded steps. A step whose write hadn't settled may be one of them, or may
+//! run again.
+//!
+//! The events a run emitted before a step have to be recorded before it.
+//! [`crate::worker::Worker::write_step`] sends them first, under the same rule
+//! and inside the same time.
+//!
+//! When the runtime doesn't serve the RPC the queue answers
+//! [`ActivationWriteReply::Unsupported`] for the rest of the worker session,
+//! and the caller records the step with the classic calls instead.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -46,6 +64,14 @@ pub const ACTIVATION_WRITES_ENV: &str = "AGNT5_ACTIVATION_WRITES";
 /// it was assigned.
 pub const META_ACTIVATIONS_RECORDED: &str = "activations_recorded";
 pub const ACTIVATIONS_RECORDED_NONE: &str = "none";
+
+/// How long a step may take to be recorded, the run's events before it
+/// included, before the queue gives its attempt up.
+/// A lease the partition's owner can't renew runs out well before this. A
+/// lease can also keep renewing while the writes never settle, and that
+/// attempt would otherwise hold its slot for good. Longer than any leader
+/// change should last, and the same as for delivering a run's result.
+pub const GIVE_UP_AFTER: Duration = Duration::from_secs(300);
 
 /// Whether `AGNT5_ACTIVATION_WRITES=classic` turned step writes off.
 pub fn activation_writes_disabled() -> bool {
@@ -124,6 +150,33 @@ impl ActivationWriteTransport for tokio::sync::Mutex<EngineClient> {
     }
 }
 
+/// The real transport, connected by its first call. A runtime that can't be
+/// reached then is an unanswered call like any other, and the write goes again.
+struct LazyEngine {
+    endpoint: String,
+    client: tokio::sync::Mutex<Option<EngineClient>>,
+}
+
+#[async_trait]
+impl ActivationWriteTransport for LazyEngine {
+    async fn write_activations(
+        &self,
+        request: WriteActivationsRequest,
+    ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+        let caller = {
+            let mut client = self.client.lock().await;
+            if client.is_none() {
+                let connected = EngineClient::connect(&self.endpoint).await;
+                *client =
+                    Some(connected.map_err(|error| tonic::Status::unavailable(error.to_string()))?);
+            }
+            let client = client.as_mut().expect("connected above");
+            client.write_activations_caller().await?
+        };
+        caller.call(request).await
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ActivationWriteQueueConfig {
     /// The most writes one call carries.
@@ -131,17 +184,19 @@ pub(crate) struct ActivationWriteQueueConfig {
     /// The most encoded write bytes one call carries. A single write larger
     /// than this goes in a call of its own.
     pub(crate) max_bytes_per_call: usize,
-    /// How many calls a write is sent in before the queue gives up and
-    /// reports an unknown outcome.
-    pub(crate) max_attempts: u32,
+    /// How long after it was submitted an unsettled write gives the attempt up.
+    pub(crate) give_up_after: Duration,
     /// The most calls in flight at once. Each run is in at most one; a
     /// bound keeps writes batching under load instead of each going alone.
     pub(crate) max_calls_in_flight: usize,
-    /// A resend waits this long for each send the write has had, times a
-    /// random factor between 0.5 and 1.5.
+    /// A resend waits this long for each send the write has had, up to
+    /// `max_backoff`, times a random factor between 0.5 and 1.5.
     pub(crate) backoff_per_send: Duration,
-    /// How long a call may go unanswered before its writes are treated as
-    /// possibly written and sent again.
+    /// Short, so a run goes on soon after its partition is back.
+    pub(crate) max_backoff: Duration,
+    /// How long a call may go unanswered, the parts it was split into
+    /// included, before its writes are treated as possibly written and sent
+    /// again.
     pub(crate) call_timeout: Duration,
 }
 
@@ -150,9 +205,10 @@ impl Default for ActivationWriteQueueConfig {
         Self {
             max_writes_per_call: 256,
             max_bytes_per_call: 1 << 20,
-            max_attempts: 20,
+            give_up_after: GIVE_UP_AFTER,
             max_calls_in_flight: 8,
             backoff_per_send: Duration::from_millis(100),
+            max_backoff: Duration::from_millis(1_500),
             call_timeout: Duration::from_secs(30),
         }
     }
@@ -161,7 +217,30 @@ impl Default for ActivationWriteQueueConfig {
 struct Submission {
     scope: RunWriteScope,
     write: ActivationWrite,
+    sends: Arc<StdMutex<Sends>>,
     reply: oneshot::Sender<Result<ActivationWriteReply>>,
+}
+
+/// The sends of one write so far. Its caller keeps the time, and says with
+/// these what may have become of the write when it is up.
+#[derive(Debug, Default, Clone)]
+struct Sends {
+    /// Calls that are over.
+    count: u32,
+    /// It is in a call that isn't over.
+    in_call: bool,
+    /// A call may have written it: the runtime answered `RETRY`, or the call
+    /// got no answer. Its caller is told so if it has to fall back to the
+    /// classic calls.
+    maybe_written: bool,
+    /// Why the last send didn't settle it, for the error that gives it up.
+    last_cause: String,
+}
+
+fn lock_sends(sends: &StdMutex<Sends>) -> std::sync::MutexGuard<'_, Sends> {
+    sends
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The worker sessions the runtime said don't take step writes, with what it
@@ -176,11 +255,111 @@ fn writes_off_for(off: &SessionsOff, session: &str) -> Option<String> {
         .cloned()
 }
 
+/// The submits waiting for an answer, so an attempt that lost its run can stop
+/// them wherever their writes are.
+#[derive(Default)]
+struct Waiters {
+    next: AtomicU64,
+    state: StdMutex<WaitersState>,
+}
+
+#[derive(Default)]
+struct WaitersState {
+    waiting: HashMap<u64, Waiter>,
+    /// The attempts stopped last, oldest first. A binding can stop an attempt
+    /// just before one of its writes gets here, and that write must not wait.
+    stopped: VecDeque<(String, Vec<u8>)>,
+}
+
+/// Only a write already on its way when its attempt was stopped needs this, so
+/// it has to outlast a moment and not the worker.
+const STOPPED_ATTEMPTS_KEPT: usize = 1_024;
+
+struct Waiter {
+    run_id: String,
+    lease_authority: Vec<u8>,
+    stop: oneshot::Sender<()>,
+}
+
+/// Removes its waiter when the submit ends, however it ends.
+struct Waiting<'a> {
+    waiters: &'a Waiters,
+    id: u64,
+}
+
+impl Waiters {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WaitersState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The receiver resolves when the attempt is stopped, at once if it
+    /// already was.
+    fn enter(&self, scope: &RunWriteScope) -> (Waiting<'_>, oneshot::Receiver<()>) {
+        let (stop, stopped) = oneshot::channel();
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.lock();
+        let over = state.stopped.iter().any(|(run_id, lease_authority)| {
+            *run_id == scope.run_id && *lease_authority == scope.lease_authority
+        });
+        if over {
+            let _ = stop.send(());
+        } else {
+            state.waiting.insert(
+                id,
+                Waiter {
+                    run_id: scope.run_id.clone(),
+                    lease_authority: scope.lease_authority.clone(),
+                    stop,
+                },
+            );
+        }
+        (Waiting { waiters: self, id }, stopped)
+    }
+
+    fn stop(&self, run_id: &str, lease_authority: &[u8]) {
+        let mut state = self.lock();
+        let ids: Vec<u64> = state
+            .waiting
+            .iter()
+            .filter(|(_, waiter)| {
+                waiter.run_id == run_id && waiter.lease_authority == lease_authority
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for waiter in ids
+            .into_iter()
+            .filter_map(|id| state.waiting.remove(&id))
+            .collect::<Vec<_>>()
+        {
+            let _ = waiter.stop.send(());
+        }
+        // Without a lease the attempt can't be told from the run's next one.
+        let attempt = (run_id.to_string(), lease_authority.to_vec());
+        if lease_authority.is_empty() || state.stopped.contains(&attempt) {
+            return;
+        }
+        if state.stopped.len() >= STOPPED_ATTEMPTS_KEPT {
+            state.stopped.pop_front();
+        }
+        state.stopped.push_back(attempt);
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.waiters.lock().waiting.remove(&self.id);
+    }
+}
+
 /// The shared write queue. Cheap to clone; clones feed the same driver.
 #[derive(Clone)]
 pub struct ActivationWriteQueue {
     sender: mpsc::UnboundedSender<Submission>,
     off: SessionsOff,
+    waiters: Arc<Waiters>,
+    config: ActivationWriteQueueConfig,
     /// How many times the driver went round its loop, so a test can tell a
     /// driver that waits from one that spins.
     #[cfg(test)]
@@ -191,6 +370,16 @@ impl ActivationWriteQueue {
     /// Start a queue whose driver runs on the current Tokio runtime.
     pub fn new(transport: Arc<dyn ActivationWriteTransport>) -> Self {
         Self::with_config(transport, ActivationWriteQueueConfig::default())
+    }
+
+    /// [`new`](Self::new) for the engine at `endpoint`, which the first write
+    /// connects to. Connecting follows the write's rule, so a step finished
+    /// while the runtime is away waits for it.
+    pub fn for_engine(endpoint: impl Into<String>) -> Self {
+        Self::new(Arc::new(LazyEngine {
+            endpoint: endpoint.into(),
+            client: Default::default(),
+        }))
     }
 
     pub(crate) fn with_config(
@@ -204,7 +393,7 @@ impl ActivationWriteQueue {
         tokio::spawn(
             Driver {
                 transport,
-                config,
+                config: config.clone(),
                 receiver: Some(receiver),
                 off: off.clone(),
                 runs: Vec::new(),
@@ -217,6 +406,8 @@ impl ActivationWriteQueue {
         Self {
             sender,
             off,
+            waiters: Arc::default(),
+            config,
             #[cfg(test)]
             turns,
         }
@@ -229,13 +420,46 @@ impl ActivationWriteQueue {
         writes_off_for(&self.off, worker_session_id).is_some()
     }
 
+    /// Stop the writes of an attempt that no longer holds its run: its lease
+    /// was lost, the run was cancelled, or the worker is shutting down. Their
+    /// submits answer `STALE_AUTHORITY` at once and they don't go again, and so
+    /// does one that gets here later. A write already in a call may still be
+    /// recorded.
+    ///
+    /// A binding that can drop a waiting [`submit`](Self::submit) needn't call
+    /// this.
+    pub fn stop_attempt(&self, run_id: &str, lease_authority: &[u8]) {
+        self.waiters.stop(run_id, lease_authority);
+    }
+
     /// Queue one write and wait for its result. A run's writes are sent in
     /// the order they are submitted.
+    ///
+    /// A write that hasn't settled goes again for as long as the attempt holds
+    /// the run, up to [`GIVE_UP_AFTER`] from this call. `STALE_AUTHORITY` means this attempt
+    /// is over: end it without recording a failure.
     pub async fn submit(
         &self,
         scope: RunWriteScope,
         write: ActivationWrite,
     ) -> Result<ActivationWriteReply> {
+        self.submit_after(scope, write, || async { Ok(()) }).await
+    }
+
+    /// [`submit`](Self::submit) after `flush` recorded what has to be in the
+    /// run's journal before the step. A flush that failed for the moment is
+    /// called again under the write's rule. Its time counts towards the write's,
+    /// however many calls it took. Any other error of it is returned.
+    pub(crate) async fn submit_after<Flush, Flushed>(
+        &self,
+        scope: RunWriteScope,
+        write: ActivationWrite,
+        flush: Flush,
+    ) -> Result<ActivationWriteReply>
+    where
+        Flush: FnMut() -> Flushed,
+        Flushed: Future<Output = Result<()>>,
+    {
         if let Some(message) = writes_off_for(&self.off, &scope.worker_session_id) {
             return Ok(ActivationWriteReply::Unsupported {
                 message,
@@ -245,82 +469,175 @@ impl ActivationWriteQueue {
         let run_id = scope.run_id.clone();
         let step = stable_key(&write).to_string();
         let attempt = write.attempt;
+        let stopped_waiting = |maybe_written: bool| {
+            attempt_over(
+                format!(
+                    "this worker no longer holds run `{run_id}`, so step `{step}` stopped \
+                     waiting to be recorded; it may have been written: {}",
+                    if maybe_written { "yes" } else { "no" },
+                ),
+                attempt,
+            )
+        };
+        let (_waiting, mut stopped) = self.waiters.enter(&scope);
+        let started = Instant::now();
+        tokio::select! {
+            biased;
+            Ok(()) = &mut stopped => return Err(stopped_waiting(false)),
+            flushed = flush_first(&self.config, started, &run_id, &step, attempt, flush) => flushed?,
+        }
         let (reply, answer) = oneshot::channel();
+        let sends = Arc::new(StdMutex::new(Sends::default()));
         // Not taken: nothing was sent. Taken and then dropped unanswered: the
         // driver stopped, possibly after a call carried the write.
         self.sender
             .send(Submission {
                 scope,
                 write,
+                sends: sends.clone(),
                 reply,
             })
             .map_err(|_| closed(&run_id, &step, attempt, false))?;
-        answer
-            .await
-            .map_err(|_| closed(&run_id, &step, attempt, true))?
+        // Returning drops `answer`, and the driver drops a write nobody waits
+        // for instead of sending it again. A call that carries it goes on: it
+        // has other runs' writes too, and may still record this one.
+        tokio::select! {
+            biased;
+            answer = answer => answer.map_err(|_| closed(&run_id, &step, attempt, true))?,
+            Ok(()) = stopped => Err(stopped_waiting(true)),
+            _ = tokio::time::sleep_until(started + self.config.give_up_after) => {
+                let sends = lock_sends(&sends).clone();
+                Err(gave_up(&run_id, &step, attempt, &sends, self.config.give_up_after))
+            }
+        }
     }
 }
 
-/// A write the queue gave up on: it may or may not have been written.
-fn unknown_outcome(scope: &RunWriteScope, pending: &Pending) -> SdkError {
-    let stable_key = pending
-        .write
-        .begin
-        .as_ref()
-        .map(|begin| begin.stable_key.as_str())
-        .unwrap_or_default();
-    let message = format!(
-        "WriteActivations did not settle step `{stable_key}` of run `{}` after {} attempts \
-         (last cause: {}); it may have been written: {}",
-        scope.run_id,
-        pending.sent,
-        if pending.last_cause.is_empty() {
-            "none"
-        } else {
-            &pending.last_cause
-        },
-        if pending.maybe_written { "yes" } else { "no" },
-    );
+/// Call `flush` until it succeeds, or the time of its write, which started at
+/// `started`, is up.
+async fn flush_first<Flush, Flushed>(
+    config: &ActivationWriteQueueConfig,
+    started: Instant,
+    run_id: &str,
+    step: &str,
+    attempt: u32,
+    mut flush: Flush,
+) -> Result<()>
+where
+    Flush: FnMut() -> Flushed,
+    Flushed: Future<Output = Result<()>>,
+{
+    let give_up_at = started + config.give_up_after;
+    let mut calls = 0;
+    let mut last_cause = "no answer".to_string();
+    loop {
+        match tokio::time::timeout_at(give_up_at, flush()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) if crate::worker::journal_append_error_is_retryable(&error) => {
+                last_cause = error.to_string();
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {}
+        }
+        calls += 1;
+        let again_at = Instant::now() + resend_wait(config, calls);
+        if again_at >= give_up_at {
+            warn!(
+                run_id,
+                stable_key = step,
+                calls,
+                last_cause,
+                "the events before a step were never recorded; this attempt ends without reporting a failure"
+            );
+            return Err(attempt_over(
+                format!(
+                    "the events run `{run_id}` emitted before step `{step}` could not be \
+                     recorded within {} s (last cause: {last_cause}), so this attempt ends; \
+                     the step may have been written: no",
+                    config.give_up_after.as_secs(),
+                ),
+                attempt,
+            ));
+        }
+        tokio::time::sleep_until(again_at).await;
+    }
+}
+
+/// The attempt can't go on, and that says nothing about the run:
+/// `STALE_AUTHORITY` is what every binding already ends an attempt on without
+/// reporting a failure.
+fn attempt_over(message: String, attempt: u32) -> SdkError {
     SdkError::Activation {
         message,
-        code: ErrorCode::UnknownOutcome,
-        activation_id: None,
-        attempt: Some(pending.write.attempt).filter(|attempt| *attempt > 0),
-    }
-}
-
-/// The queue's driver stopped before it settled a write.
-fn closed(run_id: &str, stable_key: &str, attempt: u32, maybe_written: bool) -> SdkError {
-    SdkError::Activation {
-        message: format!(
-            "the activation write queue stopped before it settled step `{stable_key}` of run \
-             `{run_id}`; it may have been written: {}",
-            if maybe_written { "yes" } else { "no" },
-        ),
-        code: ErrorCode::UnknownOutcome,
+        code: ErrorCode::StaleAuthority,
         activation_id: None,
         attempt: Some(attempt).filter(|attempt| *attempt > 0),
     }
 }
 
+/// A write that didn't settle in time: it may or may not have been written.
+fn gave_up(run_id: &str, step: &str, attempt: u32, sends: &Sends, after: Duration) -> SdkError {
+    let count = sends.count + u32::from(sends.in_call);
+    let last_cause = match sends.last_cause.as_str() {
+        "" if sends.in_call => "no answer yet",
+        "" => "none",
+        cause => cause,
+    };
+    let maybe_written = if sends.maybe_written || sends.in_call {
+        "yes"
+    } else {
+        "no"
+    };
+    warn!(
+        run_id,
+        stable_key = step,
+        sends = count,
+        last_cause,
+        maybe_written,
+        "a step write never settled; this attempt ends without reporting a failure"
+    );
+    attempt_over(
+        format!(
+            "WriteActivations did not settle step `{step}` of run `{run_id}` within {} s and \
+             {count} sends (last cause: {last_cause}), so this attempt ends; \
+             it may have been written: {maybe_written}",
+            after.as_secs(),
+        ),
+        attempt,
+    )
+}
+
+/// The queue's driver stopped before it settled a write, as when the worker
+/// shuts down.
+fn closed(run_id: &str, stable_key: &str, attempt: u32, maybe_written: bool) -> SdkError {
+    attempt_over(
+        format!(
+            "the activation write queue stopped before it settled step `{stable_key}` of run \
+             `{run_id}`; it may have been written: {}",
+            if maybe_written { "yes" } else { "no" },
+        ),
+        attempt,
+    )
+}
+
 struct Pending {
     write: ActivationWrite,
     reply: oneshot::Sender<Result<ActivationWriteReply>>,
-    /// Calls this write has been in.
-    sent: u32,
-    /// A call may have written it: the runtime answered `RETRY`, or the call
-    /// got no answer. Its caller is told so if it has to fall back to the
-    /// classic calls.
-    maybe_written: bool,
-    /// Why the last send didn't settle it, for an unknown-outcome error.
-    last_cause: String,
+    sends: Arc<StdMutex<Sends>>,
 }
 
 impl Pending {
+    fn may_have_been_written(&self, cause: String) {
+        let mut sends = lock_sends(&self.sends);
+        sends.maybe_written = true;
+        sends.last_cause = cause;
+    }
+
     fn unsupported(self, message: &str) {
+        let maybe_written = lock_sends(&self.sends).maybe_written;
         let _ = self.reply.send(Ok(ActivationWriteReply::Unsupported {
             message: message.to_string(),
-            maybe_written: self.maybe_written,
+            maybe_written,
         }));
     }
 }
@@ -353,8 +670,9 @@ enum Answer {
     Unimplemented(String),
     /// The runtime refused the call.
     Failed(tonic::Status),
-    /// Not sent: a call split in two found an earlier write of the run
-    /// unsettled, so the run's later writes wait, as `NOT_ATTEMPTED` ones do.
+    /// Not sent: a call split in two ran out of time, or found an earlier
+    /// write of the run unsettled, so the run's later writes wait, as
+    /// `NOT_ATTEMPTED` ones do.
     NotSent,
 }
 
@@ -450,9 +768,7 @@ impl Driver {
         let pending = Pending {
             write: submission.write,
             reply: submission.reply,
-            sent: 0,
-            maybe_written: false,
-            last_cause: String::new(),
+            sends: submission.sends,
         };
         match self
             .runs
@@ -498,6 +814,7 @@ impl Driver {
                     }
                     count += 1;
                     bytes += size;
+                    lock_sends(&next.sends).in_call = true;
                     writes.extend(run.writes.pop_front());
                 }
                 if writes.is_empty() {
@@ -534,9 +851,11 @@ impl Driver {
     fn finish(&mut self, (runs, answers): CallDone) {
         for (run, answers) in runs.into_iter().zip(answers) {
             let mut again = VecDeque::new();
-            for (mut pending, answer) in run.writes.into_iter().zip(answers) {
-                if !matches!(answer, Answer::NotSent) {
-                    pending.sent += 1;
+            for (pending, answer) in run.writes.into_iter().zip(answers) {
+                {
+                    let mut sends = lock_sends(&pending.sends);
+                    sends.in_call = false;
+                    sends.count += u32::from(!matches!(answer, Answer::NotSent));
                 }
                 match answer {
                     Answer::Result(result) => {
@@ -577,15 +896,13 @@ impl Driver {
                             // write goes again, unchanged and in order, and may
                             // already be written.
                             _ => {
-                                pending.maybe_written = true;
-                                pending.last_cause = format!("RETRY: {}", result.message);
+                                pending.may_have_been_written(format!("RETRY: {}", result.message));
                                 again.push_back(pending);
                             }
                         }
                     }
                     Answer::Lost(cause) => {
-                        pending.maybe_written = true;
-                        pending.last_cause = cause;
+                        pending.may_have_been_written(cause);
                         again.push_back(pending);
                     }
                     Answer::NotSent => again.push_back(pending),
@@ -628,21 +945,15 @@ impl Driver {
             }
             return;
         }
-        let mut keep = VecDeque::new();
-        for pending in again {
-            if pending.sent >= self.config.max_attempts {
-                let error = unknown_outcome(&scope, &pending);
-                let _ = pending.reply.send(Err(error));
-            } else {
-                keep.push_back(pending);
-            }
-        }
-        if keep.is_empty() {
+        let sent = again
+            .iter()
+            .map(|pending| lock_sends(&pending.sends).count)
+            .max();
+        let Some(sent) = sent else {
             return;
-        }
-        let sent = keep.iter().map(|pending| pending.sent).max().unwrap_or(1);
-        run.not_before = Some(Instant::now() + resend_wait(self.config.backoff_per_send, sent));
-        for pending in keep.into_iter().rev() {
+        };
+        run.not_before = Some(Instant::now() + resend_wait(&self.config, sent));
+        for pending in again.into_iter().rev() {
             run.writes.push_front(pending);
         }
     }
@@ -682,11 +993,13 @@ impl Driver {
 }
 
 /// How long a run waits before its unsettled writes go again: the wait per
-/// send, times the sends so far, times a random factor between 0.5 and 1.5,
-/// so runs that failed together don't come back together.
-fn resend_wait(per_send: Duration, sent: u32) -> Duration {
-    per_send
+/// send, times the sends so far, up to the longest wait, times a random factor
+/// between 0.5 and 1.5, so runs that failed together don't come back together.
+fn resend_wait(config: &ActivationWriteQueueConfig, sent: u32) -> Duration {
+    config
+        .backoff_per_send
         .saturating_mul(sent.max(1))
+        .min(config.max_backoff)
         .mul_f64(rand::rng().random_range(0.5..=1.5))
 }
 
@@ -716,7 +1029,8 @@ async fn perform_call(
             )
         })
         .collect();
-    let answers = call_answers(transport, timeout, session, writes).await;
+    let until = Instant::now() + timeout;
+    let answers = call_answers(transport, until, session, writes).await;
     (runs, answers)
 }
 
@@ -725,14 +1039,22 @@ async fn perform_call(
 /// A call of more than one write that the runtime or the transport finds
 /// too large (`OUT_OF_RANGE` or `RESOURCE_EXHAUSTED`) wrote nothing: it is
 /// split in half and the halves go one after the other, so a run cut in two
-/// still reaches the runtime in order.
+/// still reaches the runtime in order. The parts share the call's time, so a
+/// run in the last one doesn't wait out every part before it. Those left when
+/// it is up go in the next call.
 fn call_answers(
     transport: Arc<dyn ActivationWriteTransport>,
-    timeout: Duration,
+    until: Instant,
     session: String,
     runs: Vec<(RunWriteScope, Vec<ActivationWrite>)>,
 ) -> BoxFuture<'static, Vec<Vec<Answer>>> {
     Box::pin(async move {
+        if Instant::now() >= until {
+            return runs
+                .iter()
+                .map(|(_, writes)| vec![Answer::NotSent; writes.len()])
+                .collect();
+        }
         let total: usize = runs.iter().map(|(_, writes)| writes.len()).sum();
         let request = WriteActivationsRequest {
             worker_session_id: session.clone(),
@@ -752,11 +1074,8 @@ fn call_answers(
                 .map(|(_, writes)| vec![answer.clone(); writes.len()])
                 .collect()
         };
-        match tokio::time::timeout(timeout, transport.write_activations(request)).await {
-            Err(_) => every(Answer::Lost(format!(
-                "no answer within {} ms",
-                timeout.as_millis()
-            ))),
+        match tokio::time::timeout_at(until, transport.write_activations(request)).await {
+            Err(_) => every(Answer::Lost("no answer in time".into())),
             Ok(Ok(response)) => answers_from(&runs, response),
             Ok(Err(status))
                 if total > 1
@@ -765,7 +1084,7 @@ fn call_answers(
                         tonic::Code::OutOfRange | tonic::Code::ResourceExhausted
                     ) =>
             {
-                split_call(transport, timeout, session, runs, total).await
+                split_call(transport, until, session, runs, total).await
             }
             // A single write too large can't be split; it comes back as an
             // error and isn't sent again.
@@ -784,7 +1103,8 @@ fn call_answers(
             // client's other activation calls treat it.
             Ok(Err(status))
                 if status.details().is_empty()
-                    && crate::client::is_retryable_engine_status(&status) =>
+                    && (crate::client::is_retryable_engine_status(&status)
+                        || crate::client::lease_record_is_settling(&status)) =>
             {
                 every(Answer::Lost(status.to_string()))
             }
@@ -823,7 +1143,7 @@ fn answers_from(
 
 async fn split_call(
     transport: Arc<dyn ActivationWriteTransport>,
-    timeout: Duration,
+    until: Instant,
     session: String,
     runs: Vec<(RunWriteScope, Vec<ActivationWrite>)>,
     total: usize,
@@ -844,7 +1164,7 @@ async fn split_call(
         }
     }
     let mut answers: Vec<Vec<Answer>> = Vec::new();
-    let first_answers = call_answers(transport.clone(), timeout, session.clone(), first.1).await;
+    let first_answers = call_answers(transport.clone(), until, session.clone(), first.1).await;
     for (index, part) in first.0.into_iter().zip(first_answers) {
         extend_answers(&mut answers, index, part);
     }
@@ -864,7 +1184,7 @@ async fn split_call(
         }
     }
     if !sent.1.is_empty() {
-        let second_answers = call_answers(transport, timeout, session, sent.1).await;
+        let second_answers = call_answers(transport, until, session, sent.1).await;
         for (index, part) in sent.0.into_iter().zip(second_answers) {
             extend_answers(&mut answers, index, part);
         }
@@ -1587,7 +1907,6 @@ mod tests {
             transport.clone(),
             ActivationWriteQueueConfig {
                 max_writes_per_call: 1,
-                max_attempts: 3,
                 ..Default::default()
             },
         );
@@ -1735,34 +2054,457 @@ mod tests {
         assert_eq!(transport.calls().len(), 1, "not retried");
     }
 
+    /// Choosing a new partition leader takes longer than any fixed number of
+    /// sends should have to cover, so a write goes again until it settles,
+    /// and soon enough that the run goes on shortly after the leader is back.
     #[tokio::test(start_paused = true)]
-    async fn a_write_that_never_settles_reports_an_unknown_outcome() {
+    async fn a_write_goes_again_until_the_partition_is_back() {
+        let started = Instant::now();
+        let back = Duration::from_secs(60);
+        let transport = FakeTransport::new(move |call, request| {
+            if started.elapsed() >= back {
+                Ok(written(request))
+            } else if call % 2 == 0 {
+                Ok(answer_all(request, |_, _| ActivationWriteOutcome::Retry))
+            } else {
+                Err(tonic::Status::unavailable("tcp connect error"))
+            }
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let reply = queue.submit(scope("run-a"), step("a/1")).await.unwrap();
+        assert_eq!(outcome_of(&reply), ActivationWriteOutcome::Written);
+        assert!(
+            started.elapsed() <= back + Duration::from_millis(2_500),
+            "settled {:?} after the partition was back",
+            started.elapsed() - back
+        );
+        let calls = transport.calls();
+        assert!(calls.len() > 20, "only {} sends", calls.len());
+        assert!(calls.iter().all(|call| *call == calls[0]), "same bytes");
+    }
+
+    /// The run's latest lease renewal still waits for its replicas.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_goes_again_while_the_lease_record_settles() {
+        const SETTLING: &str =
+            "storage error: lease authority has an uncommitted journal transition";
+        let transport = FakeTransport::new(|call, request| match call {
+            0 => Err(tonic::Status::internal(SETTLING)),
+            _ => Ok(written(request)),
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let reply = queue.submit(scope("run-a"), step("a/1")).await.unwrap();
+        assert_eq!(outcome_of(&reply), ActivationWriteOutcome::Written);
+        assert_eq!(transport.calls().len(), 2);
+
+        for other in ["storage error: disk full", ""] {
+            let transport = FakeTransport::new(move |_, _| Err(tonic::Status::internal(other)));
+            let queue = ActivationWriteQueue::new(transport.clone());
+            queue
+                .submit(scope("run-a"), step("a/1"))
+                .await
+                .expect_err("every other internal error is final");
+            assert_eq!(transport.calls().len(), 1, "{other:?} was sent again");
+        }
+    }
+
+    /// A write that never settles ends the attempt, not the run: the error is
+    /// the one that says another attempt goes on with the run.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_never_settles_gives_the_attempt_up_after_a_time_limit() {
+        let started = Instant::now();
         let transport = FakeTransport::new(|_, request| {
             Ok(answer_all(request, |_, _| ActivationWriteOutcome::Retry))
         });
-        let queue = ActivationWriteQueue::with_config(
-            transport.clone(),
-            ActivationWriteQueueConfig {
-                max_attempts: 3,
-                ..Default::default()
-            },
-        );
+        let queue = ActivationWriteQueue::new(transport.clone());
         let error = queue
             .submit(scope("run-a"), step("a/1"))
             .await
-            .expect_err("gives up after its attempts");
-        assert_eq!(error.code(), ErrorCode::UnknownOutcome);
-        assert_eq!(transport.calls().len(), 3);
+            .expect_err("gives up after its time limit");
+        assert_eq!(error.code(), ErrorCode::StaleAuthority);
+        let took = started.elapsed();
+        assert!(
+            took >= GIVE_UP_AFTER && took < GIVE_UP_AFTER + Duration::from_secs(3),
+            "gave up after {took:?}"
+        );
         let message = error.to_string();
         for part in [
             "run-a",
             "`a/1`",
-            "after 3 attempts",
             "last cause: RETRY",
             "may have been written: yes",
         ] {
             assert!(message.contains(part), "{part:?} missing from {message:?}");
         }
+    }
+
+    /// An attempt that lost its run stops sending at once. The run's next
+    /// attempt, and other runs, keep going.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_attempt_sends_nothing_more() {
+        let transport = FakeTransport::new(|call, request| {
+            Ok(answer_all(request, |_, _| {
+                if call < 4 {
+                    ActivationWriteOutcome::Retry
+                } else {
+                    ActivationWriteOutcome::Written
+                }
+            }))
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let lost = scope("run-a");
+        let next = RunWriteScope {
+            lease_authority: b"lease-2".to_vec(),
+            ..lost.clone()
+        };
+        let submit = |scope: RunWriteScope, key: &'static str| {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.submit(scope, step(key)).await })
+        };
+        let first = submit(lost.clone(), "a/1");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let second = submit(next.clone(), "a/1");
+        let other = submit(scope("run-b"), "b/1");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        queue.stop_attempt("run-a", &lost.lease_authority);
+        let error = first.await.unwrap().expect_err("the attempt is over");
+        assert_eq!(error.code(), ErrorCode::StaleAuthority);
+        let sent = transport.calls().len();
+        for reply in [second, other] {
+            assert_eq!(
+                outcome_of(&reply.await.unwrap().unwrap()),
+                ActivationWriteOutcome::Written
+            );
+        }
+        assert!(
+            transport.calls()[sent..]
+                .iter()
+                .flat_map(|call| &call.runs)
+                .all(|run| run.run_id != lost.run_id || run.lease_authority == next.lease_authority),
+            "the stopped attempt's write went again"
+        );
+    }
+
+    /// Stopped while its write is in a call: the caller is told at once, and
+    /// whatever the call answers, the write doesn't go again.
+    fn connection_lost() -> SdkError {
+        crate::client::engine_append_status_error(
+            "Engine AppendBatch",
+            tonic::Status::unavailable("no healthy upstream"),
+        )
+    }
+
+    fn is_over(error: &SdkError) -> bool {
+        matches!(
+            error,
+            SdkError::Activation {
+                code: ErrorCode::StaleAuthority,
+                ..
+            }
+        )
+    }
+
+    #[tokio::test]
+    async fn a_write_that_gets_here_after_its_attempt_stopped_is_not_sent() {
+        let transport = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        queue.stop_attempt("run-a", b"lease-1");
+
+        let error = queue.submit(scope("run-a"), step("a")).await.unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(transport.calls().is_empty());
+
+        let next = RunWriteScope {
+            lease_authority: b"lease-2".to_vec(),
+            ..scope("run-a")
+        };
+        queue.submit(next, step("a")).await.unwrap();
+        queue.submit(scope("run-b"), step("a")).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_goes_again_until_it_succeeds_and_then_the_step_is_sent() {
+        let transport = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let started = Instant::now();
+        let flushes = AtomicU64::new(0);
+        queue
+            .submit_after(scope("run-a"), step("a"), || {
+                flushes.fetch_add(1, Ordering::Relaxed);
+                assert!(transport.calls().is_empty(), "the events go first");
+                async {
+                    if started.elapsed() < Duration::from_secs(60) {
+                        return Err(connection_lost());
+                    }
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert!(flushes.load(Ordering::Relaxed) > 20);
+        assert_eq!(transport.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_and_its_write_share_one_limit() {
+        let transport = FakeTransport::new(|_, _| Err(tonic::Status::unavailable("away")));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let started = Instant::now();
+        let error = queue
+            .submit_after(scope("run-a"), step("a"), || async {
+                if started.elapsed() < Duration::from_secs(200) {
+                    return Err(connection_lost());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(!transport.calls().is_empty());
+        let took = started.elapsed();
+        assert!(
+            took >= GIVE_UP_AFTER && took < GIVE_UP_AFTER + Duration::from_secs(5),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_flush_that_succeeds_at_once_counts_towards_the_limit() {
+        let transport = FakeTransport::new(|_, _| Err(tonic::Status::unavailable("away")));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let started = Instant::now();
+        let error = queue
+            .submit_after(scope("run-a"), step("a"), || async {
+                tokio::time::sleep(Duration::from_secs(200)).await;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(transport.calls().len() > 1, "the step is sent again");
+        let took = started.elapsed();
+        assert!(
+            took >= GIVE_UP_AFTER && took < GIVE_UP_AFTER + Duration::from_secs(5),
+            "{took:?}"
+        );
+    }
+
+    /// Answers after `takes`, with an error for a call of more than one write if
+    /// `splits`.
+    struct SlowRuntime {
+        inner: Arc<FakeTransport>,
+        takes: Duration,
+        splits: bool,
+    }
+
+    #[async_trait]
+    impl ActivationWriteTransport for SlowRuntime {
+        async fn write_activations(
+            &self,
+            request: WriteActivationsRequest,
+        ) -> std::result::Result<WriteActivationsResponse, tonic::Status> {
+            let writes: usize = request.runs.iter().map(|run| run.writes.len()).sum();
+            let answer = self.inner.write_activations(request).await;
+            if self.splits && writes > 1 {
+                return Err(tonic::Status::out_of_range("too large"));
+            }
+            tokio::time::sleep(self.takes).await;
+            answer
+        }
+    }
+
+    fn slow_runtime(takes: u64, splits: bool) -> (Arc<FakeTransport>, ActivationWriteQueue) {
+        let inner = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(Arc::new(SlowRuntime {
+            inner: inner.clone(),
+            takes: Duration::from_secs(takes),
+            splits,
+        }));
+        (inner, queue)
+    }
+
+    async fn submit_after_events_that_took(
+        queue: &ActivationWriteQueue,
+        run_id: &str,
+        seconds: u64,
+    ) -> (Result<ActivationWriteReply>, Duration) {
+        let started = Instant::now();
+        let reply = queue
+            .submit_after(scope(run_id), step("a"), || async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                Ok(())
+            })
+            .await;
+        (reply, started.elapsed())
+    }
+
+    /// The call may still record the step, so the attempt only ends: it says
+    /// neither that the step failed nor that it wasn't written. Another run in
+    /// the same call gets its answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_limit_holds_while_a_call_is_on_its_way() {
+        let (inner, queue) = slow_runtime(20, false);
+        let other = async {
+            tokio::time::sleep(Duration::from_secs(299)).await;
+            queue.submit(scope("run-b"), step("b")).await
+        };
+        let ((reply, took), other) =
+            tokio::join!(submit_after_events_that_took(&queue, "run-a", 299), other);
+        let error = reply.unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(
+            error.to_string().contains("may have been written: yes"),
+            "{error}"
+        );
+        assert_eq!(took, GIVE_UP_AFTER);
+        assert_eq!(outcome_of(&other.unwrap()), ActivationWriteOutcome::Written);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let calls = inner.calls();
+        let of_run_a = calls
+            .iter()
+            .flat_map(|call| &call.runs)
+            .filter(|run| run.run_id == "run-a");
+        assert_eq!(of_run_a.count(), 1, "the step was sent again");
+    }
+
+    /// Eight runs fill the calls, and the ninth's step waits for one of them.
+    #[tokio::test(start_paused = true)]
+    async fn the_limit_holds_while_a_write_waits_for_a_call() {
+        let (inner, queue) = slow_runtime(25, false);
+        for run in 0..8 {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(298_000 + run)).await;
+                queue.submit(scope(&format!("busy-{run}")), step("b")).await
+            });
+        }
+        let (reply, took) = submit_after_events_that_took(&queue, "run-a", 299).await;
+        let error = reply.unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(
+            error.to_string().contains("may have been written: no"),
+            "{error}"
+        );
+        assert_eq!(took, GIVE_UP_AFTER);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let calls = inner.calls();
+        assert_eq!(calls.len(), 8);
+        assert!(calls
+            .iter()
+            .all(|call| call.runs.iter().all(|run| run.run_id != "run-a")));
+    }
+
+    /// The parts of a call that was too large go one after the other.
+    #[tokio::test(start_paused = true)]
+    async fn the_parts_of_a_split_call_share_its_time() {
+        let (inner, queue) = slow_runtime(20, true);
+        let started = Instant::now();
+        let steps = ["a", "b", "c", "d"].map(|run| {
+            let queue = queue.clone();
+            async move {
+                let reply = queue.submit(scope(run), step("s")).await.unwrap();
+                assert_eq!(outcome_of(&reply), ActivationWriteOutcome::Written);
+                started.elapsed().as_secs()
+            }
+        });
+        // The first part takes 20 seconds and the second is cut off at 30. The
+        // others aren't sent by then, and each goes on its own right after.
+        let took = futures::future::join_all(steps).await;
+        assert_eq!(took, [30, 50, 50, 50]);
+        assert_eq!(inner.calls()[0].runs.len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_that_never_succeeds_or_never_answers_ends_the_attempt() {
+        for hangs in [false, true] {
+            let transport = FakeTransport::new(|_, request| Ok(written(request)));
+            let queue = ActivationWriteQueue::new(transport.clone());
+            let started = Instant::now();
+            let error = queue
+                .submit_after(scope("run-a"), step("a"), || async move {
+                    if hangs {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(connection_lost())
+                })
+                .await
+                .unwrap_err();
+            assert!(is_over(&error), "{error}");
+            assert!(error.to_string().contains("step `a`"), "{error}");
+            assert!(started.elapsed() <= GIVE_UP_AFTER);
+            assert!(transport.calls().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_an_attempt_stops_its_flush() {
+        let transport = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let waiting = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                queue
+                    .submit_after(scope("run-a"), step("a"), std::future::pending)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        queue.stop_attempt("run-a", b"lease-1");
+        let error = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the flush stops at once")
+            .unwrap()
+            .unwrap_err();
+        assert!(is_over(&error), "{error}");
+        assert!(error.to_string().contains("may have been written: no"));
+        assert!(transport.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flush_the_runtime_refused_is_not_called_again() {
+        let transport = FakeTransport::new(|_, request| Ok(written(request)));
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let flushes = AtomicU64::new(0);
+        let error = queue
+            .submit_after(scope("run-a"), step("a"), || {
+                flushes.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Err(crate::client::engine_append_status_error(
+                        "Engine AppendBatch",
+                        tonic::Status::invalid_argument("bad event"),
+                    ))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SdkError::Rejected { .. }), "{error}");
+        assert_eq!(flushes.load(Ordering::Relaxed), 1);
+        assert!(transport.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_stopped_during_a_call_does_not_wait_for_its_answer() {
+        let inner = FakeTransport::new(|_, request| {
+            Ok(answer_all(request, |_, _| ActivationWriteOutcome::Retry))
+        });
+        let transport = Arc::new(GatedTransport {
+            inner: inner.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let queue = ActivationWriteQueue::new(transport.clone());
+        let waiting = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.submit(scope("run-a"), step("a/1")).await }
+        });
+        transport.entered.notified().await;
+        queue.stop_attempt("run-a", &scope("run-a").lease_authority);
+        let error = waiting.await.unwrap().expect_err("the attempt is over");
+        assert_eq!(error.code(), ErrorCode::StaleAuthority);
+        assert!(error.to_string().contains("may have been written: yes"));
+        transport.release.notify_one();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(inner.calls().len(), 1, "not sent again");
     }
 
     #[test]
@@ -1867,11 +2609,11 @@ mod tests {
     }
 
     #[test]
-    fn a_resend_waits_between_half_and_one_and_a_half_times_its_sends() {
-        let per_send = Duration::from_millis(100);
-        for sent in [0, 1, 3] {
-            let base = per_send * sent.max(1);
-            let waits: Vec<Duration> = (0..2000).map(|_| resend_wait(per_send, sent)).collect();
+    fn a_resend_waits_between_half_and_one_and_a_half_times_its_capped_sends() {
+        let config = ActivationWriteQueueConfig::default();
+        for (sent, base) in [(0, 100), (1, 100), (3, 300), (15, 1_500), (500, 1_500)] {
+            let base = Duration::from_millis(base);
+            let waits: Vec<Duration> = (0..2000).map(|_| resend_wait(&config, sent)).collect();
             let (low, high) = (base / 2, base * 3 / 2);
             assert!(
                 waits.iter().all(|wait| *wait >= low && *wait <= high),
@@ -1991,7 +2733,7 @@ mod tests {
             .submit(scope("run-a"), step("a/1"))
             .await
             .expect_err("the driver stopped");
-        assert_eq!(error.code(), ErrorCode::UnknownOutcome);
+        assert_eq!(error.code(), ErrorCode::StaleAuthority);
         let message = error.to_string();
         for part in ["run-a", "`a/1`", "may have been written: yes"] {
             assert!(message.contains(part), "{part:?} missing from {message:?}");
@@ -2001,7 +2743,7 @@ mod tests {
             .submit(scope("run-b"), step("b/1"))
             .await
             .expect_err("the driver is gone");
-        assert_eq!(error.code(), ErrorCode::UnknownOutcome);
+        assert_eq!(error.code(), ErrorCode::StaleAuthority);
         let message = error.to_string();
         for part in ["run-b", "`b/1`", "may have been written: no"] {
             assert!(message.contains(part), "{part:?} missing from {message:?}");

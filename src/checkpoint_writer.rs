@@ -1,4 +1,5 @@
 //! One ordered writer per run, shared by flush barriers and acknowledged writes.
+use super::live_sends::LiveSends;
 use super::{JournalQueueConfig, Result, SdkError, Worker};
 use prost::Message;
 use std::collections::{HashMap, VecDeque};
@@ -147,6 +148,8 @@ pub(super) struct RunFlushGuard {
 pub(super) struct RunFlushLocks {
     runs: Arc<Mutex<HashMap<String, Weak<RunQueue>>>>,
     capacity: Arc<Semaphore>,
+    /// What the holder of a run's barrier settles before it sends anything.
+    pub live: LiveSends,
 }
 
 impl Default for RunFlushLocks {
@@ -156,6 +159,7 @@ impl Default for RunFlushLocks {
             capacity: Arc::new(Semaphore::new(
                 JournalQueueConfig::from_env().max_size.max(1),
             )),
+            live: LiveSends::default(),
         }
     }
 }
@@ -166,6 +170,7 @@ impl RunFlushLocks {
         Self {
             runs: Default::default(),
             capacity: Arc::new(Semaphore::new(capacity)),
+            live: LiveSends::default(),
         }
     }
 
@@ -202,6 +207,22 @@ impl RunFlushLocks {
             guards.push(self.lock_run(&run_id).await);
         }
         guards
+    }
+
+    /// The barriers of the runs in `run_ids` that are free until `until`.
+    pub async fn lock_free_runs(
+        &self,
+        run_ids: Vec<String>,
+        until: tokio::time::Instant,
+    ) -> HashMap<String, RunFlushGuard> {
+        futures::future::join_all(run_ids.into_iter().map(|run_id| async move {
+            let guard = tokio::time::timeout_at(until, self.lock_run(&run_id)).await;
+            guard.ok().map(|guard| (run_id, guard))
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     pub async fn checkpoint(&self, worker: &Worker, write: CheckpointWrite) -> Result<()> {
