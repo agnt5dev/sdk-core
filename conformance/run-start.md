@@ -22,7 +22,8 @@ the lease a paused run is resumed under, and ignores a repeat.
   such as a new leader that hasn't read the assignment yet, must answer
   `UNAVAILABLE`, which the worker tries again.
 - The exception is a `FAILED_PRECONDITION` about the partition, such as "not
-  partition owner". It is tried again, as for any other append.
+  partition owner" or "segment sealed", which the runtime answers while the
+  partition changes leader. It is tried again.
 - `UNAVAILABLE`, `INTERNAL`, no answer within 5 seconds, and any other error that
   may pass are tried again with the same record.
 - The wait ends with the lease. The lease is renewed for the first minute, then
@@ -51,7 +52,8 @@ must not drop a job whose start is there, or may be.
 - A try may be on the journal while it has no answer, and after any error that
   doesn't say the runtime turned it down. That includes `UNAVAILABLE`, which a
   broken connection reports too. `FAILED_PRECONDITION`, `PERMISSION_DENIED`,
-  `UNAUTHENTICATED` and `RESOURCE_EXHAUSTED` say that nothing was written.
+  `UNAUTHENTICATED` and `RESOURCE_EXHAUSTED` say that nothing was written, except
+  when they are about the partition.
 - If a try may be on the journal, the worker goes on as if it weren't stopping:
   it waits for the answer, sends the same record again if it must, and runs the
   job once the start is committed.

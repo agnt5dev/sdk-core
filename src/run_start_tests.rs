@@ -131,6 +131,8 @@ const EXPIRED_SESSION: Answer = Answer::Refusal(
     "worker session is not active",
 );
 const NO_LEADER: Answer = Answer::Refusal(tonic::Code::Unavailable, "no leader");
+/// What the runtime answers while a partition changes leader.
+const SEALED: Answer = Answer::Refusal(tonic::Code::FailedPrecondition, "segment sealed");
 
 struct Sessions {
     held: std::sync::Mutex<&'static str>,
@@ -259,6 +261,15 @@ async fn a_start_is_resent_unchanged_until_the_runtime_answers() {
         &session,
         vec![
             NO_LEADER,
+            SEALED,
+            Answer::Refusal(
+                tonic::Code::Internal,
+                "storage error: lease authority has an uncommitted journal transition",
+            ),
+            Answer::Refusal(
+                tonic::Code::ResourceExhausted,
+                "write quorum unavailable before local append: 0/1 healthy peer connections",
+            ),
             Answer::Silence,
             Answer::Refusal(tonic::Code::Internal, "overloaded"),
             Answer::Refusal(tonic::Code::ResourceExhausted, "slow down"),
@@ -274,7 +285,7 @@ async fn a_start_is_resent_unchanged_until_the_runtime_answers() {
     .commit()
     .await;
     assert_eq!(start, RunStart::Committed);
-    assert_eq!(sent.len(), 7);
+    assert_eq!(sent.len(), 10);
     assert!(sent.iter().all(|record| *record == sent[0]));
 }
 
@@ -529,6 +540,7 @@ async fn a_stop_does_not_drop_a_start_that_may_be_on_the_journal() {
         // No answer, and an answer that doesn't say, can both follow a write.
         (vec![Answer::Silence], 2),
         (vec![NO_LEADER], 2),
+        (vec![SEALED], 2),
         (vec![Answer::Silence, SLOW_DOWN], 3),
     ] {
         assert_eq!(

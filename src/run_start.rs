@@ -249,8 +249,13 @@ pub(super) fn run_started_record(message: &RuntimeMessage, project_id: &str) -> 
     ))
 }
 
+/// The code the runtime refused a start with, or None for an error that another
+/// try can get past. A sealed segment is among those: its partition is changing
+/// leader, which says nothing about the lease, and an earlier try within the
+/// call may have been written.
 fn refusal_code(error: &SdkError) -> Option<tonic::Code> {
     match error {
+        SdkError::Rejected { status, .. } if crate::client::segment_is_sealed(status) => None,
         SdkError::Rejected { status, .. } => Some(status.code()),
         _ => None,
     }

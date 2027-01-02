@@ -1900,7 +1900,7 @@ fn activation_retry_delay(attempt: usize) -> Duration {
 /// for a request whose repeat is harmless, so not for plain events. The runtime
 /// sends this as a failed precondition with nothing but this text, and every
 /// other failed precondition is final, so both have to match exactly.
-fn segment_is_sealed(status: &tonic::Status) -> bool {
+pub(crate) fn segment_is_sealed(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
         && status.details().is_empty()
         && status.message() == "segment sealed"
