@@ -20,7 +20,7 @@ async fn is_over(mut send: Over) {
 /// [`settle`](Self::settle) first, so it can't overtake them.
 #[derive(Clone, Default)]
 pub(super) struct LiveSends {
-    runs: Arc<Mutex<HashMap<String, Vec<(AbortHandle, Over)>>>>,
+    runs: Arc<Mutex<HashMap<String, Vec<(Option<AbortHandle>, Over)>>>>,
 }
 
 /// One send while it goes on. Dropping it, also when the send panics or is
@@ -44,8 +44,30 @@ impl Drop for Sending {
     }
 }
 
+/// One call with events of several runs, while it goes on.
+pub(super) struct SharedSend {
+    all: LiveSends,
+    run_ids: Vec<String>,
+    over: Over,
+    _ends: watch::Sender<()>,
+}
+
+impl Drop for SharedSend {
+    fn drop(&mut self) {
+        let mut runs = self.all.runs();
+        for run_id in &self.run_ids {
+            if let Some(sends) = runs.get_mut(run_id) {
+                sends.retain(|(_, over)| !over.same_channel(&self.over));
+                if sends.is_empty() {
+                    runs.remove(run_id);
+                }
+            }
+        }
+    }
+}
+
 impl LiveSends {
-    fn runs(&self) -> MutexGuard<'_, HashMap<String, Vec<(AbortHandle, Over)>>> {
+    fn runs(&self) -> MutexGuard<'_, HashMap<String, Vec<(Option<AbortHandle>, Over)>>> {
         self.runs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -78,9 +100,27 @@ impl LiveSends {
                 }
                 send.await;
             });
-            sends.push((task.abort_handle(), over.clone()));
+            sends.push((Some(task.abort_handle()), over.clone()));
         }
         let _ = tokio::time::timeout_at(until, is_over(over)).await;
+    }
+
+    /// Count as a send of each of `run_ids` until it is dropped. They have no
+    /// other. It can't be given up for one of them, so it has to be short.
+    pub(super) fn share(&self, run_ids: Vec<String>) -> SharedSend {
+        let (ends, over) = watch::channel(());
+        let mut runs = self.runs();
+        for run_id in &run_ids {
+            let sends = runs.entry(run_id.clone()).or_default();
+            sends.push((None, over.clone()));
+        }
+        drop(runs);
+        SharedSend {
+            all: self.clone(),
+            run_ids,
+            over,
+            _ends: ends,
+        }
     }
 
     /// Whether the run has a send that isn't over.
@@ -91,16 +131,20 @@ impl LiveSends {
     /// Wait up to `wait` for the run's sends, and give up those that aren't
     /// over by then: a live event must not turn up after what came later.
     pub(super) async fn settle(&self, run_id: &str, wait: Duration) {
-        let last = self
-            .runs()
-            .get(run_id)
-            .and_then(|sends| sends.last())
-            .map(|(_, over)| over.clone());
-        let Some(last) = last else {
-            return;
-        };
-        if tokio::time::timeout(wait, is_over(last)).await.is_ok() {
-            return;
+        let until = Instant::now() + wait;
+        loop {
+            let last = self
+                .runs()
+                .get(run_id)
+                .and_then(|sends| sends.last())
+                .map(|(_, over)| over.clone());
+            let Some(last) = last else {
+                return;
+            };
+            // A shared call that went wrong is followed by the run's own send.
+            if tokio::time::timeout_at(until, is_over(last)).await.is_err() {
+                break;
+            }
         }
         let late = self.runs().remove(run_id).unwrap_or_default();
         if late.is_empty() {
@@ -111,7 +155,7 @@ impl LiveSends {
             batches = late.len(),
             "the runtime didn't take a run's live events in time; they are dropped"
         );
-        for (send, _) in &late {
+        for send in late.iter().filter_map(|(send, _)| send.as_ref()) {
             send.abort();
         }
         for (_, over) in late {
@@ -162,6 +206,24 @@ mod tests {
         live.settle("run", Duration::from_secs(10)).await;
         assert_eq!(*taken.lock().unwrap(), [1, 2, 3]);
         assert_eq!(started.elapsed(), MOMENT * 6);
+        assert!(live.runs().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_follows_a_shared_call_is_waited_for_too() {
+        let (live, taken) = (LiveSends::default(), Arc::default());
+        let shared = live.share(vec![run(), "other".into()]);
+        assert!(live.is_sending("run") && live.is_sending("other"));
+        let started = Instant::now();
+        let goes_wrong = async {
+            tokio::time::sleep(MOMENT).await;
+            let own = live.send(run(), started, sends_into(&taken, 1, MOMENT));
+            futures::join!(own, async { drop(shared) });
+            assert!(!live.is_sending("other"));
+        };
+        futures::join!(goes_wrong, live.settle("run", MOMENT * 10));
+        assert_eq!(*taken.lock().unwrap(), [1]);
+        assert_eq!(started.elapsed(), MOMENT * 2);
         assert!(live.runs().is_empty());
     }
 

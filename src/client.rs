@@ -2579,11 +2579,20 @@ impl EngineClient {
     /// batch, because the runtime doesn't say how much of it arrived. A viewer
     /// can then see a line twice. A refusal is returned at once.
     pub async fn stream_events(&mut self, mut events: Vec<EventStreamMessage>) -> Result<i64> {
+        self.stream_kept_events(&mut events).await
+    }
+
+    /// [`stream_events`](Self::stream_events) for a caller that can need the
+    /// events again.
+    pub(crate) async fn stream_kept_events(
+        &mut self,
+        events: &mut [EventStreamMessage],
+    ) -> Result<i64> {
         if events.is_empty() {
             return Ok(0);
         }
         if let Some(worker_id) = &self.authoritative_worker_id {
-            for event in &mut events {
+            for event in events.iter_mut() {
                 event.worker_id.clone_from(worker_id);
             }
         }
@@ -2592,7 +2601,7 @@ impl EngineClient {
         let mut attempt = 0;
         let response = loop {
             let client = self.next_client().await?;
-            let publish = client.event_stream(tokio_stream::iter(events.clone()));
+            let publish = client.event_stream(tokio_stream::iter(events.to_vec()));
             let outcome = if attempt == 0 {
                 publish.await
             } else {
