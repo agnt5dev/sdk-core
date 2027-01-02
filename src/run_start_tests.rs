@@ -580,15 +580,49 @@ enum Lifecycle {
     Batched,
     /// A resumed workflow in an SDK that writes no start for it.
     NoStart,
+    /// Through the step that follows it, as an SDK with step writes does.
+    BeforeAStep,
 }
 
 struct Pull {
     fixture: Arc<RuntimeFixture>,
     worker: Worker,
     handled: Arc<std::sync::Mutex<Vec<String>>>,
+    steps: Arc<std::sync::Mutex<Vec<StepEnd>>>,
     stop: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     server: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StepEnd {
+    Sent,
+    AttemptOver,
+}
+
+/// Records a step after the run's queued events, and says how that ended.
+async fn write_step(worker: &Worker, request: &DispatchComponentRequest) -> StepEnd {
+    let endpoint = require_engine_endpoint(&worker.config).unwrap();
+    let queue = crate::activation_writes::ActivationWriteQueue::for_engine(endpoint);
+    let scope = crate::activation_writes::RunWriteScope {
+        worker_session_id: request.metadata["worker_session_id"].clone(),
+        project_id: "shutdown-project".into(),
+        run_id: request.invocation_id.clone(),
+        run_authority: b"authority".to_vec(),
+        lease_authority: request.lease_id.clone().into_bytes(),
+    };
+    let write = ActivationWrite {
+        attempt: 1,
+        ..Default::default()
+    };
+    match worker.write_step(&queue, scope, write).await {
+        Ok(_) => StepEnd::Sent,
+        Err(SdkError::Activation {
+            code: crate::error::ErrorCode::StaleAuthority,
+            ..
+        }) => StepEnd::AttemptOver,
+        Err(error) => panic!("unexpected step error: {error}"),
+    }
 }
 
 async fn emit(worker: &Worker, request: &DispatchComponentRequest, lifecycle: Lifecycle) {
@@ -604,7 +638,7 @@ async fn emit(worker: &Worker, request: &DispatchComponentRequest, lifecycle: Li
         ..JournalEventMessage::new(run_id.clone(), kind.into(), b"{}".to_vec())
     };
     match lifecycle {
-        Lifecycle::Queued | Lifecycle::NoStart => {
+        Lifecycle::Queued | Lifecycle::NoStart | Lifecycle::BeforeAStep => {
             for kind in events {
                 worker.queue_event(message(kind)).unwrap();
             }
@@ -682,9 +716,10 @@ fn pull_from(
     fixture.completion_release.add_permits(100);
     set_up(&fixture);
     let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (seen, language) = (handled.clone(), worker.clone());
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, ended, language) = (handled.clone(), steps.clone(), worker.clone());
     let handler = move |message: RuntimeMessage, _| {
-        let (seen, language) = (seen.clone(), language.clone());
+        let (seen, ended, language) = (seen.clone(), ended.clone(), language.clone());
         async move {
             let Some(runtime_message::MessageData::DispatchComponent(request)) =
                 message.message_data
@@ -693,6 +728,10 @@ fn pull_from(
             };
             seen.lock().unwrap().push(request.lease_id.clone());
             emit(&language, &request, lifecycle).await;
+            if lifecycle == Lifecycle::BeforeAStep {
+                let end = write_step(&language, &request).await;
+                ended.lock().unwrap().push(end);
+            }
             Ok(Some(ServiceMessage {
                 message_type: Some(service_message::MessageType::FunctionResponse(
                     DispatchComponentResponse {
@@ -726,6 +765,7 @@ fn pull_from(
         fixture,
         worker,
         handled,
+        steps,
         stop,
         task,
         server,
@@ -1025,6 +1065,105 @@ async fn a_cancel_reaches_a_waiting_start_and_leaves_nothing_behind() {
     assert!(pull.handled().is_empty());
     assert_nothing_is_left(&pull).await;
     pull.stop().await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    AtItsStart,
+    AtAStep,
+}
+
+/// A run of a partition without a leader: nothing it appends is recorded, from
+/// its start on or only once its start is.
+async fn pull_held(held: Held) -> Pull {
+    let lifecycle = Lifecycle::BeforeAStep;
+    let pull = pull_with_slots(2, RunStartMode::Negotiated, lifecycle, |fixture| {
+        hold_appends(fixture);
+        let no_leader = || tonic::Status::unavailable("no leader");
+        fixture
+            .append_answers
+            .lock()
+            .unwrap()
+            .extend(std::iter::repeat_with(no_leader).take(1_000));
+    })
+    .await;
+    pull.wait_for("the start", |fixture| {
+        !fixture.appended.lock().unwrap().is_empty()
+    })
+    .await;
+    let answers = &pull.fixture.append_answers;
+    if held == Held::AtAStep {
+        let outage = std::mem::take(&mut *answers.lock().unwrap());
+        pull.fixture.append_release.add_permits(1);
+        // The first append after the start is the step's events.
+        pull.wait_for("the step's events", |fixture| {
+            fixture.appended.lock().unwrap().len() == 2
+        })
+        .await;
+        *answers.lock().unwrap() = outage;
+    }
+    pull.fixture.append_release.add_permits(100_000);
+    pull
+}
+
+#[tokio::test]
+async fn a_held_run_ends_with_its_lease_wherever_it_waits() {
+    for held in [Held::AtItsStart, Held::AtAStep] {
+        for cancelled in [true, false] {
+            let pull = pull_held(held).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(pull.fixture.completions.lock().unwrap().is_empty());
+            if cancelled {
+                let worker = &pull.worker;
+                revoke_execution_authority(RUN, FIRST, &worker.attempts, &worker.cancel_hook);
+            } else {
+                *pull.fixture.refused_renewal.lock().unwrap() = FIRST.into();
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !pull.worker.pending_lease_ids.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{held:?}, cancelled {cancelled}: the run is still held"));
+            assert_nothing_is_left(&pull).await;
+            let sends = pull.fixture.appended.lock().unwrap().len();
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            assert_eq!(pull.fixture.appended.lock().unwrap().len(), sends);
+            assert!(pull.fixture.completions.lock().unwrap().is_empty());
+            let (handled, steps) = (pull.handled(), pull.steps.lock().unwrap().clone());
+            if held == Held::AtItsStart {
+                assert!(handled.is_empty() && steps.is_empty());
+            } else {
+                // The code is stopped, or its step tells it to stop.
+                assert_eq!(handled, [FIRST]);
+                assert!(!steps.contains(&StepEnd::Sent));
+            }
+            pull.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_held_run_finishes_on_a_stopping_worker_once_its_partition_is_back() {
+    for held in [Held::AtItsStart, Held::AtAStep] {
+        let pull = pull_held(held).await;
+        pull.stop.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (fixture, steps) = (pull.fixture.clone(), pull.steps.clone());
+        assert!(fixture.completions.lock().unwrap().is_empty(), "{held:?}");
+        assert!(!pull.task.is_finished(), "{held:?}: the run was let go");
+        fixture.append_answers.lock().unwrap().clear();
+        tokio::time::timeout(Duration::from_secs(5), pull.task)
+            .await
+            .unwrap()
+            .unwrap();
+        pull.server.abort();
+        assert_eq!(*steps.lock().unwrap(), [StepEnd::Sent], "{held:?}");
+        let completions = fixture.completions.lock().unwrap();
+        assert_eq!(completions.len(), 1, "{held:?}");
+        assert!(completions[0].success, "{held:?}");
+    }
 }
 
 #[tokio::test]

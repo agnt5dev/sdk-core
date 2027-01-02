@@ -44,7 +44,7 @@ pub(super) struct RuntimeFixture {
     second_grant: Semaphore,
     second_granted: AtomicUsize,
     /// The one lease the runtime refuses to renew.
-    refused_renewal: std::sync::Mutex<String>,
+    pub(super) refused_renewal: std::sync::Mutex<String>,
     renewals_refused: AtomicUsize,
     /// The metadata of each dispatch the handler got.
     dispatched: std::sync::Mutex<Vec<HashMap<String, String>>>,
