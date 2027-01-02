@@ -27,6 +27,9 @@ struct LiveGate {
     /// Batches read but not yet taken or given up, and the most there were.
     open: std::sync::Mutex<(usize, usize)>,
     calls: std::sync::atomic::AtomicUsize,
+    /// How many of the next calls find no runtime, as at a proxy whose runtime
+    /// just stopped.
+    unreachable: std::sync::atomic::AtomicUsize,
     /// Take events one by one, as the runtime does: a call that is given up
     /// has shown those before the first it waited at.
     one_by_one: std::sync::atomic::AtomicBool,
@@ -39,6 +42,7 @@ impl LiveGate {
             taken: Default::default(),
             open: Default::default(),
             calls: Default::default(),
+            unreachable: Default::default(),
             one_by_one: Default::default(),
         })
     }
@@ -91,7 +95,12 @@ impl tonic::server::ClientStreamingService<EventStreamMessage> for GatedEngine {
         let gate = self.live.clone().unwrap();
         Box::pin(async move {
             let _open = OpenBatch::new(&gate);
-            gate.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let order = std::sync::atomic::Ordering::SeqCst;
+            gate.calls.fetch_add(1, order);
+            let fewer = |left: usize| left.checked_sub(1);
+            if gate.unreachable.fetch_update(order, order, fewer).is_ok() {
+                return Err(tonic::Status::unavailable("upstream connect error"));
+            }
             let one_by_one = gate.one_by_one.load(std::sync::atomic::Ordering::SeqCst);
             let mut events = request.into_inner();
             let mut ids = Vec::new();
@@ -1579,6 +1588,38 @@ enum After {
     Acknowledged,
 }
 
+async fn boundary_after(worker: &Worker, after: After) -> Result<()> {
+    let metadata = HashMap::from([("lease_id".to_string(), "lease".to_string())]);
+    match after {
+        After::Checkpoint(event_type) => {
+            worker
+                .emit_checkpoint_sync(
+                    "run".into(),
+                    event_type.into(),
+                    b"{}".to_vec(),
+                    1,
+                    metadata,
+                    1,
+                    5_000,
+                )
+                .await
+        }
+        After::Batch => {
+            worker
+                .emit_checkpoint_batch(vec![(
+                    "run".into(),
+                    "function.started".into(),
+                    b"{}".to_vec(),
+                    1,
+                    metadata,
+                    1,
+                )])
+                .await
+        }
+        After::Acknowledged => worker.flush_run_events_before_durable_write("run").await,
+    }
+}
+
 /// Records one step whose live event the runtime doesn't take yet, and then
 /// starts `after` with a newer live event queued.
 async fn step_with_a_slow_live_event(
@@ -1605,37 +1646,7 @@ async fn step_with_a_slow_live_event(
     if matches!(after, After::Acknowledged) {
         run.emit("workflow.note", "1");
     }
-    let metadata = HashMap::from([("lease_id".to_string(), "lease".to_string())]);
-    let boundary = tokio::spawn(async move {
-        match after {
-            After::Checkpoint(event_type) => {
-                worker
-                    .emit_checkpoint_sync(
-                        "run".into(),
-                        event_type.into(),
-                        b"{}".to_vec(),
-                        1,
-                        metadata,
-                        1,
-                        5_000,
-                    )
-                    .await
-            }
-            After::Batch => {
-                worker
-                    .emit_checkpoint_batch(vec![(
-                        "run".into(),
-                        "function.started".into(),
-                        b"{}".to_vec(),
-                        1,
-                        metadata,
-                        1,
-                    )])
-                    .await
-            }
-            After::Acknowledged => worker.flush_run_events_before_durable_write("run").await,
-        }
-    });
+    let boundary = tokio::spawn(async move { boundary_after(&worker, after).await });
     (calls, boundary, server)
 }
 
@@ -2068,6 +2079,36 @@ async fn a_pull_result_waits_for_its_runs_barrier_only_as_long_as_it_may_be_deli
     let delivers = tokio::time::timeout(Duration::from_secs(3), delivers).await;
     assert_eq!(delivers, Ok(false));
     server.abort();
+}
+
+/// A runtime that stops refuses the calls a proxy still sends it.
+#[tokio::test]
+async fn live_events_no_runtime_can_be_reached_for_do_not_fail_the_run() {
+    for after in [
+        After::Checkpoint("function.completed"),
+        After::Batch,
+        After::Acknowledged,
+    ] {
+        let gate = LiveGate::closed();
+        gate.unreachable
+            .store(3, std::sync::atomic::Ordering::SeqCst);
+        let (worker, calls, persisted, server) = gated_worker_from(None, Some(gate.clone())).await;
+        let acks = tokio::spawn(async move {
+            let mut calls = calls;
+            while let Some(append) = calls.recv().await {
+                append.ack.send(Ok(())).ok();
+            }
+        });
+        let run = StepRun::new(&worker, &persisted);
+        run.emit("output.delta", "quick-1");
+        run.emit("workflow.note", "1");
+        boundary_after(&worker, after).await.unwrap();
+        assert_eq!(gate.taken(), ["quick-1"], "{after:?}");
+        assert_eq!(gate.calls(), 4, "{after:?}");
+        assert_eq!(ids(&persisted.lock().unwrap())[0], "1", "{after:?}");
+        server.abort();
+        acks.abort();
+    }
 }
 
 #[tokio::test]
