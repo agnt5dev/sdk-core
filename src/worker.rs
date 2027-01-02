@@ -17,6 +17,7 @@ use crate::pb::{
     ServiceMessage, SlotScalingDecision, SlotScalingHint, UnregisterService, WorkerCapability,
     WorkerHealthStatus, WorkerMode, WorkerSlotPolicy, WriteCheckpointRequest,
 };
+use futures::FutureExt as _;
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -2560,21 +2561,80 @@ async fn engine_for_live_events(
         })
 }
 
+/// How long one call may take the live-only events of several runs. The runtime
+/// takes them one by one, so a run it is slow for holds up the others' behind it.
+const LIVE_EVENTS_MAY_SHARE_A_CALL_FOR: Duration = Duration::from_millis(250);
+
+/// The runs whose last own send was slow or failed, and when that was. They
+/// share no call until one goes well again.
+#[derive(Clone, Default)]
+struct RunsSentAlone(Arc<std::sync::Mutex<HashMap<String, Instant>>>);
+
+impl RunsSentAlone {
+    /// Longer than one send is tried. A run that sends nothing for so long is
+    /// most likely over.
+    const FORGET_AFTER: Duration = Duration::from_secs(60);
+
+    fn contains(&self, run_id: &str) -> bool {
+        let runs = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        runs.contains_key(run_id)
+    }
+
+    /// Before `send`, the run's own, and until it goes well in time.
+    async fn until_well(&self, run_id: &str, send: impl Future<Output = bool>) {
+        let started = Instant::now();
+        {
+            let mut runs = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            runs.retain(|_, since| since.elapsed() < Self::FORGET_AFTER);
+            runs.insert(run_id.to_string(), started);
+        }
+        if send.await && started.elapsed() < LIVE_EVENTS_MAY_SHARE_A_CALL_FOR {
+            let mut runs = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            runs.remove(run_id);
+        }
+    }
+}
+
+/// Send the live-only events of several runs in one call. Whether the runtime
+/// took them all in time; if not, it can have shown any of them already, and
+/// doesn't say which.
+async fn stream_live_events_together(
+    mut engine: EngineClient,
+    events: Vec<EventStreamMessage>,
+) -> bool {
+    let count = events.len();
+    let call = engine.stream_events(events);
+    let error = match tokio::time::timeout(LIVE_EVENTS_MAY_SHARE_A_CALL_FOR, call).await {
+        Ok(Ok(_)) => return true,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "the runtime was slow".to_string(),
+    };
+    warn!(
+        count,
+        "sending several runs' live events again, each run's on their own: {error}"
+    );
+    false
+}
+
 /// Send a run's live-only events. A viewer misses those the runtime doesn't
-/// take; the run goes on.
+/// take; the run goes on. Whether it took them.
 async fn stream_live_events(
     engine: impl Future<Output = Result<EngineClient>>,
     queue: JournalEventQueue,
     run_id: String,
     events: Vec<EventStreamMessage>,
-) {
+) -> bool {
     let count = events.len();
     let sent = async { engine.await?.stream_events(events).await };
     match sent.await {
-        Ok(_) => queue.record_sent_batch(count, count),
+        Ok(_) => {
+            queue.record_sent_batch(count, count);
+            true
+        }
         Err(error) => {
             queue.record_error();
             warn!(run_id, count, "live events were not delivered: {error}");
+            false
         }
     }
 }
@@ -4659,6 +4719,9 @@ impl Worker {
                         run_id.to_string(),
                         transient,
                     );
+                    let sending = async move {
+                        sending.await;
+                    };
                     self.journal_flush_locks
                         .live
                         .send(run_id.to_string(), live_until, sending)
@@ -5637,7 +5700,6 @@ impl Worker {
     }
 
     async fn persist_checkpoint_writes(&self, writes: &[&CheckpointWrite]) -> Result<()> {
-        use futures::FutureExt;
         let result = std::panic::AssertUnwindSafe(self.persist_checkpoint_group(writes))
             .catch_unwind()
             .await
@@ -7495,6 +7557,7 @@ impl Worker {
 
                     // Lazily-connected Engine client (when AGNT5_ENGINE_URL is set).
                     let mut engine: Option<EngineClient> = None;
+                    let sent_alone = RunsSentAlone::default();
 
                     loop {
                         pacer.wait(&journal_queue).await;
@@ -7561,6 +7624,7 @@ impl Worker {
                         // ── Engine path: transient stream + durable AppendBatch ──
                         if engine_endpoint.is_some() {
                             let mut live_events: HashMap<String, Vec<_>> = HashMap::new();
+                            let mut together = Vec::new();
                             let mut durable_originals = Vec::new();
                             for event in batch {
                                 if event.is_sse_only {
@@ -7573,26 +7637,31 @@ impl Worker {
                                             .unwrap_or(false),
                                     };
                                     if is_run_streaming {
-                                        live_events.entry(event.run_id.clone()).or_default().push(
-                                            EventStreamMessage {
-                                                run_id: event.run_id.clone(),
-                                                event_type: event.event_type.clone(),
-                                                data: event.data.clone(),
-                                                trace_id: event.correlation_id.clone(),
-                                                span_id: event.parent_correlation_id.clone(),
-                                                project_id: authoritative_project_id
-                                                    .clone()
-                                                    .or_else(|| {
-                                                        canonical_project_id_from_metadata(
-                                                            &event.metadata,
-                                                        )
-                                                    })
-                                                    .or_else(|| event.tenant_id.clone())
-                                                    .unwrap_or_else(|| cached_project_id.clone()),
-                                                source_timestamp_ns: event.source_timestamp_ns,
-                                                worker_id: worker_id.clone(),
-                                            },
-                                        );
+                                        let message = EventStreamMessage {
+                                            run_id: event.run_id.clone(),
+                                            event_type: event.event_type.clone(),
+                                            data: event.data.clone(),
+                                            trace_id: event.correlation_id.clone(),
+                                            span_id: event.parent_correlation_id.clone(),
+                                            project_id: authoritative_project_id
+                                                .clone()
+                                                .or_else(|| {
+                                                    canonical_project_id_from_metadata(
+                                                        &event.metadata,
+                                                    )
+                                                })
+                                                .or_else(|| event.tenant_id.clone())
+                                                .unwrap_or_else(|| cached_project_id.clone()),
+                                            source_timestamp_ns: event.source_timestamp_ns,
+                                            worker_id: worker_id.clone(),
+                                        };
+                                        if !sent_alone.contains(&event.run_id) {
+                                            together.push(message.clone());
+                                        }
+                                        live_events
+                                            .entry(event.run_id.clone())
+                                            .or_default()
+                                            .push(message);
                                     }
                                 } else {
                                     durable_originals.push(event);
@@ -7600,15 +7669,38 @@ impl Worker {
                             }
 
                             if let Some(engine) = &engine {
-                                let until =
+                                let mut until =
                                     tokio::time::Instant::now() + LIVE_EVENTS_MAY_HOLD_A_STEP_FOR;
+                                // One call for all the runs. If it doesn't go
+                                // well, each run's own send follows it.
+                                let sharing: HashSet<_> =
+                                    together.iter().map(|event| event.run_id.clone()).collect();
+                                let shared = (sharing.len() > 1).then(|| {
+                                    until += LIVE_EVENTS_MAY_SHARE_A_CALL_FOR;
+                                    let call =
+                                        stream_live_events_together(engine.clone(), together);
+                                    tokio::spawn(call)
+                                        .map(|taken| taken.unwrap_or(false))
+                                        .shared()
+                                });
                                 let sends = live_events.into_iter().map(|(run_id, events)| {
-                                    let sending = stream_live_events(
-                                        std::future::ready(Ok(engine.clone())),
-                                        journal_queue.clone(),
-                                        run_id.clone(),
-                                        events,
-                                    );
+                                    let shared =
+                                        shared.clone().filter(|_| sharing.contains(&run_id));
+                                    let (sent_alone, queue) =
+                                        (sent_alone.clone(), journal_queue.clone());
+                                    let engine = std::future::ready(Ok(engine.clone()));
+                                    let run = run_id.clone();
+                                    let sending = async move {
+                                        if let Some(shared) = shared {
+                                            if shared.await {
+                                                queue.record_sent_batch(events.len(), events.len());
+                                                return;
+                                            }
+                                        }
+                                        let send =
+                                            stream_live_events(engine, queue, run.clone(), events);
+                                        sent_alone.until_well(&run, send).await;
+                                    };
                                     live.send(run_id, until, sending)
                                 });
                                 futures::future::join_all(sends).await;

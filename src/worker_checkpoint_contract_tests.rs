@@ -26,6 +26,10 @@ struct LiveGate {
     taken: std::sync::Mutex<Vec<String>>,
     /// Batches read but not yet taken or given up, and the most there were.
     open: std::sync::Mutex<(usize, usize)>,
+    calls: std::sync::atomic::AtomicUsize,
+    /// Take events one by one, as the runtime does: a call that is given up
+    /// has shown those before the first it waited at.
+    one_by_one: std::sync::atomic::AtomicBool,
 }
 
 impl LiveGate {
@@ -34,6 +38,8 @@ impl LiveGate {
             permits: tokio::sync::Semaphore::new(0),
             taken: Default::default(),
             open: Default::default(),
+            calls: Default::default(),
+            one_by_one: Default::default(),
         })
     }
 
@@ -47,6 +53,10 @@ impl LiveGate {
 
     fn taken(&self) -> Vec<String> {
         self.taken.lock().unwrap().clone()
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn most_open(&self) -> usize {
@@ -81,15 +91,28 @@ impl tonic::server::ClientStreamingService<EventStreamMessage> for GatedEngine {
         let gate = self.live.clone().unwrap();
         Box::pin(async move {
             let _open = OpenBatch::new(&gate);
+            gate.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let one_by_one = gate.one_by_one.load(std::sync::atomic::Ordering::SeqCst);
             let mut events = request.into_inner();
             let mut ids = Vec::new();
+            let mut events_received = 0;
             while let Some(event) = events.message().await? {
-                ids.push(event.trace_id);
+                events_received += 1;
+                if event.trace_id.starts_with("refuse") {
+                    return Err(tonic::Status::permission_denied("test refusal"));
+                }
+                if one_by_one {
+                    if !event.trace_id.starts_with("quick") {
+                        gate.permits.acquire().await.unwrap().forget();
+                    }
+                    gate.taken.lock().unwrap().push(event.trace_id);
+                } else {
+                    ids.push(event.trace_id);
+                }
             }
             if !ids.iter().all(|id| id.starts_with("quick")) {
                 gate.permits.acquire().await.unwrap().forget();
             }
-            let events_received = ids.len() as i64;
             gate.taken.lock().unwrap().extend(ids);
             Ok(tonic::Response::new(crate::pb::EventStreamAck {
                 success: true,
@@ -2044,5 +2067,124 @@ async fn a_pull_result_waits_for_its_runs_barrier_only_as_long_as_it_may_be_deli
     let delivers = wait_for_parked_run_events_flush(queue, locks, "run", &lease);
     let delivers = tokio::time::timeout(Duration::from_secs(3), delivers).await;
     assert_eq!(delivers, Ok(false));
+    server.abort();
+}
+
+#[tokio::test]
+async fn runs_share_one_call_for_each_flush_of_live_events() {
+    let gate = LiveGate::closed();
+    let (worker, _calls, _, server) = gated_worker_from(None, Some(gate.clone())).await;
+    let runs: Vec<String> = (0..50).map(|number| format!("quick-{number}")).collect();
+    streams(
+        &worker,
+        &runs.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+    for round in 0..20 {
+        for run in &runs {
+            let event = event_of(run, "output.delta", &format!("{run}/{round}"));
+            worker.journal_queue.push(event).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    while gate.taken().len() < 1_000 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let taken = gate.taken();
+    assert_eq!(taken.len(), 1_000, "nothing twice");
+    for run in &runs {
+        let of_run = taken
+            .iter()
+            .filter(|id| id.split('/').next() == Some(run.as_str()));
+        let sent = (0..20).map(|round| format!("{run}/{round}"));
+        assert!(of_run.cloned().eq(sent), "{run} is out of order");
+    }
+    let calls = gate.calls();
+    assert!(calls <= 60, "{calls} calls for 50 runs in a second");
+    assert_eq!(gate.most_open(), 1);
+    flusher.abort();
+    server.abort();
+}
+
+/// The runtime doesn't say how much of a call it took. Once a run is slow, the
+/// others' events in that one call are sent again, and never after that.
+#[tokio::test]
+async fn a_slow_run_has_the_others_live_events_repeated_once() {
+    let gate = LiveGate::closed();
+    gate.one_by_one
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (worker, _calls, _, server) = gated_worker_from(None, Some(gate.clone())).await;
+    streams(&worker, &["slow", "other-1", "other-2"]);
+    let send = |number: usize| {
+        for (run, id) in [
+            ("other-1", format!("quick-1/{number}")),
+            ("slow", format!("slow/{number}")),
+            ("other-2", format!("quick-2/{number}")),
+        ] {
+            let event = event_of(run, "output.delta", &id);
+            worker.journal_queue.push(event).unwrap();
+        }
+    };
+    let of_run = |run: &str| -> Vec<String> {
+        let taken = gate.taken().into_iter();
+        taken.filter(|id| id.starts_with(run)).collect()
+    };
+    send(0);
+    let started = Instant::now();
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+    while of_run("quick-2").is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(1), "others waited {waited:?}");
+    for number in 1..10 {
+        send(number);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    gate.open_after(Duration::ZERO);
+    while of_run("slow").len() < 10 || of_run("quick-2").len() < 10 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let sent = |run: &str| -> Vec<String> { (0..10).map(|n| format!("{run}/{n}")).collect() };
+    assert_eq!(of_run("slow"), sent("slow"));
+    // Behind the slow run's in the call, so never shown by it.
+    assert_eq!(of_run("quick-2"), sent("quick-2"));
+    // Before them: shown by the call, and again.
+    let mut shown = sent("quick-1");
+    shown.insert(0, "quick-1/0".into());
+    assert_eq!(of_run("quick-1"), shown);
+    flusher.abort();
+    server.abort();
+}
+
+/// Refused at once, and by itself from then on.
+#[tokio::test]
+async fn a_run_the_runtime_refuses_does_not_take_the_others_live_events_with_it() {
+    let gate = LiveGate::closed();
+    let (worker, _calls, _, server) = gated_worker_from(None, Some(gate.clone())).await;
+    streams(&worker, &["refused", "other-1", "other-2"]);
+    let flusher = worker.spawn_journal_flush_task(flume::unbounded().0, None);
+    for number in 0..5 {
+        for (run, id) in [
+            ("refused", format!("refuse-{number}")),
+            ("other-1", format!("quick-1/{number}")),
+            ("other-2", format!("quick-2/{number}")),
+        ] {
+            let event = event_of(run, "output.delta", &id);
+            worker.journal_queue.push(event).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    while gate.taken().len() < 10 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for run in ["quick-1", "quick-2"] {
+        let taken = gate.taken().into_iter();
+        let of_run: Vec<_> = taken.filter(|id| id.starts_with(run)).collect();
+        let sent: Vec<_> = (0..5).map(|number| format!("{run}/{number}")).collect();
+        assert_eq!(of_run, sent);
+    }
+    flusher.abort();
     server.abort();
 }
